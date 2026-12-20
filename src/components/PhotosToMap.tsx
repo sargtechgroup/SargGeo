@@ -65,7 +65,9 @@ export function PhotosToMap() {
   const markersRef = useRef<L.FeatureGroup | null>(null);
 
   const [photos, setPhotos] = useState<PhotoPoint[]>([]);
-  const [skipped, setSkipped] = useState<string[]>([]);
+  const [skippedFiles, setSkippedFiles] = useState<
+    { id: string; fileName: string; previewUrl: string; takenAt?: string; camera?: string }[]
+  >([]);
   const [exportFormat, setExportFormat] = useState('geojson');
   const [batchPaid, setBatchPaid] = useState(false);
 
@@ -117,42 +119,120 @@ export function PhotosToMap() {
   const handleUpload = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
 
-    const batchCost = estimatePhotosCost(fileList.length);
-    const ok = await spendCredits(
-      batchCost,
-      `Photos to Map (${fileList.length} ${fileList.length === 1 ? 'photo' : 'photos'} placed on map)`
-    );
-    if (!ok) return;
-
     const found: PhotoPoint[] = [];
-    const noGps: string[] = [];
+    const noGps: { id: string; fileName: string; previewUrl: string; takenAt?: string; camera?: string }[] = [];
 
     for (const file of Array.from(fileList)) {
+      let lat: number | undefined;
+      let lon: number | undefined;
+      let altitude: number | undefined;
+      let takenAt: string | undefined;
+      let camera: string | undefined;
+
       try {
-        const gps = await exifr.gps(file);
-        const meta = await exifr.parse(file, ['DateTimeOriginal', 'Make', 'Model', 'GPSAltitude']);
-        if (gps && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude)) {
-          found.push({
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            fileName: file.name,
-            lat: gps.latitude,
-            lon: gps.longitude,
-            altitude: meta?.GPSAltitude ? Math.round(meta.GPSAltitude) : undefined,
-            takenAt: meta?.DateTimeOriginal ? new Date(meta.DateTimeOriginal).toISOString().slice(0, 19).replace('T', ' ') : undefined,
-            camera: [meta?.Make, meta?.Model].filter(Boolean).join(' ') || undefined,
-            previewUrl: URL.createObjectURL(file),
-          });
-        } else {
-          noGps.push(file.name);
+        // Parse full EXIF + XMP + TIFF + GPS (supports JPEG, HEIC, TIFF, WebP, PNG)
+        const full = await exifr.parse(file, {
+          gps: true,
+          exif: true,
+          xmp: true,
+          tiff: true,
+        });
+        if (full) {
+          if (typeof full.latitude === 'number' && Number.isFinite(full.latitude)) lat = full.latitude;
+          if (typeof full.longitude === 'number' && Number.isFinite(full.longitude)) lon = full.longitude;
+          if (typeof full.GPSAltitude === 'number' && Number.isFinite(full.GPSAltitude)) {
+            altitude = Math.round(full.GPSAltitude);
+          }
+          const rawDate = full.DateTimeOriginal || full.CreateDate || full.ModifyDate;
+          if (rawDate) {
+            const d = new Date(rawDate);
+            if (!Number.isNaN(d.getTime())) takenAt = d.toISOString().slice(0, 19).replace('T', ' ');
+          }
+          const camStr = [full.Make, full.Model].filter(Boolean).join(' ').trim();
+          if (camStr) camera = camStr;
+        }
+        if (lat === undefined || lon === undefined) {
+          const gps = await exifr.gps(file);
+          if (gps && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude)) {
+            lat = gps.latitude;
+            lon = gps.longitude;
+          }
         }
       } catch {
-        noGps.push(file.name);
+        // fallback below
+      }
+
+      if (lat !== undefined && lon !== undefined && (lat !== 0 || lon !== 0)) {
+        found.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          lat,
+          lon,
+          altitude,
+          takenAt: takenAt || new Date(file.lastModified).toISOString().slice(0, 19).replace('T', ' '),
+          camera,
+          previewUrl: URL.createObjectURL(file),
+        });
+      } else {
+        noGps.push({
+          id: `skip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          previewUrl: URL.createObjectURL(file),
+          takenAt: takenAt || new Date(file.lastModified).toISOString().slice(0, 19).replace('T', ' '),
+          camera,
+        });
       }
     }
 
-    setPhotos((prev) => [...prev, ...found]);
-    setSkipped(noGps);
-    setBatchPaid(true);
+    // Only charge credits if at least 1 photo had GPS metadata and is placed on the map!
+    if (found.length > 0) {
+      const batchCost = estimatePhotosCost(found.length);
+      const ok = await spendCredits(
+        batchCost,
+        `Photos to Map (${found.length} ${found.length === 1 ? 'photo' : 'photos'} placed on map)`
+      );
+      if (!ok) return;
+      setPhotos((prev) => [...prev, ...found]);
+      setBatchPaid(true);
+    }
+
+    setSkippedFiles(noGps);
+  };
+
+  const handlePlaceSkippedWithCurrentGps = (item: {
+    id: string;
+    fileName: string;
+    previewUrl: string;
+    takenAt?: string;
+    camera?: string;
+  }) => {
+    if (!('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const ok = await spendCredits(
+          estimatePhotosCost(1),
+          `Photo placed at live GPS (${item.fileName})`
+        );
+        if (!ok) return;
+        setPhotos((prev) => [
+          ...prev,
+          {
+            id: `gps-${Date.now()}`,
+            fileName: item.fileName,
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+            altitude: pos.coords.altitude ? Math.round(pos.coords.altitude) : undefined,
+            takenAt: item.takenAt,
+            camera: item.camera || 'Current Device GPS',
+            previewUrl: item.previewUrl,
+          },
+        ]);
+        setSkippedFiles((prev) => prev.filter((x) => x.id !== item.id));
+        setBatchPaid(true);
+      },
+      () => {},
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
   };
 
   const photoCreditCost = estimatePhotosCost(photos.length);
@@ -232,10 +312,13 @@ export function PhotosToMap() {
               <input
                 ref={inputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/heic,image/tiff"
+                accept=".jpg,.jpeg,.heic,.heif,.tif,.tiff,.png,.webp"
                 multiple
                 className="hidden"
-                onChange={(e) => handleUpload(e.target.files)}
+                onChange={(e) => {
+                  handleUpload(e.target.files);
+                  e.target.value = '';
+                }}
               />
               <Upload className="w-6 h-6 text-sky-600 mx-auto mb-2" />
               <div className="text-sm font-semibold text-slate-800">
@@ -259,7 +342,7 @@ export function PhotosToMap() {
                 type="button"
                 onClick={() => {
                   setPhotos(DEMO_PHOTOS);
-                  setSkipped([]);
+                  setSkippedFiles([]);
                   setBatchPaid(false);
                 }}
                 className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 text-xs font-medium text-slate-700 flex items-center gap-1.5"
@@ -281,11 +364,49 @@ export function PhotosToMap() {
               )}
             </div>
 
-            {skipped.length > 0 && (
-              <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-800 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <div>
-                  No EXIF GPS metadata found in: <span className="font-mono">{skipped.join(', ')}</span>
+            {skippedFiles.length > 0 && (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <div className="space-y-1">
+                    <div className="font-bold">
+                      No GPS EXIF found in {skippedFiles.length} {skippedFiles.length === 1 ? 'photo' : 'photos'} (0 cr charged)
+                    </div>
+                    <p className="text-[11px] text-amber-800 leading-snug">
+                      Phones, SMS/WhatsApp &amp; Android&apos;s Gallery Picker strip GPS metadata for privacy. On mobile, choose <strong>Browse / Files</strong> for original camera files — or place them at your live GPS below:
+                    </p>
+                  </div>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {skippedFiles.map((sf) => (
+                    <div
+                      key={sf.id}
+                      className="flex items-center justify-between gap-2 bg-white rounded-lg border border-amber-200 p-1.5"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={sf.previewUrl}
+                          alt={sf.fileName}
+                          className="w-8 h-8 rounded object-cover shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-mono text-[11px] font-semibold text-slate-800 truncate">
+                            {sf.fileName}
+                          </div>
+                          {sf.camera && (
+                            <div className="text-[10px] text-slate-500 truncate">{sf.camera}</div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handlePlaceSkippedWithCurrentGps(sf)}
+                        className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold shrink-0"
+                      >
+                        Use Current GPS
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
