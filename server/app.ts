@@ -4868,7 +4868,8 @@ export function createApiApp() {
     try {
       await ensureDeliveryModuleTables();
       const identifier = String(req.body?.identifier || '').trim();
-      const role = req.body?.role === 'dispatcher' ? 'dispatcher' : 'driver';
+      const rawRole = String(req.body?.role || 'driver').toLowerCase();
+      const role = rawRole === 'dispatcher' ? 'dispatcher' : rawRole === 'hotshot' ? 'hotshot' : 'driver';
       if (!identifier) {
         res.status(400).json({ error: 'Enter user email or Account UUID.' });
         return;
@@ -4898,6 +4899,31 @@ export function createApiApp() {
       res.json({ ok: true, member: { userId: Number(target.id), displayName: target.display_name, email: target.email, role } });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add member.' });
+    }
+  });
+
+  app.delete('/api/v1/modules/delivery/members/:userId', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const sub = await findUserDeliverySubscription(pool, user.id, String(meRow.rows[0]?.organization || ''));
+      if (!sub) {
+        res.status(403).json({ error: 'No active Delivery Module subscription.' });
+        return;
+      }
+      await pool.query(
+        `DELETE FROM company_module_members WHERE subscription_id = $1 AND user_id = $2`,
+        [sub.id, Number(req.params.userId)]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove personnel.' });
     }
   });
 

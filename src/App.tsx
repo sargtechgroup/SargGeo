@@ -142,6 +142,8 @@ export default function App() {
   const [trackingLightbox, setTrackingLightbox] = useState<{ src: string; title: string; subtitle: string } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [geoDudeOpen, setGeoDudeOpen] = useState(false);
+  const [deliveryActive, setDeliveryActive] = useState(false);
+  const [heroPromoMode, setHeroPromoMode] = useState<'gis' | 'delivery'>('gis');
   const [menuCustomizeMode, setMenuCustomizeMode] = useState(false);
   const [newHeaderName, setNewHeaderName] = useState('');
   const [editingHeaderId, setEditingHeaderId] = useState<string | null>(null);
@@ -285,6 +287,22 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Check whether this account has an active Delivery & Hotshot Module subscription
+  useEffect(() => {
+    if (!authUser) {
+      setDeliveryActive(false);
+      return;
+    }
+    fetch('/api/v1/modules/delivery/overview')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        setDeliveryActive(Boolean(data?.subscription));
+      })
+      .catch(() => {
+        setDeliveryActive(false);
+      });
+  }, [authUser?.id]);
+
   // Keep user marked ONLINE across all tabs (phone & web) with a lightweight 30s heartbeat
   useEffect(() => {
     if (!authUser) return;
@@ -419,8 +437,8 @@ export default function App() {
           </button>
         </div>
 
-        {/* Mode Switcher: GIS Mode <-> Delivery Mode */}
-        {!sidebarCollapsed && (
+        {/* Mode Switcher: GIS Mode <-> Delivery Mode (ONLY shown when account has Delivery active!) */}
+        {!sidebarCollapsed && deliveryActive && (
           <div className="px-3 pt-2.5 pb-1.5 shrink-0">
             <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 border border-slate-200/90 text-[11px] font-bold">
               <button
@@ -569,7 +587,9 @@ export default function App() {
           ) : sidebarCollapsed ? (
             /* Slim icon-only rail when collapsed */
             <div className="flex flex-col items-center gap-1.5">
-              {allNavTabs.map((tab) => {
+              {allNavTabs
+                .filter((tab) => deliveryActive || !DELIVERY_TABS.includes(tab.id))
+                .map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id;
                 return (
@@ -597,9 +617,18 @@ export default function App() {
           ) : (
             /* Expanded Slide-Down Groups */
             <>
-              {menuGroups.map((group) => {
+              {menuGroups
+                .filter((group) => {
+                  // Only show Delivery/Modules group when the account has Delivery Module active
+                  if (!deliveryActive && group.items.length > 0 && group.items.every((id) => DELIVERY_TABS.includes(id))) {
+                    return false;
+                  }
+                  return true;
+                })
+                .map((group) => {
                 const isOpen = openGroups[group.id] !== false;
                 const groupTabs = group.items
+                  .filter((id) => deliveryActive || !DELIVERY_TABS.includes(id))
                   .map((id) => allNavTabs.find((t) => t.id === id))
                   .filter((t): t is (typeof allNavTabs)[number] => Boolean(t));
                 const hasActiveChild = groupTabs.some((t) => t.id === activeTab);
@@ -973,6 +1002,112 @@ export default function App() {
       {activeTab === 'converter' && (
         <section className="border-b border-slate-200/70 bg-white/80">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-7 space-y-6">
+            {/* Main Page Platform Toggle: GIS Platform <-> Delivery & Hotshot Module */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex p-1 rounded-2xl bg-slate-100 border border-slate-200 shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => setHeroPromoMode('gis')}
+                  className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                    heroPromoMode === 'gis'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <MapIcon className="w-3.5 h-3.5 text-sky-400" />
+                  GIS, Land &amp; Field Mapping
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeroPromoMode('delivery')}
+                  className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                    heroPromoMode === 'delivery'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  Delivery &amp; Hotshot Module
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${
+                      heroPromoMode === 'delivery'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-sky-100 text-sky-700'
+                    }`}
+                  >
+                    {deliveryActive ? 'Active' : 'From $49/mo'}
+                  </span>
+                </button>
+              </div>
+              {deliveryActive && (
+                <button
+                  type="button"
+                  onClick={() => selectTab('delivery_map')}
+                  className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition"
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  Open Delivery Mode
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {heroPromoMode === 'delivery' ? (
+              /* Advertised Delivery & Hotshot Module Spotlight on Main Page */
+              <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-[#0a2f4d] to-sky-900 text-white p-6 sm:p-7 shadow-md border border-sky-400/20 space-y-5">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                  <div className="max-w-2xl space-y-2.5">
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/20 border border-sky-400/30 text-sky-200 text-[11px] font-bold uppercase tracking-wider">
+                      <Truck className="w-3.5 h-3.5" />
+                      Paid Monthly Company Add-On • Live Dispatch &amp; Hotshot
+                    </div>
+                    <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+                      Live Delivery &amp; Hotshot Dispatch — Built Right Into Your Map
+                    </h2>
+                    <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                      Switch your entire workspace into <strong>Delivery Mode</strong>. Dispatch street addresses, GPS coordinates, or Canadian LSDs directly to online drivers &amp; hotshot personnel, track live GPS kilometres and hours, save every job to your database, give clients their own Company Portal, and print instant invoices.
+                    </p>
+                  </div>
+                  <div className="rounded-2xl bg-white/10 backdrop-blur border border-white/15 p-4 min-w-[240px] space-y-2 shrink-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">Monthly Company Pricing</div>
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-3xl font-black font-mono">$49</span>
+                      <span className="text-xs text-slate-300">/mo Starter (2 users)</span>
+                    </div>
+                    <div className="text-[11px] text-slate-300">
+                      +$25/extra user • Fleet Pro $149/mo (6 users)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => selectTab('delivery')}
+                      className="w-full mt-2 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 transition"
+                    >
+                      {deliveryActive ? 'Open Delivery Dispatch' : 'Activate Delivery Module'}
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-white/10 text-xs">
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                    <div className="font-extrabold text-sky-300">Address, GPS &amp; LSD Map</div>
+                    <p className="text-[11px] text-slate-300 mt-1">Pin any street address, GPS, or oilfield LSD and assign it to an online driver in 1 click.</p>
+                  </div>
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                    <div className="font-extrabold text-sky-300">Delivery &amp; Hotshot Crew</div>
+                    <p className="text-[11px] text-slate-300 mt-1">Add drivers, hotshot personnel &amp; dispatchers with live speed, heading &amp; online tracking.</p>
+                  </div>
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                    <div className="font-extrabold text-sky-300">Live KM, Hours &amp; Invoices</div>
+                    <p className="text-[11px] text-slate-300 mt-1">Auto-track billable kilometres &amp; hours from phone GPS and print instant PDF invoices.</p>
+                  </div>
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                    <div className="font-extrabold text-sky-300">Company Client Portal</div>
+                    <p className="text-[11px] text-slate-300 mt-1">Let client companies request deliveries, view past cost history &amp; 1-click re-order routes.</p>
+                  </div>
+                </div>
+              </div>
+            ) : (
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
               <div className="max-w-2xl space-y-3">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-50 border border-sky-200/80 text-xs font-semibold text-sky-800">
@@ -1031,6 +1166,7 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* What You Get — Interactive Feature Showcase Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1461,6 +1597,7 @@ export default function App() {
           <DeliveryModule
             user={authUser}
             onOpenAuth={() => setAuthModalOpen(true)}
+            onSubscriptionChange={(active) => setDeliveryActive(active)}
             onLocatePointOnMap={(lat, lng, label, lsd) => {
               setPendingElevationFocus({
                 lat,
