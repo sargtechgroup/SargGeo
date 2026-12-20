@@ -56,7 +56,7 @@ import { ProjectWorkbench } from './components/ProjectWorkbench.tsx';
 import { LsdConverter } from './components/LsdConverter.tsx';
 import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
 import { ConnectHub } from './components/ConnectHub.tsx';
-import { DeliveryModule } from './components/DeliveryModule.tsx';
+import { DeliveryModule, type DeliveryModuleExternalAction } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
 import { DeliveryMap, type DeliveryMapFocusPoint } from './components/DeliveryMap.tsx';
 import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
@@ -148,6 +148,13 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [geoDudeOpen, setGeoDudeOpen] = useState(false);
   const [deliveryActive, setDeliveryActive] = useState(false);
+  const [deliveryAction, setDeliveryAction] = useState<DeliveryModuleExternalAction | null>(null);
+  const [openDeliveryGroups, setOpenDeliveryGroups] = useState<Record<string, boolean>>({
+    'del-dispatch': true,
+    'del-team': true,
+    'del-billing': true,
+    'del-help': false,
+  });
   const [consoleChooserOpen, setConsoleChooserOpen] = useState(false);
   const [heroPromoMode, setHeroPromoMode] = useState<'gis' | 'delivery'>('gis');
   const [menuCustomizeMode, setMenuCustomizeMode] = useState(false);
@@ -547,46 +554,242 @@ export default function App() {
         {/* Scrollable Navigation (Dedicated Delivery Command Suite in Delivery Mode, or Custom Slide-Down Groups in GIS Mode) */}
         <nav className="flex-1 overflow-y-auto px-2.5 py-1.5 space-y-2">
           {isDeliveryMode ? (
-            <div className="space-y-1.5 pt-1">
-              {!sidebarCollapsed && (
-                <div className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-sky-600">
-                  Delivery &amp; Dispatch
-                </div>
-              )}
-              {DELIVERY_TABS.map((tid) => {
-                const tab = allNavTabs.find((t) => t.id === tid);
-                if (!tab) return null;
-                const Icon = tab.icon;
-                const isActive = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => selectTab(tab.id)}
-                    title={`${tab.label} — ${tab.desc}`}
-                    className={`w-full rounded-xl transition flex items-center ${
-                      sidebarCollapsed ? 'justify-center h-11' : 'px-3 py-2.5 gap-2.5 text-left'
-                    } ${
-                      isActive
-                        ? 'bg-sky-600 text-white font-bold shadow-sm'
-                        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-                    }`}
-                  >
-                    <Icon className={`w-4.5 h-4.5 shrink-0 ${isActive ? 'text-white' : 'text-sky-600'}`} />
-                    {!sidebarCollapsed && (
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold leading-tight truncate">{tab.label}</div>
-                        <div className={`text-[10px] leading-tight truncate mt-0.5 ${isActive ? 'text-sky-100' : 'text-slate-500'}`}>
-                          {tab.desc}
+            sidebarCollapsed ? (
+              <div className="flex flex-col items-center gap-1.5 pt-1">
+                {DELIVERY_TABS.map((tid) => {
+                  const tab = allNavTabs.find((t) => t.id === tid);
+                  if (!tab) return null;
+                  const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => selectTab(tab.id)}
+                      title={`${tab.label} — ${tab.desc}`}
+                      className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+                        isActive
+                          ? 'bg-sky-600 text-white shadow-sm'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="w-4.5 h-4.5" />
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="space-y-2 pt-1">
+                {(
+                  [
+                    {
+                      id: 'del-dispatch',
+                      title: 'Dispatch & Live Map',
+                      items: [
+                        {
+                          id: 'delivery_map',
+                          label: 'Delivery Map',
+                          desc: 'Assign address / GPS / LSD',
+                          icon: MapIcon,
+                          active: activeTab === 'delivery_map',
+                          onClick: () => selectTab('delivery_map'),
+                        },
+                        {
+                          id: 'delivery',
+                          label: 'Dispatch Board',
+                          desc: 'Live jobs, km/hrs & invoices',
+                          icon: Truck,
+                          active: activeTab === 'delivery' && !deliveryAction,
+                          onClick: () => {
+                            setDeliveryAction(null);
+                            selectTab('delivery');
+                          },
+                        },
+                        {
+                          id: 'delivery_form',
+                          label: 'Create Delivery',
+                          desc: 'New job form + road quote',
+                          icon: ClipboardPlus,
+                          active: activeTab === 'delivery_form',
+                          onClick: () => selectTab('delivery_form'),
+                        },
+                      ],
+                    },
+                    {
+                      id: 'del-team',
+                      title: 'Fleet & Team',
+                      items: [
+                        {
+                          id: 'del-team-wizard',
+                          label: 'Add Team Wizard',
+                          desc: 'Onboard drivers & hotshot',
+                          icon: Users,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'team-wizard',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'team-wizard', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-personnel',
+                          label: 'Drivers & Personnel',
+                          desc: 'Manage active crew & roles',
+                          icon: Shield,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'personnel',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'personnel', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-connect',
+                          label: 'Account Connect',
+                          desc: 'Link accounts & share data',
+                          icon: ArrowLeftRight,
+                          active: activeTab === 'connect',
+                          onClick: () => selectTab('connect'),
+                        },
+                      ],
+                    },
+                    {
+                      id: 'del-billing',
+                      title: 'Pricing & Client Portal',
+                      items: [
+                        {
+                          id: 'del-company-pricing',
+                          label: 'Company Pricing',
+                          desc: 'Per km/mi, surcharges & rates',
+                          icon: Coins,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'company-pricing',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'company-pricing', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-plan-seats',
+                          label: 'Plan & Seats',
+                          desc: 'Starter / Fleet Pro seats',
+                          icon: SlidersHorizontal,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'plan-setup',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'plan-setup', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'company_portal',
+                          label: 'Company Portal',
+                          desc: 'Client history, costs & re-order',
+                          icon: Building2,
+                          active: activeTab === 'company_portal',
+                          onClick: () => selectTab('company_portal'),
+                        },
+                      ],
+                    },
+                    {
+                      id: 'del-help',
+                      title: 'Help & Support',
+                      items: [
+                        {
+                          id: 'del-faq',
+                          label: 'Instructions & FAQ',
+                          desc: 'Step-by-step Delivery guides',
+                          icon: HelpCircle,
+                          active: activeTab === 'faq',
+                          onClick: () => selectTab('faq'),
+                        },
+                        {
+                          id: 'del-geodude',
+                          label: 'Ask GEO Dude',
+                          desc: 'Quick help & conversions',
+                          icon: MessageSquare,
+                          active: geoDudeOpen,
+                          onClick: () => setGeoDudeOpen(true),
+                        },
+                      ],
+                    },
+                  ] as const
+                ).map((group) => {
+                  const isOpen = openDeliveryGroups[group.id] !== false;
+                  const hasActive = group.items.some((i) => i.active);
+                  return (
+                    <div
+                      key={group.id}
+                      className="rounded-xl border border-slate-200/80 bg-slate-50/70 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenDeliveryGroups((prev) => ({
+                            ...prev,
+                            [group.id]: prev[group.id] === false ? true : false,
+                          }))
+                        }
+                        className="w-full px-3 py-2 bg-white/90 hover:bg-sky-50/60 flex items-center justify-between gap-2 text-left transition"
+                      >
+                        <span
+                          className={`text-[10px] font-extrabold uppercase tracking-wider truncate ${
+                            hasActive ? 'text-sky-700' : 'text-slate-600'
+                          }`}
+                        >
+                          {group.title}
+                        </span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform duration-200 ${
+                            isOpen ? 'rotate-0' : '-rotate-90'
+                          }`}
+                        />
+                      </button>
+
+                      <div
+                        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+                          isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                        }`}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="p-1.5 space-y-1">
+                            {group.items.map((item) => {
+                              const Icon = item.icon;
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  onClick={item.onClick}
+                                  className={`w-full rounded-lg px-2.5 py-2 flex items-center gap-2.5 text-left transition ${
+                                    item.active
+                                      ? 'bg-sky-600 text-white font-bold shadow-xs'
+                                      : 'text-slate-700 hover:bg-white hover:text-slate-950'
+                                  }`}
+                                >
+                                  <Icon
+                                    className={`w-4 h-4 shrink-0 ${
+                                      item.active ? 'text-white' : 'text-sky-600'
+                                    }`}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-bold leading-tight truncate">
+                                      {item.label}
+                                    </div>
+                                    <div
+                                      className={`text-[10px] leading-tight truncate mt-0.5 ${
+                                        item.active ? 'text-sky-100' : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {item.desc}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
                       </div>
-                    )}
-                  </button>
-                );
-              })}
+                    </div>
+                  );
+                })}
 
-              {!sidebarCollapsed && (
-                <div className="pt-3 mt-3 border-t border-slate-200 px-1">
+                <div className="pt-2 mt-2 border-t border-slate-200 px-1">
                   <button
                     type="button"
                     onClick={() => selectTab('map')}
@@ -595,8 +798,8 @@ export default function App() {
                     ← Back to GIS Mode
                   </button>
                 </div>
-              )}
-            </div>
+              </div>
+            )
           ) : sidebarCollapsed ? (
             /* Slim icon-only rail when collapsed */
             <div className="flex flex-col items-center gap-1.5">
@@ -1687,6 +1890,7 @@ export default function App() {
             user={authUser}
             onOpenAuth={() => setAuthModalOpen(true)}
             onSubscriptionChange={(active) => setDeliveryActive(active)}
+            externalAction={deliveryAction}
             onLocatePointOnMap={(lat, lng, label, lsd) => {
               setDeliveryMapFocus({ lat, lng, label, lsd, ts: Date.now() });
               setActiveTab('delivery_map');

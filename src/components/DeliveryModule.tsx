@@ -105,11 +105,17 @@ interface SubscriptionInfo {
   pricingConfig?: CompanyPricingConfig;
 }
 
+export interface DeliveryModuleExternalAction {
+  kind: 'team-wizard' | 'company-pricing' | 'plan-setup' | 'personnel';
+  ts: number;
+}
+
 interface DeliveryModuleProps {
   user: GeoCenterUser | null;
   onOpenAuth: () => void;
   onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
   onSubscriptionChange?: (active: boolean) => void;
+  externalAction?: DeliveryModuleExternalAction | null;
 }
 
 function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -122,7 +128,13 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscriptionChange }: DeliveryModuleProps) {
+export function DeliveryModule({
+  user,
+  onOpenAuth,
+  onLocatePointOnMap,
+  onSubscriptionChange,
+  externalAction,
+}: DeliveryModuleProps) {
   const [loading, setLoading] = useState(true);
   const [hasAccess, setHasAccess] = useState(false);
   const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
@@ -133,6 +145,25 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
   const [showPricingSetup, setShowPricingSetup] = useState(false);
   const [showRateCard, setShowRateCard] = useState(false);
   const [teamWizardOpen, setTeamWizardOpen] = useState(false);
+  const personnelPanelRef = useRef<HTMLDivElement>(null);
+
+  // Respond to Delivery Mode sidebar slide-out deep links
+  useEffect(() => {
+    if (!externalAction) return;
+    if (externalAction.kind === 'team-wizard') {
+      setTeamWizardOpen(true);
+    } else if (externalAction.kind === 'company-pricing') {
+      setShowRateCard(true);
+      setShowPricingSetup(false);
+    } else if (externalAction.kind === 'plan-setup') {
+      setShowPricingSetup(true);
+      setShowRateCard(false);
+    } else if (externalAction.kind === 'personnel') {
+      setTimeout(() => {
+        personnelPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  }, [externalAction?.ts, externalAction?.kind]);
   const [companyPricing, setCompanyPricing] = useState<CompanyPricingConfig>(DEFAULT_COMPANY_PRICING_CONFIG);
 
   // Pricing configurator state
@@ -1044,7 +1075,10 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
               </form>
 
               {/* Company Online Drivers & Add Delivery / Hotshot Personnel Panel */}
-              <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
+              <div
+                ref={personnelPanelRef}
+                className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3"
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
