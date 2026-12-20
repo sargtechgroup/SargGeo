@@ -47,6 +47,7 @@ import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
 import { CookieConsentBanner } from './components/CookieConsentBanner.tsx';
+import { GeoDudeChat } from './components/GeoDudeChat.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
@@ -748,6 +749,28 @@ export default function App() {
         forceOpen={cookieSettingsOpen}
         onCloseForceOpen={() => setCookieSettingsOpen(false)}
         onOpenLegal={(tab) => setLegalTab(tab)}
+      />
+
+      {/* GEO Dude — Site Guide & In-Chat GIS/LSD/GPS/UTM Converter (Zero AI Icons) */}
+      <GeoDudeChat
+        onNavigateTab={(tab) => selectTab(tab as TabId)}
+        onOpenPricing={() => openPricing()}
+        onAddDatasetToMap={(ds) => {
+          setDatasets((prev) => (prev.some((x) => x.id === ds.id) ? prev : [...prev, ds]));
+          setMapFocusId(ds.id);
+          selectTab('map');
+        }}
+        onLocatePointOnMap={(lat, lng, label, lsd) => {
+          setPendingElevationFocus({
+            lat,
+            lng,
+            elevationM: 0,
+            distanceKm: 0,
+            label,
+            lsd,
+          });
+          selectTab('map');
+        }}
       />
 
       {/* Global Credits & Pricing Modal */}
