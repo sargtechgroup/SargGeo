@@ -71,10 +71,26 @@ interface OsmAuthStatus {
   user: { id: number; displayName: string; avatarUrl?: string } | null;
 }
 
+const ACTIVE_DATASETS_KEY = 'my_geocenter_active_datasets_v1';
+const TRANSIENT_LIVE_LAYER_IDS = new Set([
+  'live-ais-ships',
+  'live-road-cams',
+  'live-road-events',
+  'live-storm-alerts',
+  'live-wildfires',
+]);
+
 export default function App() {
   const { account, openPricing, refreshCredits } = useCredits();
   const [activeTab, setActiveTab] = useState<TabId>('converter');
-  const [datasets, setDatasets] = useState<ParsedDataset[]>([]);
+  const [datasets, setDatasets] = useState<ParsedDataset[]>(() => {
+    try {
+      const raw = localStorage.getItem(ACTIVE_DATASETS_KEY);
+      return raw ? (JSON.parse(raw) as ParsedDataset[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [mapFocusId, setMapFocusId] = useState<string | null>(null);
   const [osmStatus, setOsmStatus] = useState<OsmAuthStatus | null>(null);
   const [authUser, setAuthUser] = useState<GeoCenterUser | null>(null);
@@ -102,6 +118,16 @@ export default function App() {
     setMobileMenuOpen(false);
     setMapMenuOpen(false);
   };
+
+  // Persist user's active layers, points & sketches across browser refreshes
+  useEffect(() => {
+    try {
+      const persistable = datasets.filter((d) => !TRANSIENT_LIVE_LAYER_IDS.has(d.id));
+      localStorage.setItem(ACTIVE_DATASETS_KEY, JSON.stringify(persistable));
+    } catch {
+      // Ignore quota errors for very large uploaded files
+    }
+  }, [datasets]);
 
   // Sync user's UUID into the browser URL (/u/<uuid>) whenever signed in
   useEffect(() => {

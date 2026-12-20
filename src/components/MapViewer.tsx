@@ -173,6 +173,8 @@ const SAVED_LOCATIONS_KEY = 'my_geocenter_saved_locations_v1';
 const OVERLAY_COLORS_KEY = 'my_geocenter_overlay_colors_v1';
 const LAYER_FOLDERS_KEY = 'my_geocenter_layer_folders_v1';
 const LAYER_FOLDER_MAP_KEY = 'my_geocenter_layer_folder_map_v1';
+const LAYER_STYLES_KEY = 'my_geocenter_layer_styles_v1';
+const DRAWN_FEATURES_KEY = 'my_geocenter_drawn_features_v1';
 
 interface LayerFolderNode {
   id: string;
@@ -559,7 +561,14 @@ export function MapViewer({
   const [newFolderName, setNewFolderName] = useState('');
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renamingFolderText, setRenamingFolderText] = useState('');
-  const [layerStyles, setLayerStyles] = useState<Record<string, LayerStyle>>({});
+  const [layerStyles, setLayerStyles] = useState<Record<string, LayerStyle>>(() => {
+    try {
+      const raw = localStorage.getItem(LAYER_STYLES_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, LayerStyle>) : {};
+    } catch {
+      return {};
+    }
+  });
   const [editingStyleId, setEditingStyleId] = useState<string | null>(null);
   const [overlays, setOverlays] = useState<MapOverlayLayer[]>([]);
   const [overlayColors, setOverlayColors] = useState<Record<string, string>>(() => {
@@ -607,7 +616,14 @@ export function MapViewer({
   const [drawTool, setDrawTool] = useState<DrawTool>('none');
   const [drawName, setDrawName] = useState('');
   const [draftPts, setDraftPts] = useState<L.LatLng[]>([]);
-  const [drawnFeatures, setDrawnFeatures] = useState<GeoFeature[]>([]);
+  const [drawnFeatures, setDrawnFeatures] = useState<GeoFeature[]>(() => {
+    try {
+      const raw = localStorage.getItem(DRAWN_FEATURES_KEY);
+      return raw ? (JSON.parse(raw) as GeoFeature[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [cursorCoords, setCursorCoords] = useState<{ lat: number; lng: number; zoom: number }>({
@@ -1461,6 +1477,22 @@ export function MapViewer({
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYER_STYLES_KEY, JSON.stringify(layerStyles));
+    } catch {
+      // ignore quota
+    }
+  }, [layerStyles]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAWN_FEATURES_KEY, JSON.stringify(drawnFeatures));
+    } catch {
+      // ignore quota
+    }
+  }, [drawnFeatures]);
 
   useEffect(() => {
     if (focusDatasetId) setSelectedTableId(focusDatasetId);
