@@ -12,10 +12,16 @@ import {
   Plus,
   Layers,
   AlertCircle,
+  Grid2x2,
+  CheckCircle2,
+  ArrowLeft,
+  Coins,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from '../engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from '../data/sampleDatasets.ts';
 import { wktToGeometry } from '../engine/wkt.ts';
+import { estimateSurveyToolCost } from '../engine/credits.ts';
+import { useCredits } from '../context/CreditsContext.tsx';
 import {
   COLOR_SWATCHES,
   GOOGLE_POINT_ICONS,
@@ -80,6 +86,28 @@ const WMS_PRESETS = [
   },
 ];
 
+const AUTO_LSD_KEYS = new Set(['LSD', 'lsd', 'LSD_Quarter', 'LSD_Section', 'LSD_Township', 'LSD_Range', 'LSD_Meridian']);
+
+function stripAutoLsd(list: ParsedDataset[]): ParsedDataset[] {
+  return list.map((ds) => {
+    if (!ds.geojson?.features) return ds;
+    return {
+      ...ds,
+      columns: ds.columns.filter((c) => !AUTO_LSD_KEYS.has(c)),
+      geojson: {
+        ...ds.geojson,
+        features: ds.geojson.features.map((f) => {
+          const nextProps: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(f.properties || {})) {
+            if (!AUTO_LSD_KEYS.has(k)) nextProps[k] = v;
+          }
+          return { ...f, properties: nextProps };
+        }),
+      },
+    };
+  });
+}
+
 export function AddDataModal({
   datasets,
   onClose,
@@ -87,12 +115,17 @@ export function AddDataModal({
   onAddOverlay,
   onFocusDataset,
 }: AddDataModalProps) {
+  const { spendCredits } = useCredits();
   const fileRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<SourceTab>('library');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | 'vector' | 'raster'>('all');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Import Wizard step: lets user choose Free (no LSD) vs Paid Auto-LSD before adding to map
+  const [pendingImport, setPendingImport] = useState<ParsedDataset[] | null>(null);
+  const [includeLsd, setIncludeLsd] = useState<boolean>(false);
 
   // Custom Layer Style (Line color, width & Google-style point icon)
   const [style, setStyle] = useState<LayerStyle>({
@@ -119,14 +152,46 @@ export function AddDataModal({
   // URL state
   const [remoteUrl, setRemoteUrl] = useState('');
 
+  const stageForImportWizard = (parsed: ParsedDataset[]) => {
+    const hasVectorWithLsd = parsed.some(
+      (d) =>
+        d.dataType === 'vector' &&
+        d.geojson?.features?.some((f) => Boolean(f.properties?.LSD))
+    );
+    if (!hasVectorWithLsd) {
+      onAddDatasets(parsed, style);
+      onClose();
+      return;
+    }
+    setPendingImport(parsed);
+    setIncludeLsd(false);
+  };
+
+  const handleConfirmImportWizard = async () => {
+    if (!pendingImport) return;
+    const totalFeatures = pendingImport.reduce((sum, d) => sum + (d.featureCount || 0), 0);
+    const lsdCost = estimateSurveyToolCost(Math.max(1, totalFeatures));
+    if (includeLsd) {
+      const ok = await spendCredits(
+        lsdCost,
+        `Map Import Auto-LSD (${pendingImport.map((d) => d.name).join(', ')} · ${totalFeatures} features)`
+      );
+      if (!ok) return;
+      onAddDatasets(pendingImport, style);
+    } else {
+      onAddDatasets(stripAutoLsd(pendingImport), style);
+    }
+    setPendingImport(null);
+    onClose();
+  };
+
   const handleUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setBusy(true);
     setError(null);
     try {
       const parsed = await parseUploadedFiles(Array.from(files));
-      onAddDatasets(parsed, style);
-      onClose();
+      stageForImportWizard(parsed);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to parse files.');
     } finally {
@@ -198,8 +263,7 @@ export function AddDataModal({
           features: [{ type: 'Feature', geometry: wktGeom, properties: { name: pasteName || 'WKT Shape' } }],
         });
         const parsed = await parseUploadedFiles([new File([geo], `${pasteName || 'pasted'}.geojson`)]);
-        onAddDatasets(parsed, style);
-        onClose();
+        stageForImportWizard(parsed);
         return;
       }
 
@@ -212,8 +276,7 @@ export function AddDataModal({
         : '.csv';
       const file = new File([raw], `${pasteName.trim() || 'pasted_data'}${ext}`);
       const parsed = await parseUploadedFiles([file]);
-      onAddDatasets(parsed, style);
-      onClose();
+      stageForImportWizard(parsed);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not parse pasted data.');
     } finally {
@@ -236,8 +299,7 @@ export function AddDataModal({
       const guessedName = url.split('/').pop()?.split('?')[0] || 'remote_layer.geojson';
       const file = new File([text], guessedName);
       const parsed = await parseUploadedFiles([file]);
-      onAddDatasets(parsed, style);
-      onClose();
+      stageForImportWizard(parsed);
     } catch (e) {
       setError(
         `Could not load URL (make sure the server allows CORS): ${e instanceof Error ? e.message : String(e)}`
@@ -252,6 +314,174 @@ export function AddDataModal({
     if (!search.trim()) return true;
     return d.name.toLowerCase().includes(search.toLowerCase()) || d.sourceFormat.toLowerCase().includes(search.toLowerCase());
   });
+
+  if (pendingImport) {
+    const totalFeatures = pendingImport.reduce((sum, d) => sum + (d.featureCount || 0), 0);
+    const lsdCost = estimateSurveyToolCost(Math.max(1, totalFeatures));
+    const firstDs = pendingImport[0];
+    const previewCols = (firstDs?.columns || []).filter((c) => !AUTO_LSD_KEYS.has(c)).slice(0, 5);
+    const previewRows = (firstDs?.geojson?.features || []).slice(0, 5);
+
+    return (
+      <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6">
+        <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
+          {/* Wizard Header */}
+          <div className="px-5 py-4 bg-gradient-to-r from-slate-900 via-slate-800 to-sky-900 text-white flex items-center justify-between">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                Map Import Wizard
+              </div>
+              <h2 className="font-extrabold text-base">
+                {pendingImport.map((d) => d.name).join(', ')}
+              </h2>
+              <p className="text-xs text-slate-300 mt-0.5">
+                {pendingImport.length} {pendingImport.length === 1 ? 'layer' : 'layers'} · {totalFeatures} features · {firstDs?.detectedCrs || 'EPSG:4326'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            {/* Option Cards: Free (No LSD) vs Paid (With Auto-LSD) */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Choose Legal Subdivision (LSD) Option
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIncludeLsd(false)}
+                  className={`p-4 rounded-2xl border-2 text-left transition space-y-1.5 ${
+                    !includeLsd
+                      ? 'border-sky-500 bg-sky-50/70 shadow-sm'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-sky-600" />
+                      Import Without LSD
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                      FREE · 0.00 cr
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Plot all {totalFeatures} features onto the map with your original file attributes only (no auto-LSD tagging).
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIncludeLsd(true)}
+                  className={`p-4 rounded-2xl border-2 text-left transition space-y-1.5 ${
+                    includeLsd
+                      ? 'border-amber-500 bg-amber-50/70 shadow-sm'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <Grid2x2 className="w-4 h-4 text-amber-600" />
+                      Include Auto-LSD Tags
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-200 text-amber-950 text-[10px] font-extrabold font-mono">
+                      {lsdCost.toFixed(2)} cr
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Automatically calculate &amp; attach exact Canadian ATS/DLS <strong>LSD</strong> to all {totalFeatures} features for popups, Workbench &amp; exports.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            {/* Compact Spreadsheet Preview */}
+            {previewRows.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Data Preview (first {previewRows.length} of {totalFeatures} features)
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-[11px] text-left">
+                    <thead className="bg-slate-50 text-slate-500 font-semibold">
+                      <tr>
+                        <th className="px-2.5 py-1.5">#</th>
+                        {previewCols.map((col) => (
+                          <th key={col} className="px-2.5 py-1.5 truncate max-w-[120px]">
+                            {col}
+                          </th>
+                        ))}
+                        <th className="px-2.5 py-1.5 text-amber-700">LSD</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {previewRows.map((f, idx) => (
+                        <tr key={idx}>
+                          <td className="px-2.5 py-1.5 font-mono text-slate-400">{idx + 1}</td>
+                          {previewCols.map((col) => (
+                            <td key={col} className="px-2.5 py-1.5 text-slate-700 truncate max-w-[120px]">
+                              {String(f.properties?.[col] ?? '—')}
+                            </td>
+                          ))}
+                          <td className="px-2.5 py-1.5 font-mono">
+                            {includeLsd ? (
+                              <span className="text-amber-800 font-bold">Included ({lsdCost.toFixed(2)} cr)</span>
+                            ) : (
+                              <span className="text-slate-400 italic">Excluded</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Footer Actions */}
+          <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setPendingImport(null)}
+              className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmImportWizard}
+              className={`px-5 py-2.5 rounded-xl text-xs font-extrabold flex items-center gap-2 shadow-sm transition ${
+                includeLsd
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                  : 'bg-sky-600 hover:bg-sky-500 text-white'
+              }`}
+            >
+              {includeLsd ? (
+                <>
+                  <Coins className="w-4 h-4" />
+                  Pay {lsdCost.toFixed(2)} cr &amp; Import with LSD
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-4 h-4" />
+                  Import Without LSD (Free)
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6">
