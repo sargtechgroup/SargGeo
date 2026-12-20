@@ -42,6 +42,21 @@ import {
   parseNetpbm,
   writeNetpbmPgm,
 } from './extraFormatsWave2.ts';
+import {
+  parseArcInfoE00,
+  parseCityGml,
+  parseVdv451,
+  writeVdv451,
+  parseDeLormeGpl,
+  parseOziMapCalibration,
+  parseGdalVrtFootprint,
+  parseHf2,
+  writeHf2,
+  parseTerragenTer,
+  writeTerragenTer,
+  parseDted,
+  parseEnviRawRaster,
+} from './extraFormatsWave3.ts';
 
 export interface GeoFeature {
   type: 'Feature';
@@ -1239,11 +1254,159 @@ export async function parseUploadedFiles(files: File[]): Promise<ParsedDataset[]
       continue;
     }
 
-    // WAsP Terrain Contours (.map)
+    // WAsP Terrain Contours (.map) OR OziExplorer MAP Calibration (.map)
     if (ext === '.map') {
       const text = new TextDecoder().decode(item.buffer);
-      datasets.push(summarizeVector(baseName, 'WAsP .map', parseWaspMap(text), 'EPSG:4326'));
+      if (text.includes('OziExplorer Map Data File') || text.includes('MMPLL,')) {
+        datasets.push(summarizeVector(baseName, 'OziExplorer MAP Calibration', parseOziMapCalibration(text), 'EPSG:4326'));
+      } else {
+        datasets.push(summarizeVector(baseName, 'WAsP .map', parseWaspMap(text), 'EPSG:4326'));
+      }
       continue;
+    }
+
+    // Arc/Info E00 ASCII Coverage (.e00)
+    if (ext === '.e00') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'Arc/Info E00 Coverage', parseArcInfoE00(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // CityGML (.citygml)
+    if (ext === '.citygml') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'CityGML', parseCityGml(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // VDV-451 / VDV-452 Public Transport (.x10)
+    if (ext === '.x10') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'VDV-451 / VDV-452', parseVdv451(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // DeLorme GPL Track Log (.gpl)
+    if (ext === '.gpl') {
+      datasets.push(summarizeVector(baseName, 'DeLorme GPL', parseDeLormeGpl(item.buffer), 'EPSG:4326'));
+      continue;
+    }
+
+    // GDAL Virtual Raster (.vrt)
+    if (ext === '.vrt') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'GDAL Virtual Raster (VRT)', parseGdalVrtFootprint(text, baseName), 'EPSG:4326'));
+      continue;
+    }
+
+    // HF2 Heightfield (.hf2)
+    if (ext === '.hf2') {
+      const grid = parseHf2(item.buffer);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'HF2 Heightfield',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Terragen Terrain (.ter, .terrain)
+    if (ext === '.ter' || ext === '.terrain') {
+      const grid = parseTerragenTer(item.buffer);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'Terragen Terrain',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Military Elevation Data DTED (.dt0, .dt1, .dt2)
+    if (['.dt0', '.dt1', '.dt2'].includes(ext)) {
+      const grid = parseDted(item.buffer);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: `Military DTED (${ext.toUpperCase()})`,
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // ENVI / ESRI Header-Labelled Raw Raster (.bil, .bsq, .bip + .hdr)
+    if (['.bil', '.bsq', '.bip'].includes(ext)) {
+      const hdrEntry = looseFiles.find(
+        (other) => other.name.toLowerCase().replace(/\.[^.]+$/, '') === baseName.toLowerCase() && getExtension(other.name) === '.hdr'
+      );
+      if (hdrEntry) {
+        const hdrText = new TextDecoder().decode(hdrEntry.buffer);
+        const grid = parseEnviRawRaster(item.buffer, hdrText);
+        if (grid) {
+          datasets.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: baseName,
+            sourceFormat: `ENVI / ESRI Raw (${ext.toUpperCase()})`,
+            dataType: 'raster',
+            detectedCrs: 'EPSG:4326',
+            featureCount: grid.ncols * grid.nrows,
+            geometryTypes: ['Raster Grid'],
+            columns: [],
+            rasterInfo: {
+              fileName: item.name,
+              mimeType: 'application/octet-stream',
+              width: grid.ncols,
+              height: grid.nrows,
+              asciiGrid: grid,
+            },
+            warnings: [],
+          });
+          continue;
+        }
+      }
     }
 
     // SOSI Norway (.sos)
@@ -2261,6 +2424,18 @@ export async function convertDataset(
         warnings,
       };
     }
+    case 'vdv': {
+      const text = writeVdv451(reprojected, dataset.name.toUpperCase().replace(/[^A-Z0-9_]/g, '_'));
+      return {
+        fileName: `${dataset.name}.x10`,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs: 'EPSG:4326',
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
     default: {
       const text = JSON.stringify(reprojected, null, 2);
       return {
@@ -2352,6 +2527,32 @@ async function convertRasterDataset(
       mimeType: 'image/x-portable-graymap',
       blob: new Blob([text], { type: 'image/x-portable-graymap' }),
       textPreview: text.slice(0, 2000),
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'hf2' && info.asciiGrid) {
+    const bytes = writeHf2(info.asciiGrid);
+    return {
+      fileName: `${dataset.name}.hf2`,
+      mimeType: 'application/octet-stream',
+      blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+      textPreview: `HF2 Heightfield (.hf2)\nGrid: ${info.asciiGrid.ncols} × ${info.asciiGrid.nrows} • Size: ${bytes.byteLength} bytes`,
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'terragen' && info.asciiGrid) {
+    const bytes = writeTerragenTer(info.asciiGrid);
+    return {
+      fileName: `${dataset.name}.ter`,
+      mimeType: 'application/octet-stream',
+      blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+      textPreview: `Terragen Terrain (.ter)\nGrid: ${info.asciiGrid.ncols} × ${info.asciiGrid.nrows} • Size: ${bytes.byteLength} bytes`,
       appliedCrs: options.targetCrs,
       featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
       warnings: [],
