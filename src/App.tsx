@@ -35,6 +35,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Check,
+  MessageSquare,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -127,6 +128,7 @@ export default function App() {
   const [mapMenuOpen, setMapMenuOpen] = useState(false);
   const [trackingLightbox, setTrackingLightbox] = useState<{ src: string; title: string; subtitle: string } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [geoDudeOpen, setGeoDudeOpen] = useState(false);
   const [menuCustomizeMode, setMenuCustomizeMode] = useState(false);
   const [newHeaderName, setNewHeaderName] = useState('');
   const [editingHeaderId, setEditingHeaderId] = useState<string | null>(null);
@@ -337,17 +339,25 @@ export default function App() {
         }`}
       >
         {/* Sidebar Brand + Collapse Toggle */}
-        <div className="h-16 px-3 flex items-center justify-between gap-2 border-b border-slate-200/80 shrink-0">
+        <div
+          className={`px-3 flex items-center border-b border-slate-200/80 shrink-0 ${
+            sidebarCollapsed
+              ? 'flex-col justify-center gap-2 py-3'
+              : 'h-16 justify-between gap-2'
+          }`}
+        >
           <button
             type="button"
             onClick={() => selectTab('converter')}
-            className="flex items-center gap-2.5 text-left group min-w-0"
+            className={`flex items-center gap-2.5 text-left group ${
+              sidebarCollapsed ? 'justify-center' : 'min-w-0'
+            }`}
             title="My GeoCenter Home"
           >
             <img
               src="/logo.jpg"
               alt="My GeoCenter Logo"
-              className="w-9 h-9 rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition shrink-0"
+              className="w-9 h-9 aspect-square rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition shrink-0"
             />
             {!sidebarCollapsed && (
               <div className="min-w-0">
@@ -658,8 +668,39 @@ export default function App() {
           )}
         </nav>
 
-        {/* Bottom Pinned Credits & Account Panel */}
+        {/* Bottom Pinned GEO Dude, Credits & Account Panel */}
         <div className="p-2.5 border-t border-slate-200/80 space-y-2 bg-slate-50/70 shrink-0">
+          {/* GEO Dude Launcher in Left Sidebar (never overlaps map or conversion buttons!) */}
+          <button
+            type="button"
+            onClick={() => setGeoDudeOpen((v) => !v)}
+            className={`w-full rounded-xl transition flex items-center ${
+              sidebarCollapsed ? 'justify-center p-1.5' : 'justify-between px-2.5 py-2 gap-2'
+            } ${
+              geoDudeOpen
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'bg-slate-900 hover:bg-slate-800 text-white shadow-xs'
+            }`}
+            title="Open GEO Dude — Site Guide & In-Chat Converter"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <img
+                src="/logo.jpg"
+                alt="GEO Dude"
+                className="w-7 h-7 aspect-square rounded-full object-cover ring-1 ring-sky-400 shrink-0"
+              />
+              {!sidebarCollapsed && (
+                <div className="text-left min-w-0">
+                  <div className="text-xs font-extrabold leading-none truncate">GEO Dude</div>
+                  <div className="text-[9px] text-sky-300 font-semibold mt-0.5 leading-none truncate">
+                    Convert &amp; Help
+                  </div>
+                </div>
+              )}
+            </div>
+            {!sidebarCollapsed && <MessageSquare className="w-3.5 h-3.5 text-sky-300 shrink-0" />}
+          </button>
+
           <button
             type="button"
             onClick={() => openPricing()}
@@ -1409,6 +1450,9 @@ export default function App() {
 
       {/* GEO Dude — Site Guide & In-Chat GIS/LSD/GPS/UTM Converter (Zero AI Icons) */}
       <GeoDudeChat
+        externalOpen={geoDudeOpen}
+        onExternalOpenChange={setGeoDudeOpen}
+        sidebarCollapsed={sidebarCollapsed}
         onNavigateTab={(tab) => selectTab(tab as TabId)}
         onOpenPricing={() => openPricing()}
         onAddDatasetToMap={(ds) => {

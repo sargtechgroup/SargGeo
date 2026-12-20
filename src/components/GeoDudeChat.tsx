@@ -6,7 +6,6 @@ import {
   Download,
   Map as MapIcon,
   Compass,
-  MessageSquare,
   FileSpreadsheet,
   ArrowRight,
 } from 'lucide-react';
@@ -25,6 +24,9 @@ interface GeoDudeChatProps {
   onOpenPricing: () => void;
   onAddDatasetToMap: (ds: ParsedDataset) => void;
   onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
+  externalOpen?: boolean;
+  onExternalOpenChange?: (open: boolean) => void;
+  sidebarCollapsed?: boolean;
 }
 
 interface ChatMessage {
@@ -141,9 +143,17 @@ export function GeoDudeChat({
   onOpenPricing,
   onAddDatasetToMap,
   onLocatePointOnMap,
+  externalOpen,
+  onExternalOpenChange,
+  sidebarCollapsed = false,
 }: GeoDudeChatProps) {
   const { account, spendCredits } = useCredits();
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = externalOpen !== undefined ? externalOpen : internalOpen;
+  const setOpen = (v: boolean) => {
+    setInternalOpen(v);
+    onExternalOpenChange?.(v);
+  };
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [stagedDataset, setStagedDataset] = useState<ParsedDataset | null>(null);
@@ -709,32 +719,29 @@ export function GeoDudeChat({
         }}
       />
 
-      {/* Floating GEO Dude Launcher Button (Compact Circle on Phones so it never overlaps GPS/Weather HUD) */}
+      {/* Mobile-Only Floating GEO Dude Launcher (Desktop launches from the Left Sidebar so it never covers map/export buttons!) */}
       {!open && (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="fixed bottom-20 md:bottom-4 right-3 sm:right-4 z-[480] p-1.5 sm:pl-2 sm:pr-3.5 sm:py-2 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-2xl shadow-slate-900/35 ring-2 ring-white/90 flex items-center gap-2 transition active:scale-95"
+          className="md:hidden fixed bottom-20 right-3 z-[480] p-1.5 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-2xl shadow-slate-900/35 ring-2 ring-white/90 flex items-center gap-2 transition active:scale-95"
           title="Open GEO Dude — Site Guide & In-Chat Converter"
         >
           <img
             src="/logo.jpg"
             alt="GEO Dude"
-            className="w-8 h-8 sm:w-7 sm:h-7 rounded-full object-cover ring-1 ring-sky-400"
+            className="w-8 h-8 rounded-full object-cover ring-1 ring-sky-400"
           />
-          <div className="hidden sm:block text-left">
-            <div className="text-xs font-extrabold leading-none">GEO Dude</div>
-            <div className="text-[9px] text-sky-300 font-semibold mt-0.5 leading-none">
-              Convert &amp; Help
-            </div>
-          </div>
-          <MessageSquare className="hidden sm:block w-3.5 h-3.5 text-sky-400 ml-0.5" />
         </button>
       )}
 
-      {/* GEO Dude Chat Window */}
+      {/* GEO Dude Chat Window (Docked next to Left Sidebar on Desktop so it never blocks right-side buttons) */}
       {open && (
-        <div className="fixed bottom-20 md:bottom-5 right-3 left-3 sm:left-auto sm:w-[400px] z-[660] bg-white rounded-3xl shadow-2xl border border-slate-200 flex flex-col max-h-[76dvh] overflow-hidden">
+        <div
+          className={`fixed bottom-20 md:bottom-5 left-3 right-3 md:right-auto md:w-[400px] z-[660] bg-white rounded-3xl shadow-2xl border border-slate-200 flex flex-col max-h-[76dvh] overflow-hidden ${
+            sidebarCollapsed ? 'md:left-[84px]' : 'md:left-[268px]'
+          }`}
+        >
           {/* Header */}
           <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
