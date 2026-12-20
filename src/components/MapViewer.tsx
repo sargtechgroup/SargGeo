@@ -680,6 +680,16 @@ export function MapViewer({
   const [shipsAutoRefresh, setShipsAutoRefresh] = useState(false);
   const [shipsLastUpdated, setShipsLastUpdated] = useState<string | null>(null);
   const [landBusy, setLandBusy] = useState(false);
+  const [snowHover, setSnowHover] = useState<{
+    loading: boolean;
+    available: boolean;
+    depthCm?: number;
+    depthIn?: number;
+    band?: string;
+    x: number;
+    y: number;
+    visible: boolean;
+  } | null>(null);
 
   const quickOverlays = useMemo(() => getQuickMapOverlays(), []);
 
@@ -1026,6 +1036,97 @@ export function MapViewer({
       }
     }
   }, [overlays, overlayColors]);
+
+  // Live Snow Depth hover & tap readout whenever a snow overlay is enabled
+  const hasSnowOverlay = overlays.some(
+    (o) =>
+      o.visible &&
+      (o.id === 'preset-eccc-snow' || o.id === 'preset-noaa-snow' || o.id === 'preset-nasa-snow')
+  );
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !hasSnowOverlay) {
+      setSnowHover(null);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const querySnow = (lat: number, lng: number, x: number, y: number, immediate = false) => {
+      if (timer) clearTimeout(timer);
+      const run = async () => {
+        if (controller) controller.abort();
+        controller = new AbortController();
+        setSnowHover((prev) => ({
+          loading: true,
+          available: prev?.available ?? false,
+          depthCm: prev?.depthCm,
+          depthIn: prev?.depthIn,
+          band: prev?.band,
+          x,
+          y,
+          visible: true,
+        }));
+        try {
+          const resp = await fetch(
+            `/api/v1/weather/snow-depth?lat=${lat.toFixed(4)}&lng=${lng.toFixed(4)}`,
+            { signal: controller.signal }
+          );
+          if (!resp.ok) return;
+          const data = (await resp.json()) as {
+            available?: boolean;
+            depthCm?: number;
+            depthIn?: number;
+            band?: string;
+          };
+          setSnowHover({
+            loading: false,
+            available: Boolean(data.available),
+            depthCm: data.depthCm,
+            depthIn: data.depthIn,
+            band: data.band,
+            x,
+            y,
+            visible: true,
+          });
+        } catch {
+          // aborted or network error
+        }
+      };
+
+      if (immediate) {
+        run();
+      } else {
+        setSnowHover((prev) => (prev ? { ...prev, x, y, visible: true } : null));
+        timer = setTimeout(run, 220);
+      }
+    };
+
+    const onMove = (e: L.LeafletMouseEvent) => {
+      querySnow(e.latlng.lat, e.latlng.lng, e.containerPoint.x, e.containerPoint.y, false);
+    };
+    const onClick = (e: L.LeafletMouseEvent) => {
+      querySnow(e.latlng.lat, e.latlng.lng, e.containerPoint.x, e.containerPoint.y, true);
+    };
+    const onOut = () => {
+      if (timer) clearTimeout(timer);
+      setSnowHover((prev) => (prev ? { ...prev, visible: false } : null));
+    };
+
+    map.on('mousemove', onMove);
+    map.on('click', onClick);
+    map.on('mouseout', onOut);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (controller) controller.abort();
+      map.off('mousemove', onMove);
+      map.off('click', onClick);
+      map.off('mouseout', onOut);
+    };
+  }, [hasSnowOverlay, mapReady]);
 
   // Map click handler for Measure & Draw tools
   useEffect(() => {
@@ -2986,9 +3087,46 @@ export function MapViewer({
             </div>
           )}
 
-          {/* Bottom-Left Live Coordinates & Zoom HUD */}
-          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px] pointer-events-none">
-            {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
+          {/* Floating Cursor Snow Depth Tooltip (when hovering with Snow Overlay active) */}
+          {hasSnowOverlay && snowHover?.visible && snowHover.available && (
+            <div
+              style={{
+                left: `${Math.min(snowHover.x + 16, window.innerWidth - 190)}px`,
+                top: `${Math.max(12, snowHover.y - 42)}px`,
+              }}
+              className="absolute z-[420] pointer-events-none px-2.5 py-1.5 rounded-xl bg-slate-900/90 backdrop-blur-xs text-white shadow-lg border border-sky-400/40 flex items-center gap-1.5 text-[11px] font-semibold whitespace-nowrap"
+            >
+              <span className="text-sky-300">❄</span>
+              <span className="font-mono">
+                {snowHover.depthCm !== undefined && snowHover.depthCm > 0
+                  ? `${snowHover.depthCm} cm (${snowHover.depthIn} in)`
+                  : '0 cm (No snow)'}
+              </span>
+            </div>
+          )}
+
+          {/* Bottom-Left Live Coordinates & Snow Depth HUD */}
+          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none">
+            <div className="px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px]">
+              {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
+            </div>
+            {hasSnowOverlay && snowHover && (
+              <div className="px-2.5 py-1 rounded-lg bg-sky-900/90 backdrop-blur-xs text-sky-100 font-mono text-[10px] sm:text-[11px] border border-sky-400/40 flex items-center gap-1.5">
+                <span>❄</span>
+                {snowHover.loading && !snowHover.available ? (
+                  <span>Reading snow...</span>
+                ) : snowHover.available ? (
+                  <span>
+                    Snow:{' '}
+                    {snowHover.depthCm && snowHover.depthCm > 0
+                      ? `${snowHover.depthCm} cm (${snowHover.depthIn} in)`
+                      : '0 cm'}
+                  </span>
+                ) : (
+                  <span>No snow data here</span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Desktop Centered Bottom Middle Menu Button (Mobile uses the raised center bottom-bar button) */}

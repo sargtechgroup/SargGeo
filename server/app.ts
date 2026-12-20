@@ -2045,6 +2045,64 @@ export function createApiApp() {
     }
   });
 
+  const snowDepthCache = new Map<string, { ts: number; data: Record<string, unknown> }>();
+
+  app.get('/api/v1/weather/snow-depth', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng are required.' });
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const cached = snowDepthCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 10 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+
+    const d = 0.04;
+    const bbox = `${(lat - d).toFixed(4)},${(lng - d).toFixed(4)},${(lat + d).toFixed(4)},${(lng + d).toFixed(4)}`;
+    const url =
+      `https://geo.weather.gc.ca/geomet?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo` +
+      `&LAYERS=HRDPS.CONTINENTAL_SD&QUERY_LAYERS=HRDPS.CONTINENTAL_SD&INFO_FORMAT=application/json` +
+      `&I=50&J=50&WIDTH=101&HEIGHT=101&CRS=EPSG:4326&BBOX=${encodeURIComponent(bbox)}`;
+
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.json({ available: false, lat, lng });
+        return;
+      }
+      const json = (await r.json()) as {
+        features?: { properties?: { value?: number | null; class?: string; time?: string } }[];
+      };
+      const props = json.features?.[0]?.properties;
+      const valM = typeof props?.value === 'number' && Number.isFinite(props.value) ? Math.max(0, props.value) : null;
+      const payload =
+        valM !== null
+          ? {
+              available: true,
+              lat,
+              lng,
+              depthM: Number(valM.toFixed(3)),
+              depthCm: Number((valM * 100).toFixed(1)),
+              depthIn: Number((valM * 39.3701).toFixed(1)),
+              band: props?.class || '',
+              updated: props?.time || '',
+              source: 'ECCC HRDPS 2.5 km',
+            }
+          : { available: false, lat, lng };
+
+      if (snowDepthCache.size > 400) snowDepthCache.clear();
+      snowDepthCache.set(cacheKey, { ts: Date.now(), data: payload });
+      res.json(payload);
+    } catch {
+      res.json({ available: false, lat, lng });
+    }
+  });
+
   app.get('/api/v1/land/search', async (req, res) => {
     try {
       const lsdQuery = String(req.query.lsd || '').trim();
