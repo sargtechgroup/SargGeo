@@ -188,6 +188,24 @@ async function ensureLastSeenColumn(pool: ReturnType<typeof getPool>) {
   if (lastSeenColumnEnsured || !pool) return;
   try {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT NOW()`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS live_field_tracks (
+        user_id             BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        is_live             BOOLEAN NOT NULL DEFAULT FALSE,
+        share_with_approved BOOLEAN NOT NULL DEFAULT TRUE,
+        lat                 DOUBLE PRECISION,
+        lng                 DOUBLE PRECISION,
+        speed_kmh           DOUBLE PRECISION DEFAULT 0,
+        speed_limit_kmh     INTEGER,
+        heading_deg         INTEGER,
+        compass             TEXT NOT NULL DEFAULT '',
+        lsd                 TEXT NOT NULL DEFAULT '',
+        road_name           TEXT NOT NULL DEFAULT '',
+        trail_points        JSONB NOT NULL DEFAULT '[]'::jsonb,
+        pins                JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
     lastSeenColumnEnsured = true;
   } catch {
     // ignore if restricted
@@ -3755,8 +3773,8 @@ export function createApiApp() {
               SELECT 1 FROM account_connections c
               WHERE c.status = 'accepted'
                 AND (
-                  (c.requester_user_id = $1 AND c.addressee_user_id = u.id)
-                  OR (c.addressee_user_id = $1 AND c.requester_user_id = u.id)
+                  (c.requester_id = $1 AND c.recipient_id = u.id)
+                  OR (c.recipient_id = $1 AND c.requester_id = u.id)
                 )
             ) AS is_connected
          FROM users u
@@ -3772,8 +3790,8 @@ export function createApiApp() {
                SELECT 1 FROM account_connections c
                WHERE c.status = 'accepted'
                  AND (
-                   (c.requester_user_id = $1 AND c.addressee_user_id = u.id)
-                   OR (c.addressee_user_id = $1 AND c.requester_user_id = u.id)
+                   (c.requester_id = $1 AND c.recipient_id = u.id)
+                   OR (c.recipient_id = $1 AND c.requester_id = u.id)
                  )
              )
            )
