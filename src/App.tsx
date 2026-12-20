@@ -596,19 +596,32 @@ export default function App() {
                         },
                         {
                           id: 'delivery',
-                          label: 'Dispatch Board',
-                          desc: 'Live jobs, km/hrs & invoices',
+                          label: 'Live Dispatch & Invoices',
+                          desc: 'Full-page jobs, km/hrs & bills',
                           icon: Truck,
-                          active: activeTab === 'delivery' && !deliveryAction,
+                          active:
+                            activeTab === 'delivery' &&
+                            (!deliveryAction || deliveryAction.kind === 'board'),
                           onClick: () => {
-                            setDeliveryAction(null);
                             selectTab('delivery');
+                            setDeliveryAction({ kind: 'board', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-add-delivery',
+                          label: 'Add Delivery',
+                          desc: 'Create & live dispatch a job',
+                          icon: Plus,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'add_delivery',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'add_delivery', ts: Date.now() });
                           },
                         },
                         {
                           id: 'delivery_form',
-                          label: 'Create Delivery',
-                          desc: 'New job form + road quote',
+                          label: 'Client Request Form',
+                          desc: 'Company portal quote form',
                           icon: ClipboardPlus,
                           active: activeTab === 'delivery_form',
                           onClick: () => selectTab('delivery_form'),
@@ -620,25 +633,25 @@ export default function App() {
                       title: 'Fleet & Team',
                       items: [
                         {
-                          id: 'del-team-wizard',
-                          label: 'Add Team Wizard',
-                          desc: 'Onboard drivers & hotshot',
-                          icon: Users,
-                          active: activeTab === 'delivery' && deliveryAction?.kind === 'team-wizard',
-                          onClick: () => {
-                            selectTab('delivery');
-                            setDeliveryAction({ kind: 'team-wizard', ts: Date.now() });
-                          },
-                        },
-                        {
                           id: 'del-personnel',
-                          label: 'Drivers & Personnel',
-                          desc: 'Manage active crew & roles',
+                          label: 'Delivery & Hotshot Personnel',
+                          desc: 'Add & manage drivers & crew',
                           icon: Shield,
                           active: activeTab === 'delivery' && deliveryAction?.kind === 'personnel',
                           onClick: () => {
                             selectTab('delivery');
                             setDeliveryAction({ kind: 'personnel', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-team-wizard',
+                          label: 'Add Team Wizard',
+                          desc: '4-step crew onboarding wizard',
+                          icon: Users,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'team-wizard',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'team-wizard', ts: Date.now() });
                           },
                         },
                         {
