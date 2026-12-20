@@ -136,8 +136,39 @@ type BasemapKey = keyof typeof BASEMAPS;
 type DrawTool = 'none' | 'point' | 'line' | 'polygon';
 
 const LAYER_COLORS = ['#0284c7', '#0d9488', '#7c3aed', '#ea580c', '#db2777'];
+const OVERLAY_COLOR_SWATCHES = [
+  '#ef4444',
+  '#f97316',
+  '#eab308',
+  '#22c55e',
+  '#06b6d4',
+  '#3b82f6',
+  '#8b5cf6',
+  '#ec4899',
+];
 const PROJECT_LIBRARY_KEY = 'my_geocenter_saved_projects_v2';
 const SAVED_LOCATIONS_KEY = 'my_geocenter_saved_locations_v1';
+const OVERLAY_COLORS_KEY = 'my_geocenter_overlay_colors_v1';
+
+function buildOverlayTintMatrix(hex: string, isHillshade = false): string {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16);
+  const r = Number.isFinite(num) ? ((num >> 16) & 255) / 255 : 0;
+  const g = Number.isFinite(num) ? ((num >> 8) & 255) / 255 : 0.6;
+  const b = Number.isFinite(num) ? (num & 255) / 255 : 0.9;
+  const lumWeight = isHillshade ? 0.88 : 0.35;
+  const baseWeight = isHillshade ? 0.12 : 0.65;
+  const row = (c: number) =>
+    `${(c * lumWeight * 0.299).toFixed(4)} ${(c * lumWeight * 0.587).toFixed(4)} ${(c * lumWeight * 0.114).toFixed(4)} 0 ${(c * baseWeight).toFixed(4)}`;
+  return `${row(r)} ${row(g)} ${row(b)} 0 0 0 1 0`;
+}
 
 function getNasaSnowDate(): string {
   const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -448,6 +479,15 @@ export function MapViewer({
   const [layerStyles, setLayerStyles] = useState<Record<string, LayerStyle>>({});
   const [editingStyleId, setEditingStyleId] = useState<string | null>(null);
   const [overlays, setOverlays] = useState<MapOverlayLayer[]>([]);
+  const [overlayColors, setOverlayColors] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem(OVERLAY_COLORS_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [editingOverlayColorId, setEditingOverlayColorId] = useState<string | null>(null);
   const [selectedTableId, setSelectedTableId] = useState<string | null>(focusDatasetId);
   const [showAttributes, setShowAttributes] = useState(false);
   const [internalMenuOpen, setInternalMenuOpen] = useState(false);
@@ -643,6 +683,23 @@ export function MapViewer({
     }
   };
 
+  const handleSetOverlayColor = (preset: MapOverlayLayer, hex: string | null) => {
+    setOverlayColors((prev) => {
+      const next = { ...prev };
+      if (!hex) delete next[preset.id];
+      else next[preset.id] = hex;
+      try {
+        localStorage.setItem(OVERLAY_COLORS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+    if (hex && !overlays.some((o) => o.id === preset.id)) {
+      setOverlays((prev) => [...prev, preset]);
+    }
+  };
+
   const handleLoadLandPolygonsAroundCenter = async () => {
     if (!mapRef.current) return;
     const c = mapRef.current.getCenter();
@@ -673,7 +730,11 @@ export function MapViewer({
           bbox: computeBbox(data.reserves),
           warnings: [],
         });
-        newStyles[id] = { color: '#d97706', weight: 2.5, pointIcon: 'pin' };
+        newStyles[id] = {
+          color: overlayColors['preset-native-reserves'] || '#d97706',
+          weight: 2.5,
+          pointIcon: 'pin',
+        };
       }
       if (data.crownLand?.features?.length > 0) {
         const id = `land-crown-${Date.now() + 1}`;
@@ -690,7 +751,11 @@ export function MapViewer({
           bbox: computeBbox(data.crownLand),
           warnings: [],
         });
-        newStyles[id] = { color: '#16a34a', weight: 2, pointIcon: 'pin' };
+        newStyles[id] = {
+          color: overlayColors['preset-ab-crown'] || '#16a34a',
+          weight: 2,
+          pointIcon: 'pin',
+        };
       }
       if (added.length === 0) {
         notify('No Native Reserves or Crown Land polygons found within 20 km of map center.');
@@ -935,8 +1000,13 @@ export function MapViewer({
       } else if (!ov.visible && map.hasLayer(lyr)) {
         map.removeLayer(lyr);
       }
+      const container = lyr.getContainer();
+      if (container) {
+        const customHex = overlayColors[ov.id];
+        container.style.filter = customHex ? `url(#overlay-tint-${ov.id})` : '';
+      }
     }
-  }, [overlays]);
+  }, [overlays, overlayColors]);
 
   // Map click handler for Measure & Draw tools
   useEffect(() => {
@@ -2154,6 +2224,28 @@ export function MapViewer({
       ref={containerRef}
       className="h-[100dvh] md:h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
     >
+      {/* Inline SVG Color-Tint Filters for Custom-Colored Live Map Overlays */}
+      <svg
+        aria-hidden="true"
+        className="absolute w-0 h-0 pointer-events-none overflow-hidden"
+        focusable="false"
+      >
+        <defs>
+          {Object.entries(overlayColors).map(([ovId, hex]) => (
+            <filter
+              key={ovId}
+              id={`overlay-tint-${ovId}`}
+              colorInterpolationFilters="sRGB"
+            >
+              <feColorMatrix
+                type="matrix"
+                values={buildOverlayTintMatrix(hex, ovId === 'preset-elevation-relief')}
+              />
+            </filter>
+          ))}
+        </defs>
+      </svg>
+
       {/* Hidden File Inputs */}
       <input
         ref={addFileInputRef}
@@ -3785,29 +3877,110 @@ export function MapViewer({
                   </div>
 
                   <div>
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Live Map Overlays (Free)
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Live Map Overlays (Free)
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        Tap color dot to tint on map
+                      </span>
                     </div>
                     <div className="space-y-1.5">
                       {quickOverlays.map((ov) => {
                         const active = overlays.some((o) => o.id === ov.id);
+                        const chosenColor = overlayColors[ov.id] || '';
+                        const isPickingColor = editingOverlayColorId === ov.id;
                         return (
-                          <label
+                          <div
                             key={ov.id}
-                            className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs cursor-pointer transition ${
+                            style={
+                              active && chosenColor
+                                ? {
+                                    borderColor: chosenColor,
+                                    backgroundColor: `${chosenColor}14`,
+                                  }
+                                : undefined
+                            }
+                            className={`rounded-xl border transition ${
                               active
-                                ? 'bg-teal-50 border-teal-300 text-teal-950 font-bold'
+                                ? chosenColor
+                                  ? 'text-slate-900 font-bold'
+                                  : 'bg-teal-50 border-teal-300 text-teal-950 font-bold'
                                 : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
                             }`}
                           >
-                            <span>{ov.name}</span>
-                            <input
-                              type="checkbox"
-                              checked={active}
-                              onChange={() => handleToggleQuickOverlay(ov)}
-                              className="w-4 h-4 rounded border-slate-300 text-teal-600 shrink-0"
-                            />
-                          </label>
+                            <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingOverlayColorId(isPickingColor ? null : ov.id);
+                                  }}
+                                  title="Select overlay color on map"
+                                  className="w-6 h-6 rounded-full border-2 border-white shadow-sm ring-1 ring-slate-300 flex items-center justify-center shrink-0 transition hover:scale-110"
+                                  style={{
+                                    background:
+                                      chosenColor ||
+                                      'conic-gradient(#ef4444, #f59e0b, #22c55e, #06b6d4, #3b82f6, #8b5cf6, #ec4899, #ef4444)',
+                                  }}
+                                />
+                                <label
+                                  htmlFor={`ov-chk-${ov.id}`}
+                                  className="cursor-pointer truncate flex-1"
+                                >
+                                  {ov.name}
+                                </label>
+                              </div>
+                              <input
+                                id={`ov-chk-${ov.id}`}
+                                type="checkbox"
+                                checked={active}
+                                onChange={() => handleToggleQuickOverlay(ov)}
+                                className="w-4 h-4 rounded border-slate-300 text-teal-600 shrink-0 cursor-pointer"
+                              />
+                            </div>
+
+                            {isPickingColor && (
+                              <div className="px-3 pb-2.5 pt-1.5 border-t border-slate-200/70 flex flex-wrap items-center gap-1.5">
+                                {OVERLAY_COLOR_SWATCHES.map((swatch) => (
+                                  <button
+                                    key={swatch}
+                                    type="button"
+                                    onClick={() => handleSetOverlayColor(ov, swatch)}
+                                    className={`w-6 h-6 rounded-full border-2 transition hover:scale-110 ${
+                                      chosenColor === swatch
+                                        ? 'border-slate-900 scale-110'
+                                        : 'border-white shadow-xs'
+                                    }`}
+                                    style={{ backgroundColor: swatch }}
+                                    title={`Set color ${swatch}`}
+                                  />
+                                ))}
+                                <label
+                                  className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 flex items-center gap-1 cursor-pointer hover:border-sky-400"
+                                  title="Pick any custom color"
+                                >
+                                  <input
+                                    type="color"
+                                    value={chosenColor || '#0284c7'}
+                                    onChange={(e) => handleSetOverlayColor(ov, e.target.value)}
+                                    className="w-4 h-4 p-0 border-0 bg-transparent cursor-pointer"
+                                  />
+                                  Custom
+                                </label>
+                                {chosenColor && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetOverlayColor(ov, null)}
+                                    className="ml-auto px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-semibold text-slate-600"
+                                  >
+                                    Default
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
