@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   X,
   User,
@@ -12,6 +12,9 @@ import {
   KeyRound,
   MapPin,
   Crosshair,
+  Layers,
+  Truck,
+  Radio,
 } from 'lucide-react';
 import type { GeoCenterUser } from './AuthModal.tsx';
 import { CrsPicker } from './CrsPicker.tsx';
@@ -21,6 +24,7 @@ interface ProfileModalProps {
   isOnboarding?: boolean;
   onClose: () => void;
   onUpdated: (user: GeoCenterUser) => void;
+  onOpenDelivery?: () => void;
 }
 
 const ROLE_OPTIONS = [
@@ -54,8 +58,45 @@ export function ProfileModal({
   isOnboarding = false,
   onClose,
   onUpdated,
+  onOpenDelivery,
 }: ProfileModalProps) {
-  const [tab, setTab] = useState<'profile' | 'security'>('profile');
+  const [tab, setTab] = useState<'profile' | 'active' | 'security'>('profile');
+  const [deliverySub, setDeliverySub] = useState<{
+    companyName: string;
+    planTier: string;
+    basePriceMonthly: number;
+    perUserPrice: number;
+    seatLimit: number;
+    seatsUsed: number;
+    status: string;
+  } | null>(null);
+  const [loadingModules, setLoadingModules] = useState(false);
+
+  useEffect(() => {
+    setLoadingModules(true);
+    fetch('/api/v1/modules/delivery/overview')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.subscription) {
+          setDeliverySub({
+            companyName: data.subscription.companyName,
+            planTier: data.subscription.planTier,
+            basePriceMonthly: Number(data.subscription.basePriceMonthly || 49),
+            perUserPrice: Number(data.subscription.perUserPrice || 25),
+            seatLimit: Number(data.subscription.seatLimit || 2),
+            seatsUsed: Array.isArray(data.teamMembers) ? data.teamMembers.length : 1,
+            status: data.subscription.status || 'active',
+          });
+        } else {
+          setDeliverySub(null);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoadingModules(false));
+  }, [user.id]);
+
+  const gpsOnlineActive =
+    typeof window !== 'undefined' && localStorage.getItem('my_geocenter_go_online_v1') === 'true';
 
   // Profile fields
   const [displayName, setDisplayName] = useState(user.displayName || '');
@@ -229,6 +270,25 @@ export function ProfileModal({
             <button
               type="button"
               onClick={() => {
+                setTab('active');
+                setError(null);
+                setMessage(null);
+              }}
+              className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+                tab === 'active'
+                  ? 'border-sky-600 text-sky-700'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Active Plan &amp; Modules
+              {deliverySub && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setTab('security');
                 setError(null);
                 setMessage(null);
@@ -259,7 +319,155 @@ export function ProfileModal({
             </div>
           )}
 
-          {tab === 'profile' ? (
+          {tab === 'active' ? (
+            <div className="space-y-4">
+              {/* Core GIS Plan Card */}
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="text-sm font-extrabold text-slate-900">
+                      Core GIS Platform — {user.planId.toUpperCase()} Plan
+                    </span>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold uppercase">
+                    Active
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono">
+                  <div className="rounded-xl bg-white border border-emerald-100 p-2.5">
+                    <div className="text-[10px] text-slate-500 font-sans font-bold uppercase">Credits Left</div>
+                    <div className="font-black text-slate-900 mt-0.5">
+                      {user.creditBalance.toFixed(2)} / {user.maxCredits}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white border border-emerald-100 p-2.5">
+                    <div className="text-[10px] text-slate-500 font-sans font-bold uppercase">Cloud Storage</div>
+                    <div className="font-black text-slate-900 mt-0.5">
+                      {(user.storageUsedBytes / (1024 * 1024)).toFixed(1)} / {Math.round(user.storageLimitBytes / (1024 * 1024))} MB
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white border border-emerald-100 p-2.5 col-span-2 sm:col-span-1">
+                    <div className="text-[10px] text-slate-500 font-sans font-bold uppercase">Account Role</div>
+                    <div className="font-black text-sky-700 mt-0.5">
+                      {user.isAdmin ? 'Admin' : 'Member'}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-1 text-[10px] font-bold">
+                  {[
+                    '66 Instant GIS/CAD/Raster Formats',
+                    'Full-Screen Live Map',
+                    'Canadian ATS/DLS LSD',
+                    'Offline GPS Recorder',
+                    'Account Connect',
+                    'GEO Dude',
+                  ].map((feat) => (
+                    <span
+                      key={feat}
+                      className="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-800"
+                    >
+                      ✓ {feat}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Paid Monthly Module: Delivery & Hotshot Dispatch */}
+              <div
+                className={`rounded-2xl border p-4 space-y-2.5 ${
+                  deliverySub
+                    ? 'border-sky-200 bg-sky-50/50'
+                    : 'border-slate-200 bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Truck className={`w-4 h-4 shrink-0 ${deliverySub ? 'text-sky-600' : 'text-slate-400'}`} />
+                    <span className="text-sm font-extrabold text-slate-900">
+                      Delivery &amp; Hotshot Dispatch Module
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                      loadingModules
+                        ? 'bg-slate-200 text-slate-600'
+                        : deliverySub
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {loadingModules ? 'Checking...' : deliverySub ? 'Active' : 'Not Active'}
+                  </span>
+                </div>
+
+                {deliverySub ? (
+                  <>
+                    <div className="text-xs text-slate-700">
+                      <strong>{deliverySub.planTier === 'fleet_pro' ? 'Fleet Pro Bundle' : 'Starter Company Dispatch'}</strong> for{' '}
+                      <strong>{deliverySub.companyName}</strong>
+                    </div>
+                    <div className="text-xs font-mono text-slate-600">
+                      Seats: <strong>{deliverySub.seatsUsed} / {deliverySub.seatLimit}</strong> • Monthly:{' '}
+                      <strong>
+                        $
+                        {deliverySub.basePriceMonthly +
+                          Math.max(0, deliverySub.seatLimit - (deliverySub.planTier === 'fleet_pro' ? 6 : 2)) *
+                            deliverySub.perUserPrice}
+                        /mo
+                      </strong>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 text-[10px] font-bold">
+                      {['Delivery Dispatch Map', 'Hotshot & Driver Crew', 'Live KM & Hours', 'Company Client Portal', 'PDF Invoicing'].map((item) => (
+                        <span key={item} className="px-2 py-0.5 rounded-full bg-white border border-sky-200 text-sky-800">
+                          ✓ {item}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    Not active on this account yet. Activate Starter ($49/mo for 2 users) or Fleet Pro ($149/mo for 6 users) to unlock Delivery Mode, Hotshot dispatch, live KM/hours &amp; invoicing.
+                  </p>
+                )}
+
+                {onOpenDelivery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenDelivery();
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
+                  >
+                    {deliverySub ? 'Open Delivery Mode' : 'View & Activate Delivery Module'}
+                  </button>
+                )}
+              </div>
+
+              {/* Live GPS Online Broadcasting Status */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Radio className={`w-4 h-4 ${gpsOnlineActive ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <div>
+                    <div className="text-xs font-extrabold text-slate-900">Live GPS Online Broadcasting</div>
+                    <div className="text-[11px] text-slate-500">
+                      {gpsOnlineActive
+                        ? 'Currently broadcasting live GPS to connected & company users.'
+                        : 'Currently Offline — tap Go Online on the Map when ready.'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase shrink-0 ${
+                    gpsOnlineActive ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {gpsOnlineActive ? 'Online' : 'Offline'}
+                </span>
+              </div>
+            </div>
+          ) : tab === 'profile' ? (
             <form onSubmit={handleSaveProfile} className="space-y-4">
               {isOnboarding && (
                 <div className="rounded-xl bg-sky-50 border border-sky-200 p-3 text-xs text-sky-900">

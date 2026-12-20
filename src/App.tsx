@@ -1867,6 +1867,7 @@ export default function App() {
           isOnboarding={profileModal.onboarding}
           onClose={() => setProfileModal({ open: false, onboarding: false })}
           onUpdated={(updated) => setAuthUser(updated)}
+          onOpenDelivery={() => selectTab(deliveryActive ? 'delivery_map' : 'delivery')}
         />
       )}
 
