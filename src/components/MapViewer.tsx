@@ -541,6 +541,7 @@ export function MapViewer({
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set());
   const [hiddenSubLayers, setHiddenSubLayers] = useState<Set<string>>(new Set());
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
+  const [expandedFeatureLayers, setExpandedFeatureLayers] = useState<Set<string>>(new Set());
   // Unlimited nameable Main Folders & Sub-Folders for Active Layers
   const [layerFolders, setLayerFolders] = useState<LayerFolderNode[]>(() => {
     try {
@@ -2686,24 +2687,85 @@ export function MapViewer({
               : isLiveCamImg(props.Live_Camera)
               ? String(props.Live_Camera)
               : '';
-          const entries = Object.entries(props).filter(([k]) => k !== 'Photo_Data');
+
+          // Deduplicate case-insensitive keys (e.g. name + Name) so popups stay crisp and clean
+          const seenKeys = new Set<string>();
+          const entries: [string, unknown][] = [];
+          for (const [k, v] of Object.entries(props)) {
+            if (k === 'Photo_Data') continue;
+            const kl = k.toLowerCase();
+            if (seenKeys.has(kl)) continue;
+            seenKeys.add(kl);
+            entries.push([k, v]);
+          }
+
+          // Determine feature coordinates for one-tap Drive links inside popup
+          let pLat: number | null = null;
+          let pLng: number | null = null;
+          const geom = (feature as unknown as GeoFeature)?.geometry;
+          if (geom?.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
+            pLng = Number(geom.coordinates[0]);
+            pLat = Number(geom.coordinates[1]);
+          } else if (geom?.type === 'LineString' && Array.isArray(geom.coordinates) && geom.coordinates[0]) {
+            pLng = Number(geom.coordinates[0][0]);
+            pLat = Number(geom.coordinates[0][1]);
+          }
+          const featTitle = String(
+            props.Name || props.name || props.Company || props.Event || ds.name
+          ).trim();
+
           if (entries.length > 0 || photoSrc) {
             const rows = entries
               .slice(0, 12)
-              .map(([k, v]) => {
-                const str = String(v ?? '');
+              .map(([k, v], i) => {
+                const str = String(v ?? '—');
                 const valHtml =
                   str.startsWith('http://') || str.startsWith('https://')
-                    ? `<span style="color:#0284c7;font-weight:700">Live feed open on map</span>`
+                    ? `<span style="color:#0284c7;font-weight:700">Live view on map</span>`
                     : str;
-                return `<tr><td style="font-weight:600;padding:2px 8px 2px 0;color:#475569">${k}</td><td style="padding:2px 0;color:#0f172a">${valHtml}</td></tr>`;
+                const bg = i % 2 === 0 ? '#ffffff' : '#f8fafc';
+                const isLsdKey = k.toLowerCase() === 'lsd';
+                return `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:5px 12px;background:${bg};border-bottom:1px solid #f1f5f9">
+                  <span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#64748b;flex-shrink:0;padding-top:1px">${k}</span>
+                  <span style="font-size:11px;font-family:'JetBrains Mono',ui-monospace,monospace;font-weight:${isLsdKey ? '800' : '600'};color:${isLsdKey ? '#0284c7' : '#0f172a'};text-align:right;word-break:break-word">${valHtml}</span>
+                </div>`;
               })
               .join('');
+
             const photoHtml = photoSrc
-              ? `<img src="${photoSrc}" alt="Live preview" style="width:100%;max-width:230px;max-height:150px;object-fit:cover;border-radius:8px;margin-bottom:6px;display:block;border:1px solid #e2e8f0" />`
+              ? `<div style="padding:8px 12px 4px;background:#f8fafc"><img src="${photoSrc}" alt="Preview" style="width:100%;max-height:145px;object-fit:cover;border-radius:10px;display:block;border:1px solid #e2e8f0" /></div>`
               : '';
+
+            const navHtml =
+              pLat !== null && pLng !== null && Number.isFinite(pLat) && Number.isFinite(pLng)
+                ? (() => {
+                    const nav = buildNavLinks(pLat, pLng);
+                    return `<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 12px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;font-weight:700">
+                      <span style="color:#64748b;font-size:10px;text-transform:uppercase;letter-spacing:0.04em">Navigate</span>
+                      <div style="display:flex;gap:8px">
+                        <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Google ↗</a>
+                        <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Apple ↗</a>
+                        <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
+                      </div>
+                    </div>`;
+                  })()
+                : '';
+
+            const accentColor = isElevLayer ? '#ea580c' : color;
             lyr.bindPopup(
-              `<div style="font-size:12px;max-width:250px"><div style="font-weight:700;margin-bottom:4px;color:${isElevLayer ? '#ea580c' : color}">${ds.name}</div>${photoHtml}<table>${rows}</table></div>`
+              `<div style="min-width:240px;max-width:290px;font-family:'Inter',sans-serif">
+                <div style="padding:10px 36px 10px 12px;background:linear-gradient(135deg,#0f172a 0%,#0369a1 100%);color:#ffffff">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <span style="width:8px;height:8px;border-radius:9999px;background:${accentColor};box-shadow:0 0 0 2px rgba(255,255,255,0.45);flex-shrink:0"></span>
+                    <span style="font-size:13px;font-weight:800;line-height:1.2;word-break:break-word">${featTitle}</span>
+                  </div>
+                  <div style="font-size:10px;color:#bae6fd;margin-top:2px;font-weight:600">${ds.name} · ${ds.sourceFormat}</div>
+                </div>
+                ${photoHtml}
+                <div style="max-height:200px;overflow-y:auto">${rows}</div>
+                ${navHtml}
+              </div>`,
+              { className: 'geocenter-popup', maxWidth: 300 }
             );
           }
           lyr.on('click', (e: L.LeafletMouseEvent) => {
@@ -5189,14 +5251,103 @@ export function MapViewer({
                           </button>
                         </div>
                       </div>
-                      <div className="mt-1 pl-6 text-[11px] text-slate-500 flex items-center gap-1.5">
-                        <span>{ds.featureCount} features • {ds.detectedCrs}</span>
+                      <div className="mt-1 pl-6 text-[11px] text-slate-500 flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedFeatureLayers((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(ds.id)) next.delete(ds.id);
+                                else next.add(ds.id);
+                                return next;
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-sky-800 font-semibold transition"
+                            title="Slide open to view all features in this layer"
+                          >
+                            {expandedFeatureLayers.has(ds.id) ? (
+                              <ChevronDown className="w-3 h-3 text-sky-600" />
+                            ) : (
+                              <ChevronRight className="w-3 h-3 text-slate-500" />
+                            )}
+                            <span>{ds.featureCount} features</span>
+                          </button>
+                          <span className="truncate text-[10px] text-slate-400">{ds.detectedCrs}</span>
+                        </div>
                         {isCombinedFolder && (
-                          <span className="px-1.5 py-0.2 rounded-full bg-sky-100 text-sky-700 font-semibold text-[10px]">
+                          <span className="px-1.5 py-0.2 rounded-full bg-sky-100 text-sky-700 font-semibold text-[10px] shrink-0">
                             {ds.combinedFrom!.length} layers
                           </span>
                         )}
                       </div>
+
+                      {/* Slide-Open Feature List for This Layer */}
+                      {expandedFeatureLayers.has(ds.id) && ds.geojson?.features && ds.geojson.features.length > 0 && (
+                        <div
+                          className="mt-2 ml-4 pl-2.5 border-l-2 border-sky-200 space-y-1 max-h-48 overflow-y-auto pr-0.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {ds.geojson.features.map((feat, fIdx) => {
+                            const fp = feat.properties || {};
+                            const label = String(
+                              fp.Name || fp.name || fp.Company || fp.LSD || `${feat.geometry?.type || 'Feature'} #${fIdx + 1}`
+                            ).trim();
+                            const sub = String(fp.LSD || fp.folder || fp.Company || feat.geometry?.type || '');
+                            return (
+                              <button
+                                key={fIdx}
+                                type="button"
+                                onClick={() => {
+                                  const wgsFeat =
+                                    ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326'
+                                      ? reprojectGeoJSON(
+                                          { type: 'FeatureCollection', features: [feat] },
+                                          ds.detectedCrs,
+                                          'EPSG:4326'
+                                        ).features[0] || feat
+                                      : feat;
+                                  setSelectedFeature({
+                                    layerName: ds.name,
+                                    sourceFormat: ds.sourceFormat,
+                                    feature: wgsFeat,
+                                  });
+                                  const map = mapRef.current;
+                                  if (map && wgsFeat.geometry) {
+                                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                                    const tmp = L.geoJSON(wgsFeat as any);
+                                    const b = tmp.getBounds();
+                                    if (b.isValid()) {
+                                      if (wgsFeat.geometry.type === 'Point') {
+                                        map.setView(b.getCenter(), Math.max(map.getZoom(), 15), { animate: true });
+                                      } else {
+                                        map.fitBounds(b, { padding: [50, 50], maxZoom: 16 });
+                                      }
+                                    }
+                                  }
+                                }}
+                                className="w-full px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-sky-50 border border-slate-200/80 hover:border-sky-300 text-left flex items-center justify-between gap-2 transition"
+                              >
+                                <div className="min-w-0 flex items-center gap-1.5">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{ backgroundColor: color }}
+                                  />
+                                  <span className="text-[11px] font-bold text-slate-800 truncate">
+                                    {label}
+                                  </span>
+                                </div>
+                                {sub && sub !== label && (
+                                  <span className="text-[10px] font-mono text-sky-700 truncate max-w-[100px] shrink-0">
+                                    {sub}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
 
                       {/* Slide-out Folder Contents for Combined Layers */}
                       {isCombinedFolder && isFolderOpen && (
