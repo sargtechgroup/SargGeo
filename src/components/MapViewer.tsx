@@ -174,6 +174,18 @@ function buildOverlayTintMatrix(hex: string, isHillshade = false): string {
   return `${row(r)} ${row(g)} ${row(b)} 0 0 0 1 0`;
 }
 
+const OVERLAY_DESCRIPTIONS: Record<string, string> = {
+  'preset-elevation-relief': '3D terrain shading showing valleys, ridges & mountain slopes.',
+  'preset-eccc-snow': 'Cloud-free 2.5 km snow depth updated every 6 hrs — hover or tap for cm & in.',
+  'preset-noaa-snow': '1 km cloud-free snowpack analysis for US & southern Canada, updated 4× daily.',
+  'preset-nasa-snow': 'Daily global satellite snow & ice cover (clear-sky satellite passes).',
+  'preset-native-reserves': 'Official First Nations reserves, national parks & federal lands across Canada.',
+  'preset-ab-crown': 'Active Alberta Crown land reservations, leases & surface dispositions.',
+  'preset-ab-public-land': 'Public Land Use Zones (PLUZ), trails & provincial recreation areas.',
+  'preset-ab-freehold': 'Private / non-Crown mineral & freehold land parcels across Alberta.',
+  'preset-us-blm': 'US federal BLM, Forest Service, National Parks & Tribal land boundaries.',
+};
+
 function getQuickMapOverlays(): MapOverlayLayer[] {
   return [
     {
@@ -4011,14 +4023,19 @@ export function MapViewer({
                         <button
                           type="button"
                           onClick={() => setWeatherWind((v) => !v)}
-                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
                             weatherWind
                               ? 'bg-cyan-600 border-cyan-600 text-white'
-                              : 'bg-white border-slate-200 text-slate-600'
+                              : 'bg-white border-slate-200 text-slate-700'
                           }`}
                         >
-                          <Wind className="w-3.5 h-3.5" />
-                          Wind Flow
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <Wind className="w-3.5 h-3.5 shrink-0" />
+                            Wind Flow
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${weatherWind ? 'text-cyan-100' : 'text-slate-400'}`}>
+                            Live animated wind streams
+                          </div>
                         </button>
                         <button
                           type="button"
@@ -4028,27 +4045,37 @@ export function MapViewer({
                             if (next) await enableRadarOverlay();
                             else setOverlays((prev) => prev.filter((o) => o.id !== 'preset-weather-radar'));
                           }}
-                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
                             weatherRadar
                               ? 'bg-sky-600 border-sky-600 text-white'
-                              : 'bg-white border-slate-200 text-slate-600'
+                              : 'bg-white border-slate-200 text-slate-700'
                           }`}
                         >
-                          <CloudRain className="w-3.5 h-3.5" />
-                          Storm Radar
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <CloudRain className="w-3.5 h-3.5 shrink-0" />
+                            Storm Radar
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${weatherRadar ? 'text-sky-100' : 'text-slate-400'}`}>
+                            Real-time rain &amp; storm cells
+                          </div>
                         </button>
                         <button
                           type="button"
                           disabled={weatherAlertsBusy}
                           onClick={() => toggleStormAlertsLayer(!weatherAlerts)}
-                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition disabled:opacity-50 ${
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
                             weatherAlerts
                               ? 'bg-rose-600 border-rose-600 text-white'
-                              : 'bg-white border-slate-200 text-slate-600'
+                              : 'bg-white border-slate-200 text-slate-700'
                           }`}
                         >
-                          <CloudLightning className="w-3.5 h-3.5" />
-                          {weatherAlertsBusy ? 'Loading...' : 'Storm Alerts'}
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <CloudLightning className="w-3.5 h-3.5 shrink-0" />
+                            {weatherAlertsBusy ? 'Loading...' : 'Storm Alerts'}
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${weatherAlerts ? 'text-rose-100' : 'text-slate-400'}`}>
+                            Active severe warning zones
+                          </div>
                         </button>
                         <button
                           type="button"
@@ -4056,14 +4083,19 @@ export function MapViewer({
                             const snowPreset = quickOverlays.find((o) => o.id === 'preset-eccc-snow');
                             if (snowPreset) handleToggleQuickOverlay(snowPreset);
                           }}
-                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
                             overlays.some((o) => o.id === 'preset-eccc-snow')
                               ? 'bg-indigo-600 border-indigo-600 text-white'
-                              : 'bg-white border-slate-200 text-slate-600'
+                              : 'bg-white border-slate-200 text-slate-700'
                           }`}
                         >
-                          <span>❄</span>
-                          Snow Depth
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <span>❄</span>
+                            Snow Depth
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${overlays.some((o) => o.id === 'preset-eccc-snow') ? 'text-indigo-100' : 'text-slate-400'}`}>
+                            Hover or tap for cm &amp; in
+                          </div>
                         </button>
                       </div>
                     )}
@@ -4376,9 +4408,14 @@ export function MapViewer({
                                 />
                                 <label
                                   htmlFor={`ov-chk-${ov.id}`}
-                                  className="cursor-pointer truncate flex-1"
+                                  className="cursor-pointer min-w-0 flex-1"
                                 >
-                                  {ov.name}
+                                  <div className="truncate leading-snug">{ov.name}</div>
+                                  {OVERLAY_DESCRIPTIONS[ov.id] && (
+                                    <div className="text-[10px] font-normal text-slate-500 leading-snug mt-0.5">
+                                      {OVERLAY_DESCRIPTIONS[ov.id]}
+                                    </div>
+                                  )}
                                 </label>
                               </div>
                               <input

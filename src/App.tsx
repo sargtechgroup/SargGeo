@@ -373,11 +373,11 @@ export default function App() {
                   </span>
                 </div>
                 <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
-                  Custom-Color Land &amp; Snow Map
+                  Live Wind, Snow &amp; Land Map
                   <ArrowRight className="w-3.5 h-3.5 text-teal-600 group-hover:translate-x-0.5 transition shrink-0" />
                 </div>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Full-screen map with pick-your-own colors for Crown Land, Public Land, Freehold, Native Reserves, NASA Live Snow &amp; 3D Elevation.
+                  Full-screen map with Windy-style flowing wind, storm radar &amp; alerts, hover snow depth (cm/in), plus custom-colored Crown, Freehold &amp; Reserves.
                 </p>
               </button>
 
