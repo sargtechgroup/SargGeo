@@ -2513,15 +2513,29 @@ export function createApiApp() {
     const cameraFeatures: { type: 'Feature'; geometry: unknown; properties: Record<string, unknown> }[] = [];
     const eventFeatures: { type: 'Feature'; geometry: unknown; properties: Record<string, unknown> }[] = [];
 
+    const browserHeaders = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+    };
+
     const [abCams, abInc, skCams, bcEvents] = await Promise.allSettled([
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      fetch('https://511.alberta.ca/map/mapIcons/Cameras').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      fetch('https://511.alberta.ca/map/mapIcons/Cameras', {
+        headers: { ...browserHeaders, Referer: 'https://511.alberta.ca/' },
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      fetch('https://511.alberta.ca/map/mapIcons/Incidents').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      fetch('https://511.alberta.ca/map/mapIcons/Incidents', {
+        headers: { ...browserHeaders, Referer: 'https://511.alberta.ca/' },
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      fetch('https://hotline.gov.sk.ca/map/mapIcons/Cameras').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      fetch('https://hotline.gov.sk.ca/map/mapIcons/Cameras', {
+        headers: { ...browserHeaders, Referer: 'https://hotline.gov.sk.ca/' },
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      fetch('https://api.open511.gov.bc.ca/events?status=ACTIVE&limit=120').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      fetch('https://api.open511.gov.bc.ca/events?status=ACTIVE&limit=120', {
+        headers: browserHeaders,
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
     ]);
 
     if (abCams.status === 'fulfilled' && Array.isArray(abCams.value?.item2)) {
