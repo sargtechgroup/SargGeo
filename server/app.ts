@@ -3695,12 +3695,14 @@ export function createApiApp() {
     }
 
     try {
-      // Fetch own live track + any accepted connected account with share_with_approved = TRUE
+      // Fetch own live track + approved connected accounts (or all sharing online users if admin)
+      const isAdmin = Boolean(user.isAdmin);
       const r = await pool.query(
         `SELECT t.*, u.uuid, u.display_name, u.email
          FROM live_field_tracks t
          JOIN users u ON u.id = t.user_id
          WHERE t.user_id = $1
+            OR ($2 = TRUE AND t.share_with_approved = TRUE)
             OR (
               t.share_with_approved = TRUE
               AND EXISTS (
@@ -3712,8 +3714,8 @@ export function createApiApp() {
                   )
               )
             )
-         ORDER BY (t.user_id = $1) DESC, t.updated_at DESC`,
-        [user.id]
+         ORDER BY (t.is_live) DESC, (t.user_id = $1) DESC, t.updated_at DESC`,
+        [user.id, isAdmin]
       );
 
       // Also fetch saved cloud layers/lines belonging to approved sharing teammates
@@ -3753,25 +3755,32 @@ export function createApiApp() {
         }));
       }
 
-      const trackers = r.rows.map((row) => ({
-        userId: Number(row.user_id),
-        uuid: String(row.uuid || ''),
-        displayName: String(row.display_name || row.email || 'Field User'),
-        isSelf: Number(row.user_id) === user.id,
-        isLive: Boolean(row.is_live),
-        shareWithApproved: Boolean(row.share_with_approved),
-        lat: row.lat !== null ? Number(row.lat) : null,
-        lng: row.lng !== null ? Number(row.lng) : null,
-        speedKmh: Number(row.speed_kmh || 0),
-        speedLimitKmh: row.speed_limit_kmh !== null ? Number(row.speed_limit_kmh) : null,
-        headingDeg: row.heading_deg !== null ? Number(row.heading_deg) : null,
-        compass: String(row.compass || ''),
-        lsd: String(row.lsd || ''),
-        roadName: String(row.road_name || ''),
-        trailPoints: Array.isArray(row.trail_points) ? row.trail_points : [],
-        pins: Array.isArray(row.pins) ? row.pins : [],
-        updatedAt: row.updated_at,
-      }));
+      const nowMs = Date.now();
+      const trackers = r.rows.map((row) => {
+        const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+        const recentlyActive = updatedMs > 0 && nowMs - updatedMs < 5 * 60 * 1000;
+        return {
+          userId: Number(row.user_id),
+          uuid: String(row.uuid || ''),
+          displayName: String(row.display_name || row.email || 'Field User'),
+          email: String(row.email || ''),
+          isSelf: Number(row.user_id) === user.id,
+          isLive: Boolean(row.is_live),
+          isOnline: Boolean(row.is_live) || recentlyActive,
+          shareWithApproved: Boolean(row.share_with_approved),
+          lat: row.lat !== null ? Number(row.lat) : null,
+          lng: row.lng !== null ? Number(row.lng) : null,
+          speedKmh: Number(row.speed_kmh || 0),
+          speedLimitKmh: row.speed_limit_kmh !== null ? Number(row.speed_limit_kmh) : null,
+          headingDeg: row.heading_deg !== null ? Number(row.heading_deg) : null,
+          compass: String(row.compass || ''),
+          lsd: String(row.lsd || ''),
+          roadName: String(row.road_name || ''),
+          trailPoints: Array.isArray(row.trail_points) ? row.trail_points : [],
+          pins: Array.isArray(row.pins) ? row.pins : [],
+          updatedAt: row.updated_at,
+        };
+      });
 
       res.json({ trackers, approvedDatasets });
     } catch (err) {

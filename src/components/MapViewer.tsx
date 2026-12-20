@@ -881,13 +881,17 @@ export function MapViewer({
     }
   });
   const [liveFeedDrawerOpen, setLiveFeedDrawerOpen] = useState(false);
+  const [selectedOnlineUserId, setSelectedOnlineUserId] = useState<number | null>(null);
+  const [selectedOnlineUserElev, setSelectedOnlineUserElev] = useState<number | null>(null);
   const [liveTrackers, setLiveTrackers] = useState<
     {
       userId: number;
       uuid: string;
       displayName: string;
+      email?: string;
       isSelf: boolean;
       isLive: boolean;
+      isOnline?: boolean;
       shareWithApproved: boolean;
       lat: number | null;
       lng: number | null;
@@ -2715,7 +2719,34 @@ export function MapViewer({
     };
   }, [isAuthenticated, mapReady]);
 
-  // Render remote live trails (Phone -> Web & Approved Connected Accounts) onto map
+  // Auto-fetch live DEM elevation for the currently selected online user
+  const selectedOnlineUser =
+    selectedOnlineUserId !== null
+      ? liveTrackers.find((t) => t.userId === selectedOnlineUserId) ?? null
+      : null;
+
+  useEffect(() => {
+    if (!selectedOnlineUser || selectedOnlineUser.lat === null || selectedOnlineUser.lng === null) {
+      setSelectedOnlineUserElev(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(
+      `https://api.open-meteo.com/v1/elevation?latitude=${selectedOnlineUser.lat.toFixed(5)}&longitude=${selectedOnlineUser.lng.toFixed(5)}`
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { elevation?: number[] } | null) => {
+        if (!cancelled && Array.isArray(d?.elevation) && Number.isFinite(d.elevation[0])) {
+          setSelectedOnlineUserElev(Math.round(d.elevation[0]));
+        }
+      })
+      .catch(() => { });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOnlineUser?.userId, selectedOnlineUser?.lat, selectedOnlineUser?.lng]);
+
+  // Render remote live trails & Online Users onto map (click any online user to inspect full live telemetry)
   useEffect(() => {
     const lg = liveFeedGroupRef.current;
     if (!lg) return;
@@ -2726,58 +2757,55 @@ export function MapViewer({
       if (tr.isSelf && gpsRecording) continue;
       if (tr.lat === null || tr.lng === null) continue;
 
-      const trailColor = tr.isSelf ? '#06b6d4' : '#10b981';
+      const isSelected = selectedOnlineUserId === tr.userId;
+      const isOnlineNow = Boolean(tr.isLive || tr.isOnline);
+      const trailColor = isSelected ? '#ec4899' : tr.isSelf ? '#06b6d4' : '#10b981';
+
       if (tr.trailPoints && tr.trailPoints.length >= 2) {
         L.polyline(
           tr.trailPoints.map((p) => [p.lat, p.lng] as [number, number]),
           {
             color: trailColor,
-            weight: 4,
-            opacity: tr.isLive ? 0.9 : 0.55,
-            dashArray: tr.isLive ? undefined : '6 6',
+            weight: isSelected ? 5.5 : 4,
+            opacity: isOnlineNow ? 0.92 : 0.55,
+            dashArray: isOnlineNow ? undefined : '6 6',
           }
-        ).addTo(lg);
+        )
+          .on('click', () => setSelectedOnlineUserId(tr.userId))
+          .addTo(lg);
       }
 
-      const statusBadge = tr.isLive ? 'LIVE' : 'Last Seen';
-      const nav = buildNavLinks(tr.lat, tr.lng);
+      // Pulsing outer halo ring for online users on the map
+      if (isOnlineNow || isSelected) {
+        L.circleMarker([tr.lat, tr.lng], {
+          radius: isSelected ? 20 : 16,
+          color: trailColor,
+          weight: isSelected ? 2.5 : 1.5,
+          fillColor: trailColor,
+          fillOpacity: isSelected ? 0.25 : 0.16,
+          interactive: false,
+        }).addTo(lg);
+      }
+
       L.circleMarker([tr.lat, tr.lng], {
-        radius: 9,
+        radius: isSelected ? 11 : 9,
         color: '#ffffff',
         weight: 3,
         fillColor: trailColor,
         fillOpacity: 1,
       })
         .bindTooltip(
-          `${tr.isSelf ? 'My Phone' : tr.displayName} · ${tr.speedKmh} km/h${tr.compass ? ` ${tr.compass}` : ''}${tr.lsd ? ` · ${tr.lsd}` : ''}`,
+          `${isOnlineNow ? '● ' : ''}${tr.isSelf ? 'My Phone' : tr.displayName} · ${tr.speedKmh} km/h${tr.compass ? ` ${tr.compass}` : ''}${tr.lsd ? ` · ${tr.lsd}` : ''}`,
           {
-            permanent: tr.isLive,
+            permanent: isOnlineNow || isSelected,
             direction: 'top',
-            offset: [0, -12],
-            className: 'text-[10px] font-bold',
+            offset: [0, -13],
+            className: 'text-[10px] font-extrabold',
           }
         )
-        .bindPopup(
-          `<div style="min-width:220px;font-family:'Inter',sans-serif">
-            <div style="padding:9px 32px 9px 12px;background:linear-gradient(135deg,#0f172a 0%,#0f766e 100%);color:#fff">
-              <div style="font-size:13px;font-weight:800">${tr.isSelf ? 'My Live Phone Track' : tr.displayName}</div>
-              <div style="font-size:10px;color:#99f6e4;font-weight:700">${statusBadge} · ${new Date(tr.updatedAt).toLocaleTimeString()}</div>
-            </div>
-            <div style="padding:8px 12px;font-size:11px;line-height:1.5">
-              <div><b>Speed:</b> ${tr.speedKmh} km/h${tr.speedLimitKmh ? ` (Limit ${tr.speedLimitKmh})` : ''}</div>
-              <div><b>Direction:</b> ${tr.compass || '—'}${tr.headingDeg !== null ? ` (${tr.headingDeg}°)` : ''}</div>
-              ${tr.lsd ? `<div><b>LSD:</b> <span style="font-family:monospace;color:#0284c7;font-weight:800">${tr.lsd}</span></div>` : ''}
-              ${tr.roadName ? `<div><b>Road:</b> ${tr.roadName}</div>` : ''}
-              <div style="font-family:monospace;font-size:10px;color:#64748b;margin-top:3px">${tr.lat.toFixed(5)}, ${tr.lng.toFixed(5)}</div>
-            </div>
-            <div style="padding:6px 12px;background:#f8fafc;border-top:1px solid #e2e8f0;display:flex;gap:8px;font-size:11px;font-weight:700">
-              <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Drive ↗</a>
-              <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Apple ↗</a>
-              <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
-            </div>
-          </div>`,
-          { className: 'geocenter-popup' }
-        )
+        .on('click', () => {
+          setSelectedOnlineUserId(tr.userId);
+        })
         .addTo(lg);
 
       for (const pin of tr.pins || []) {
@@ -2803,7 +2831,7 @@ export function MapViewer({
           .addTo(lg);
       }
     }
-  }, [liveTrackers, gpsRecording]);
+  }, [liveTrackers, gpsRecording, selectedOnlineUserId]);
 
   // Interactive GPS Trail / Line Editor handlers
   const startEditingLineLayer = (ds: ParsedDataset, featureIdx = 0) => {
@@ -5646,13 +5674,312 @@ export function MapViewer({
             </>
           )}
 
-          {/* Live Sync & Approved Accounts Drawer (Phone -> Web Live Trails & Approved Saved Lines) */}
+          {/* Floating Online Users Pill on Main Map (always visible when signed in) */}
+          {isAuthenticated && !liveFeedDrawerOpen && (
+            <button
+              type="button"
+              onClick={() => setLiveFeedDrawerOpen(true)}
+              className="absolute top-[5.2rem] left-3 z-[425] px-3 py-1.5 rounded-full bg-slate-900/90 hover:bg-slate-900 backdrop-blur-md text-white shadow-lg border border-emerald-400/40 flex items-center gap-2 text-xs font-bold transition"
+              title="View online users & live GPS tracking on the map"
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${liveTrackers.some((t) => t.isLive || t.isOnline)
+                    ? 'bg-emerald-400 animate-pulse'
+                    : 'bg-slate-400'
+                  }`}
+              />
+              <span>
+                Online Users ({liveTrackers.filter((t) => t.isLive || t.isOnline).length})
+              </span>
+            </button>
+          )}
+
+          {/* Live Online User Telemetry Inspector Card (opens when selecting any online user on map or list) */}
+          {selectedOnlineUser && selectedOnlineUser.lat !== null && selectedOnlineUser.lng !== null && (() => {
+            const u = selectedOnlineUser;
+            const lat = u.lat!;
+            const lng = u.lng!;
+            const isOnlineNow = Boolean(u.isLive || u.isOnline);
+            const speedMph = Math.round(u.speedKmh * 0.621371);
+            const isSpeeding = Boolean(u.speedLimitKmh && u.speedKmh > u.speedLimitKmh + 5);
+            const lsdDisplay = u.lsd || (() => {
+              try { return gpsToLsd(lat, lng)?.parsed?.normalized || ''; } catch { return ''; }
+            })();
+            const nav = buildNavLinks(lat, lng);
+            const trailDistM =
+              u.trailPoints && u.trailPoints.length >= 2
+                ? polylineLengthMeters(u.trailPoints.map((p) => L.latLng(p.lat, p.lng)))
+                : 0;
+
+            // Format DMS
+            const toDms = (val: number, pos: string, neg: string) => {
+              const abs = Math.abs(val);
+              const d = Math.floor(abs);
+              const mFull = (abs - d) * 60;
+              const m = Math.floor(mFull);
+              const s = ((mFull - m) * 60).toFixed(1);
+              return `${d}° ${m}' ${s}" ${val >= 0 ? pos : neg}`;
+            };
+
+            // WGS-84 UTM Easting / Northing / Zone
+            const utmZone = Math.floor((lng + 180) / 6) + 1;
+            const utmHemi = lat >= 0 ? 'N' : 'S';
+            const a = 6378137.0;
+            const f = 1 / 298.257223563;
+            const k0 = 0.9996;
+            const e2 = 2 * f - f * f;
+            const ep2 = e2 / (1 - e2);
+            const rad = (deg: number) => (deg * Math.PI) / 180;
+            const phi = rad(lat);
+            const lam = rad(lng);
+            const lam0 = rad((utmZone - 1) * 6 - 180 + 3);
+            const N = a / Math.sqrt(1 - e2 * Math.sin(phi) ** 2);
+            const T = Math.tan(phi) ** 2;
+            const C = ep2 * Math.cos(phi) ** 2;
+            const A = Math.cos(phi) * (lam - lam0);
+            const M =
+              a *
+              ((1 - e2 / 4 - (3 * e2 ** 2) / 64 - (5 * e2 ** 3) / 256) * phi -
+                ((3 * e2) / 8 + (3 * e2 ** 2) / 32 + (45 * e2 ** 3) / 1024) * Math.sin(2 * phi) +
+                ((15 * e2 ** 2) / 256 + (45 * e2 ** 3) / 1024) * Math.sin(4 * phi) -
+                ((35 * e2 ** 3) / 3072) * Math.sin(6 * phi));
+            const utmEasting =
+              k0 * N * (A + ((1 - T + C) * A ** 3) / 6 + ((5 - 18 * T + T ** 2 + 72 * C - 58 * ep2) * A ** 5) / 120) +
+              500000;
+            const utmNorthing =
+              k0 *
+                (M +
+                  N *
+                    Math.tan(phi) *
+                    (A ** 2 / 2 +
+                      ((5 - T + 9 * C + 4 * C ** 2) * A ** 4) / 24 +
+                      ((61 - 58 * T + T ** 2 + 600 * C - 330 * ep2) * A ** 6) / 720)) +
+              (lat < 0 ? 10000000 : 0);
+
+            const secAgo = Math.max(0, Math.round((Date.now() - new Date(u.updatedAt).getTime()) / 1000));
+            const agoLabel =
+              secAgo < 10 ? 'Just now' : secAgo < 60 ? `${secAgo}s ago` : secAgo < 3600 ? `${Math.round(secAgo / 60)}m ago` : new Date(u.updatedAt).toLocaleTimeString();
+            const startLsd = u.trailPoints?.[0]?.lsd || '';
+
+            return (
+              <div className="absolute bottom-24 md:bottom-14 right-3 left-3 sm:left-auto sm:w-[370px] z-[470] rounded-2xl overflow-hidden bg-slate-950/95 backdrop-blur-md text-white border border-emerald-400/40 shadow-2xl max-h-[68vh] flex flex-col">
+                {/* Header */}
+                <div className="px-3.5 py-2.5 bg-gradient-to-r from-slate-900 via-[#07334d] to-emerald-950 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${isOnlineNow ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'
+                          }`}
+                      />
+                      <span className="text-sm font-extrabold truncate">
+                        {u.isSelf ? `${u.displayName} (You)` : u.displayName}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-emerald-300 font-semibold flex items-center gap-2 mt-0.5 truncate">
+                      <span>{isOnlineNow ? 'ONLINE • LIVE TRACKING' : 'LAST SEEN'}</span>
+                      <span className="text-slate-400">• {agoLabel}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => mapRef.current?.setView([lat, lng], 15, { animate: true })}
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-cyan-300 transition"
+                      title="Center map on user"
+                    >
+                      <Crosshair className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOnlineUserId(null)}
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white transition"
+                      title="Close user telemetry"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Scrollable Telemetry Body */}
+                <div className="p-3 space-y-2.5 overflow-y-auto text-xs">
+                  {/* Speed + Speed Limit + Direction */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-xl bg-white/5 border border-white/10 p-2">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Speed</div>
+                      <div className={`text-lg font-mono font-black leading-tight ${isSpeeding ? 'text-rose-400' : 'text-emerald-400'}`}>
+                        {u.speedKmh} <span className="text-[10px] font-bold text-slate-400">km/h</span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">{speedMph} mph</div>
+                    </div>
+
+                    <div className="rounded-xl bg-white/5 border border-white/10 p-2 flex flex-col justify-between">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Speed Limit</div>
+                      {u.speedLimitKmh ? (
+                        <div className="inline-flex items-center gap-1.5 mt-0.5">
+                          <span className="px-1.5 py-0.5 rounded bg-white text-slate-950 font-mono font-black text-xs border border-slate-900">
+                            MAX {u.speedLimitKmh}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="text-sm font-mono font-bold text-slate-500">—</div>
+                      )}
+                      <div className="text-[9px] text-slate-400 truncate" title={u.roadName || 'Off-road / Lease'}>
+                        {u.roadName || 'Off-road / Lease'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-white/5 border border-white/10 p-2">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Direction</div>
+                      <div className="flex items-center gap-1 text-base font-mono font-black text-sky-300 leading-tight mt-0.5">
+                        <Navigation
+                          className="w-3.5 h-3.5 text-sky-400 shrink-0"
+                          style={{ transform: `rotate(${(u.headingDeg ?? 0) - 45}deg)` }}
+                        />
+                        <span>{u.compass || '—'}</span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {u.headingDeg !== null ? `${u.headingDeg}° True` : 'Stationary'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* LSD + Elevation */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-2">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-amber-300">Canadian LSD</div>
+                      <div className="text-sm font-mono font-black text-amber-200 mt-0.5 truncate">
+                        {lsdDisplay || 'Outside Western Canada'}
+                      </div>
+                      {startLsd && startLsd !== lsdDisplay && (
+                        <div className="text-[9px] font-mono text-amber-300/75 truncate">
+                          Start: {startLsd}
+                        </div>
+                      )}
+                    </div>
+                    <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/30 p-2">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-emerald-300">Elevation (DEM)</div>
+                      <div className="text-sm font-mono font-black text-emerald-200 mt-0.5">
+                        {selectedOnlineUserElev !== null
+                          ? `${selectedOnlineUserElev} m (${Math.round(selectedOnlineUserElev * 3.28084)} ft)`
+                          : 'Loading...'}
+                      </div>
+                      <div className="text-[9px] text-emerald-300/75">WGS 84 Ellipsoid</div>
+                    </div>
+                  </div>
+
+                  {/* Full Coordinates (Lat/Lon, DMS, UTM Northing/Easting) */}
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-2.5 space-y-1 font-mono text-[10px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">LAT / LON</span>
+                      <span className="text-white font-bold">{lat.toFixed(6)}, {lng.toFixed(6)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">DMS</span>
+                      <span className="text-slate-200 truncate">{toDms(lat, 'N', 'S')}, {toDms(lng, 'E', 'W')}</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">UTM ZONE {utmZone}{utmHemi}</span>
+                      <span className="text-sky-300 font-bold">
+                        N {utmNorthing.toFixed(1)} • E {utmEasting.toFixed(1)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Trail Distance & Points + Field Photo Pins */}
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-2.5 flex items-center justify-between text-[11px]">
+                    <div>
+                      <span className="text-slate-400">Trail: </span>
+                      <span className="font-mono font-bold text-cyan-300">
+                        {trailDistM > 0 ? formatDistance(trailDistM) : '0.00 km'}
+                      </span>
+                      <span className="text-slate-400"> ({u.trailPoints.length} pts)</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Pins: </span>
+                      <span className="font-mono font-bold text-amber-300">{u.pins.length}</span>
+                    </div>
+                  </div>
+
+                  {u.pins.some((p) => p.photoData) && (
+                    <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+                      {u.pins
+                        .filter((p) => p.photoData)
+                        .slice(-5)
+                        .map((p, i) => (
+                          <button
+                            key={p.id || i}
+                            type="button"
+                            onClick={() => mapRef.current?.setView([p.lat, p.lng], 16, { animate: true })}
+                            className="shrink-0 w-16 h-12 rounded-lg overflow-hidden border border-white/20 hover:border-sky-400 transition"
+                            title={`${p.note} (${p.lsd || ''})`}
+                          >
+                            <img src={p.photoData} alt={p.note} className="w-full h-full object-cover" />
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  {/* Quick Actions: Drive + Copy Full Telemetry */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                    <a
+                      href={nav.google}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold"
+                    >
+                      Google ↗
+                    </a>
+                    <a
+                      href={nav.apple}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold"
+                    >
+                      Apple ↗
+                    </a>
+                    <a
+                      href={nav.waze}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold"
+                    >
+                      Waze ↗
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const summary = [
+                          `User: ${u.displayName} (${isOnlineNow ? 'ONLINE' : 'Last Seen'})`,
+                          `Speed: ${u.speedKmh} km/h (${speedMph} mph)${u.speedLimitKmh ? ` | Limit: ${u.speedLimitKmh} km/h` : ''}`,
+                          `Direction: ${u.compass || '—'}${u.headingDeg !== null ? ` (${u.headingDeg}°)` : ''}`,
+                          lsdDisplay ? `LSD: ${lsdDisplay}` : '',
+                          selectedOnlineUserElev !== null ? `Elevation: ${selectedOnlineUserElev} m (${Math.round(selectedOnlineUserElev * 3.28084)} ft)` : '',
+                          `Lat/Lon: ${lat.toFixed(6)}, ${lng.toFixed(6)}`,
+                          `UTM Zone ${utmZone}${utmHemi}: N ${utmNorthing.toFixed(2)}, E ${utmEasting.toFixed(2)}`,
+                          `Trail: ${formatDistance(trailDistM)} (${u.trailPoints.length} pts, ${u.pins.length} pins)`,
+                        ]
+                          .filter(Boolean)
+                          .join('\n');
+                        navigator.clipboard?.writeText(summary).catch(() => { });
+                        notify(`Copied live telemetry for ${u.displayName}!`);
+                      }}
+                      className="ml-auto px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
+                    >
+                      Copy Info
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Live Sync & Online Users Drawer (Phone -> Web Live Trails & Approved Saved Lines) */}
           {liveFeedDrawerOpen && (
             <div className="absolute top-3 left-3 right-3 sm:right-auto sm:w-92 z-[465] bg-white/96 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3 max-h-[calc(100%-6rem)] overflow-y-auto">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                   <Users className="w-4 h-4 text-emerald-600" />
-                  Live Trails &amp; Approved Accounts
+                  Online Users &amp; Live Tracking
                 </span>
                 <button
                   type="button"
@@ -5665,56 +5992,70 @@ export function MapViewer({
 
               {!isAuthenticated ? (
                 <p className="text-xs text-slate-500">
-                  Sign in to see your phone&apos;s live GPS trail on the web version and view approved connected accounts&apos; live locations &amp; saved lines.
+                  Sign in to see online users on the map, inspect their live speed, direction, LSD &amp; elevation, and view approved connected accounts&apos; saved lines.
                 </p>
               ) : (
                 <>
-                  {/* Live & Recent Trackers */}
+                  {/* Online & Recent Trackers */}
                   <div className="space-y-1.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                      Live Locations &amp; Trails ({liveTrackers.length})
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center justify-between">
+                      <span>Online &amp; Tracked Users ({liveTrackers.length})</span>
+                      <span className="text-emerald-600">
+                        {liveTrackers.filter((t) => t.isLive || t.isOnline).length} online
+                      </span>
                     </div>
                     {liveTrackers.length === 0 ? (
                       <div className="p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-[11px] text-slate-500">
-                        Start <strong>GPS Recorder</strong> on your phone app (or have an approved teammate start recording) to watch their live location, speed &amp; trail right here!
+                        Start <strong>GPS Recorder</strong> on your phone app (or have an approved teammate start recording) to track online users, speed, heading &amp; live trails right here!
                       </div>
                     ) : (
-                      liveTrackers.map((tr) => (
-                        <div
-                          key={tr.userId}
-                          className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${tr.isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                                  }`}
-                              />
-                              <span>{tr.isSelf ? 'My Phone (This Account)' : tr.displayName}</span>
+                      liveTrackers.map((tr) => {
+                        const isOnlineNow = Boolean(tr.isLive || tr.isOnline);
+                        const isSelected = selectedOnlineUserId === tr.userId;
+                        return (
+                          <div
+                            key={tr.userId}
+                            className={`p-2.5 rounded-xl border space-y-1.5 text-xs transition ${isSelected
+                                ? 'bg-emerald-50/90 border-emerald-400 shadow-xs'
+                                : 'bg-slate-50 border-slate-200'
+                              }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${isOnlineNow ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                    }`}
+                                />
+                                <span>{tr.isSelf ? 'My Phone (This Account)' : tr.displayName}</span>
+                              </div>
+                              <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0">
+                                {tr.speedKmh} km/h {tr.compass}
+                              </span>
                             </div>
-                            <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0">
-                              {tr.speedKmh} km/h {tr.compass}
-                            </span>
+                            <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
+                              {tr.lsd && <span className="text-sky-700 font-bold">{tr.lsd}</span>}
+                              {tr.roadName && <span className="text-slate-600 truncate max-w-[140px]">{tr.roadName}</span>}
+                              <span>{tr.trailPoints.length} pts</span>
+                              {tr.pins.length > 0 && <span>{tr.pins.length} pins</span>}
+                            </div>
+                            {tr.lat !== null && tr.lng !== null && (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedOnlineUserId(tr.userId);
+                                    mapRef.current?.setView([tr.lat!, tr.lng!], 14, { animate: true });
+                                    setLiveFeedDrawerOpen(false);
+                                  }}
+                                  className="flex-1 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
+                                >
+                                  Track &amp; Show Full Info
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
-                            {tr.lsd && <span className="text-sky-700 font-bold">{tr.lsd}</span>}
-                            <span>{tr.trailPoints.length} trail pts</span>
-                            {tr.pins.length > 0 && <span>{tr.pins.length} pins</span>}
-                          </div>
-                          {tr.lat !== null && tr.lng !== null && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                mapRef.current?.setView([tr.lat!, tr.lng!], 14, { animate: true });
-                                setLiveFeedDrawerOpen(false);
-                              }}
-                              className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
-                            >
-                              Locate on Map
-                            </button>
-                          )}
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
 
