@@ -46,6 +46,7 @@ import {
   Square,
   FolderPlus,
   Pencil,
+  Users,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -556,6 +557,7 @@ export function MapViewer({
   const lastSpeedLimitRef = useRef<{ lat: number; lng: number; ts: number }>({ lat: 0, lng: 0, ts: 0 });
   const gpsTrackCountRef = useRef<number>(1);
   const gpsGroupRef = useRef<L.FeatureGroup | null>(null);
+  const liveFeedGroupRef = useRef<L.FeatureGroup | null>(null);
   const lastFittedKeyRef = useRef<string>('');
 
   const [basemap, setBasemap] = useState<BasemapKey>('osm');
@@ -823,6 +825,38 @@ export function MapViewer({
     roadName: string;
     estimated?: boolean;
   } | null>(null);
+
+  // Live Phone -> Web Sync & Approved Connected Accounts Viewer
+  const [shareLiveWithApproved, setShareLiveWithApproved] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('my_geocenter_share_live_v1') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [liveFeedDrawerOpen, setLiveFeedDrawerOpen] = useState(false);
+  const [liveTrackers, setLiveTrackers] = useState<
+    {
+      userId: number;
+      uuid: string;
+      displayName: string;
+      isSelf: boolean;
+      isLive: boolean;
+      shareWithApproved: boolean;
+      lat: number | null;
+      lng: number | null;
+      speedKmh: number;
+      speedLimitKmh: number | null;
+      headingDeg: number | null;
+      compass: string;
+      lsd: string;
+      roadName: string;
+      trailPoints: { lat: number; lng: number; lsd?: string }[];
+      pins: { id?: string; lat: number; lng: number; lsd?: string; note: string; photoData?: string }[];
+      updatedAt: string;
+    }[]
+  >([]);
+  const [approvedDatasets, setApprovedDatasets] = useState<ParsedDataset[]>([]);
 
   // Offline Field Cache
   const [offlineDrawerOpen, setOfflineDrawerOpen] = useState(false);
@@ -1847,6 +1881,7 @@ export function MapViewer({
     drawGroupRef.current = L.featureGroup().addTo(map);
     lsdGroupRef.current = L.featureGroup().addTo(map);
     gpsGroupRef.current = L.featureGroup().addTo(map);
+    liveFeedGroupRef.current = L.featureGroup().addTo(map);
     mapRef.current = map;
     setMapReady(true);
 
@@ -2173,6 +2208,196 @@ export function MapViewer({
       container.style.cursor = '';
     };
   }, [drawTool, drawName, drawnFeatures.length]);
+
+  // Push live GPS trail & telemetry to Cloud every 4s while recording (so Web & Approved Accounts see it live!)
+  const latestTelemetryRef = useRef({
+    gpsRecording,
+    shareLiveWithApproved,
+    gpsPoints,
+    gpsNotes,
+    gpsSpeedKmh,
+    gpsSpeedLimit,
+    gpsHeadingDeg,
+    gpsCompass,
+    gpsLastLsd,
+  });
+  latestTelemetryRef.current = {
+    gpsRecording,
+    shareLiveWithApproved,
+    gpsPoints,
+    gpsNotes,
+    gpsSpeedKmh,
+    gpsSpeedLimit,
+    gpsHeadingDeg,
+    gpsCompass,
+    gpsLastLsd,
+  };
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    const pushLive = (liveFlag: boolean) => {
+      const t = latestTelemetryRef.current;
+      const lastPt = t.gpsPoints[t.gpsPoints.length - 1];
+      if (!lastPt && liveFlag) return;
+      fetch('/api/v1/live/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          isLive: liveFlag,
+          shareWithApproved: t.shareLiveWithApproved,
+          lat: lastPt?.lat ?? null,
+          lng: lastPt?.lng ?? null,
+          speedKmh: t.gpsSpeedKmh,
+          speedLimitKmh: t.gpsSpeedLimit?.kmh ?? null,
+          headingDeg: t.gpsHeadingDeg,
+          compass: t.gpsCompass,
+          lsd: t.gpsLastLsd,
+          roadName: t.gpsSpeedLimit?.roadName || '',
+          trailPoints: t.gpsPoints.map((p) => ({ lat: p.lat, lng: p.lng, lsd: p.lsd })),
+          pins: t.gpsNotes.map((n) => ({
+            id: n.id,
+            lat: n.lat,
+            lng: n.lng,
+            lsd: n.lsd,
+            note: n.note,
+            photoData: n.photoData,
+          })),
+        }),
+      }).catch(() => {});
+    };
+
+    if (!gpsRecording) {
+      // Push final offline status once if we had points
+      if (latestTelemetryRef.current.gpsPoints.length > 0) pushLive(false);
+      return;
+    }
+
+    pushLive(true);
+    const id = setInterval(() => pushLive(true), 4000);
+    return () => {
+      clearInterval(id);
+      pushLive(false);
+    };
+  }, [gpsRecording, isAuthenticated, shareLiveWithApproved]);
+
+  // Poll live trails & approved connected accounts' locations + saved lines every 5s when signed in
+  useEffect(() => {
+    if (!isAuthenticated || !mapReady) {
+      setLiveTrackers([]);
+      setApprovedDatasets([]);
+      return;
+    }
+    let cancelled = false;
+    const pollFeed = async () => {
+      try {
+        const resp = await fetch('/api/v1/live/feed');
+        if (!resp.ok || cancelled) return;
+        const data = await resp.json();
+        if (cancelled) return;
+        if (Array.isArray(data.trackers)) setLiveTrackers(data.trackers);
+        if (Array.isArray(data.approvedDatasets)) setApprovedDatasets(data.approvedDatasets);
+      } catch {
+        // ignore offline polling errors
+      }
+    };
+    pollFeed();
+    const id = setInterval(pollFeed, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [isAuthenticated, mapReady]);
+
+  // Render remote live trails (Phone -> Web & Approved Connected Accounts) onto map
+  useEffect(() => {
+    const lg = liveFeedGroupRef.current;
+    if (!lg) return;
+    lg.clearLayers();
+
+    for (const tr of liveTrackers) {
+      // Skip own remote echo if this exact device is actively drawing its own local gpsPoints
+      if (tr.isSelf && gpsRecording) continue;
+      if (tr.lat === null || tr.lng === null) continue;
+
+      const trailColor = tr.isSelf ? '#06b6d4' : '#10b981';
+      if (tr.trailPoints && tr.trailPoints.length >= 2) {
+        L.polyline(
+          tr.trailPoints.map((p) => [p.lat, p.lng] as [number, number]),
+          {
+            color: trailColor,
+            weight: 4,
+            opacity: tr.isLive ? 0.9 : 0.55,
+            dashArray: tr.isLive ? undefined : '6 6',
+          }
+        ).addTo(lg);
+      }
+
+      const statusBadge = tr.isLive ? 'LIVE' : 'Last Seen';
+      const nav = buildNavLinks(tr.lat, tr.lng);
+      L.circleMarker([tr.lat, tr.lng], {
+        radius: 9,
+        color: '#ffffff',
+        weight: 3,
+        fillColor: trailColor,
+        fillOpacity: 1,
+      })
+        .bindTooltip(
+          `${tr.isSelf ? 'My Phone' : tr.displayName} · ${tr.speedKmh} km/h${tr.compass ? ` ${tr.compass}` : ''}${tr.lsd ? ` · ${tr.lsd}` : ''}`,
+          {
+            permanent: tr.isLive,
+            direction: 'top',
+            offset: [0, -12],
+            className: 'text-[10px] font-bold',
+          }
+        )
+        .bindPopup(
+          `<div style="min-width:220px;font-family:'Inter',sans-serif">
+            <div style="padding:9px 32px 9px 12px;background:linear-gradient(135deg,#0f172a 0%,#0f766e 100%);color:#fff">
+              <div style="font-size:13px;font-weight:800">${tr.isSelf ? 'My Live Phone Track' : tr.displayName}</div>
+              <div style="font-size:10px;color:#99f6e4;font-weight:700">${statusBadge} · ${new Date(tr.updatedAt).toLocaleTimeString()}</div>
+            </div>
+            <div style="padding:8px 12px;font-size:11px;line-height:1.5">
+              <div><b>Speed:</b> ${tr.speedKmh} km/h${tr.speedLimitKmh ? ` (Limit ${tr.speedLimitKmh})` : ''}</div>
+              <div><b>Direction:</b> ${tr.compass || '—'}${tr.headingDeg !== null ? ` (${tr.headingDeg}°)` : ''}</div>
+              ${tr.lsd ? `<div><b>LSD:</b> <span style="font-family:monospace;color:#0284c7;font-weight:800">${tr.lsd}</span></div>` : ''}
+              ${tr.roadName ? `<div><b>Road:</b> ${tr.roadName}</div>` : ''}
+              <div style="font-family:monospace;font-size:10px;color:#64748b;margin-top:3px">${tr.lat.toFixed(5)}, ${tr.lng.toFixed(5)}</div>
+            </div>
+            <div style="padding:6px 12px;background:#f8fafc;border-top:1px solid #e2e8f0;display:flex;gap:8px;font-size:11px;font-weight:700">
+              <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Drive ↗</a>
+              <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Apple ↗</a>
+              <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
+            </div>
+          </div>`,
+          { className: 'geocenter-popup' }
+        )
+        .addTo(lg);
+
+      for (const pin of tr.pins || []) {
+        const photoHtml = pin.photoData
+          ? `<img src="${pin.photoData}" alt="Field photo" style="width:100%;max-height:130px;object-fit:cover;border-radius:8px;margin-bottom:5px;display:block" />`
+          : '';
+        L.circleMarker([pin.lat, pin.lng], {
+          radius: 6,
+          color: '#ffffff',
+          weight: 2,
+          fillColor: '#f59e0b',
+          fillOpacity: 1,
+        })
+          .bindPopup(
+            `<div style="min-width:200px;padding:10px;font-size:12px">
+              <div style="font-weight:800;margin-bottom:4px">${pin.note}</div>
+              ${photoHtml}
+              ${pin.lsd ? `<div style="font-family:monospace;color:#0284c7;font-weight:700">${pin.lsd}</div>` : ''}
+              <div style="font-size:10px;color:#64748b">${tr.displayName}</div>
+            </div>`,
+            { className: 'geocenter-popup' }
+          )
+          .addTo(lg);
+      }
+    }
+  }, [liveTrackers, gpsRecording]);
 
   // Render Live GPS Breadcrumb Track & Field Pins onto map
   useEffect(() => {
@@ -4353,7 +4578,27 @@ export function MapViewer({
                   {gpsRecording ? <Square className="w-3.5 h-3.5" /> : <CircleDot className="w-3.5 h-3.5" />}
                   {gpsRecording ? 'Stop Recording' : 'Start GPS Record'}
                 </button>
-                {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
+                {isAuthenticated && (
+                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-950 cursor-pointer">
+                  <span>Share live trail, location &amp; lines with Web &amp; Approved Accounts</span>
+                  <input
+                    type="checkbox"
+                    checked={shareLiveWithApproved}
+                    onChange={(e) => {
+                      const v = e.target.checked;
+                      setShareLiveWithApproved(v);
+                      try {
+                        localStorage.setItem('my_geocenter_share_live_v1', String(v));
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="rounded border-emerald-400 text-emerald-600 shrink-0"
+                  />
+                </label>
+              )}
+
+              {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -4489,6 +4734,26 @@ export function MapViewer({
                 </button>
               </div>
 
+              {isAuthenticated && (
+                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-950 cursor-pointer">
+                  <span>Share live trail, location &amp; lines with Web &amp; Approved Accounts</span>
+                  <input
+                    type="checkbox"
+                    checked={shareLiveWithApproved}
+                    onChange={(e) => {
+                      const v = e.target.checked;
+                      setShareLiveWithApproved(v);
+                      try {
+                        localStorage.setItem('my_geocenter_share_live_v1', String(v));
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="rounded border-emerald-400 text-emerald-600 shrink-0"
+                  />
+                </label>
+              )}
+
               {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
                 <div className="space-y-1.5 pt-2 border-t border-slate-100">
                   <button
@@ -4511,6 +4776,155 @@ export function MapViewer({
                     ))}
                   </div>
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Live Sync & Approved Accounts Drawer (Phone -> Web Live Trails & Approved Saved Lines) */}
+          {liveFeedDrawerOpen && (
+            <div className="absolute top-3 left-3 right-3 sm:right-auto sm:w-92 z-[465] bg-white/96 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3 max-h-[calc(100%-6rem)] overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <Users className="w-4 h-4 text-emerald-600" />
+                  Live Trails &amp; Approved Accounts
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLiveFeedDrawerOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {!isAuthenticated ? (
+                <p className="text-xs text-slate-500">
+                  Sign in to see your phone&apos;s live GPS trail on the web version and view approved connected accounts&apos; live locations &amp; saved lines.
+                </p>
+              ) : (
+                <>
+                  {/* Live & Recent Trackers */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Live Locations &amp; Trails ({liveTrackers.length})
+                    </div>
+                    {liveTrackers.length === 0 ? (
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-[11px] text-slate-500">
+                        Start <strong>GPS Recorder</strong> on your phone app (or have an approved teammate start recording) to watch their live location, speed &amp; trail right here!
+                      </div>
+                    ) : (
+                      liveTrackers.map((tr) => (
+                        <div
+                          key={tr.userId}
+                          className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  tr.isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                }`}
+                              />
+                              <span>{tr.isSelf ? 'My Phone (This Account)' : tr.displayName}</span>
+                            </div>
+                            <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0">
+                              {tr.speedKmh} km/h {tr.compass}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
+                            {tr.lsd && <span className="text-sky-700 font-bold">{tr.lsd}</span>}
+                            <span>{tr.trailPoints.length} trail pts</span>
+                            {tr.pins.length > 0 && <span>{tr.pins.length} pins</span>}
+                          </div>
+                          {tr.lat !== null && tr.lng !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                mapRef.current?.setView([tr.lat!, tr.lng!], 14, { animate: true });
+                                setLiveFeedDrawerOpen(false);
+                              }}
+                              className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
+                            >
+                              Locate on Map
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {/* Approved Connected Accounts' Saved Lines & Layers */}
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        Approved Saved Lines &amp; Info ({approvedDatasets.length})
+                      </span>
+                      {approvedDatasets.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            skipNextAutoFitRef.current = true;
+                            setDatasets((prev) => {
+                              const seen = new Set(prev.map((x) => x.id));
+                              const merged = [...prev];
+                              for (const ds of approvedDatasets) {
+                                if (!seen.has(ds.id)) merged.push(ds);
+                              }
+                              return merged;
+                            });
+                            notify(`Loaded ${approvedDatasets.length} approved saved lines & layers onto map.`);
+                            setLiveFeedDrawerOpen(false);
+                          }}
+                          className="text-[10px] font-bold text-emerald-700 hover:underline"
+                        >
+                          Load All onto Map
+                        </button>
+                      )}
+                    </div>
+                    {approvedDatasets.length === 0 ? (
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-[11px] text-slate-500">
+                        No saved lines from approved connected accounts yet. Link accounts in the <strong>Connect</strong> tab!
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {approvedDatasets.map((ds) => {
+                          const alreadyLoaded = datasets.some((x) => x.id === ds.id);
+                          return (
+                            <div
+                              key={ds.id}
+                              className="p-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 truncate">{ds.name}</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {ds.sourceFormat} · {ds.featureCount} features
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  skipNextAutoFitRef.current = true;
+                                  setDatasets((prev) =>
+                                    prev.some((x) => x.id === ds.id) ? prev : [...prev, ds]
+                                  );
+                                  handleZoomToDataset(ds);
+                                  setLiveFeedDrawerOpen(false);
+                                }}
+                                className={`px-2.5 py-1 rounded-lg font-bold shrink-0 ${
+                                  alreadyLoaded
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-sky-600 hover:bg-sky-500 text-white'
+                                }`}
+                              >
+                                {alreadyLoaded ? 'Zoom' : 'Show'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -6398,6 +6812,33 @@ export function MapViewer({
                       <div className="min-w-0">
                         <div className="text-sm font-bold leading-tight">GPS Recorder</div>
                         <div className="text-[11px] text-cyan-800 mt-0.5">Track, Pins &amp; Photos</div>
+                      </div>
+                    </button>
+
+                    {/* Live Phone -> Web & Approved Accounts Sync */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        setGpsDrawerOpen(false);
+                        setOfflineDrawerOpen(false);
+                        setLiveFeedDrawerOpen((v) => !v);
+                      }}
+                      className="p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200 hover:border-emerald-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                        <Users className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight flex items-center gap-1.5">
+                          <span>Live Sync</span>
+                          {liveTrackers.some((t) => t.isLive) && (
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                          )}
+                        </div>
+                        <div className="text-[11px] text-emerald-800 mt-0.5">
+                          Trails &amp; Approved Lines
+                        </div>
                       </div>
                     </button>
 

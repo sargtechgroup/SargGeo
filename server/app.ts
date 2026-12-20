@@ -3615,6 +3615,170 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
+  // ==================== Live GPS Trail & Approved Account Sync (Phone -> Web) ====================
+
+  app.post('/api/v1/live/update', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+
+    const b = req.body || {};
+    const isLive = Boolean(b.isLive);
+    const shareWithApproved = b.shareWithApproved !== false;
+    const lat = Number.isFinite(Number(b.lat)) ? Number(b.lat) : null;
+    const lng = Number.isFinite(Number(b.lng)) ? Number(b.lng) : null;
+    const speedKmh = Number.isFinite(Number(b.speedKmh)) ? Number(b.speedKmh) : 0;
+    const speedLimitKmh =
+      b.speedLimitKmh !== null && b.speedLimitKmh !== undefined && Number.isFinite(Number(b.speedLimitKmh))
+        ? Math.round(Number(b.speedLimitKmh))
+        : null;
+    const headingDeg =
+      b.headingDeg !== null && b.headingDeg !== undefined && Number.isFinite(Number(b.headingDeg))
+        ? Math.round(Number(b.headingDeg))
+        : null;
+    const compass = String(b.compass || '').slice(0, 8);
+    const lsd = String(b.lsd || '').slice(0, 64);
+    const roadName = String(b.roadName || '').slice(0, 120);
+    const trailPoints = Array.isArray(b.trailPoints) ? b.trailPoints.slice(-400) : [];
+    const pins = Array.isArray(b.pins) ? b.pins.slice(-50) : [];
+
+    try {
+      await pool.query(
+        `INSERT INTO live_field_tracks
+           (user_id, is_live, share_with_approved, lat, lng, speed_kmh, speed_limit_kmh, heading_deg, compass, lsd, road_name, trail_points, pins, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           is_live = EXCLUDED.is_live,
+           share_with_approved = EXCLUDED.share_with_approved,
+           lat = COALESCE(EXCLUDED.lat, live_field_tracks.lat),
+           lng = COALESCE(EXCLUDED.lng, live_field_tracks.lng),
+           speed_kmh = EXCLUDED.speed_kmh,
+           speed_limit_kmh = EXCLUDED.speed_limit_kmh,
+           heading_deg = EXCLUDED.heading_deg,
+           compass = EXCLUDED.compass,
+           lsd = EXCLUDED.lsd,
+           road_name = EXCLUDED.road_name,
+           trail_points = EXCLUDED.trail_points,
+           pins = EXCLUDED.pins,
+           updated_at = NOW()`,
+        [
+          user.id,
+          isLive,
+          shareWithApproved,
+          lat,
+          lng,
+          speedKmh,
+          speedLimitKmh,
+          headingDeg,
+          compass,
+          lsd,
+          roadName,
+          JSON.stringify(trailPoints),
+          JSON.stringify(pins),
+        ]
+      );
+      res.json({ ok: true, updatedAt: new Date().toISOString() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync live trail.' });
+    }
+  });
+
+  app.get('/api/v1/live/feed', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+
+    try {
+      // Fetch own live track + any accepted connected account with share_with_approved = TRUE
+      const r = await pool.query(
+        `SELECT t.*, u.uuid, u.display_name, u.email
+         FROM live_field_tracks t
+         JOIN users u ON u.id = t.user_id
+         WHERE t.user_id = $1
+            OR (
+              t.share_with_approved = TRUE
+              AND EXISTS (
+                SELECT 1 FROM account_connections c
+                WHERE c.status = 'accepted'
+                  AND (
+                    (c.requester_user_id = $1 AND c.addressee_user_id = t.user_id)
+                    OR (c.addressee_user_id = $1 AND c.requester_user_id = t.user_id)
+                  )
+              )
+            )
+         ORDER BY (t.user_id = $1) DESC, t.updated_at DESC`,
+        [user.id]
+      );
+
+      // Also fetch saved cloud layers/lines belonging to approved sharing teammates
+      const approvedIds = r.rows
+        .filter((row) => Number(row.user_id) !== user.id)
+        .map((row) => Number(row.user_id));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let approvedDatasets: any[] = [];
+      if (approvedIds.length > 0) {
+        const dsRes = await pool.query(
+          `SELECT d.id, d.user_id, d.name, d.source_format, d.data_type, d.detected_crs,
+                  d.feature_count, d.size_bytes, d.geometry_types, d.columns, d.bbox, d.geojson, d.created_at,
+                  u.display_name AS owner_name, u.uuid AS owner_uuid
+           FROM geo_datasets d
+           JOIN users u ON u.id = d.user_id
+           WHERE d.user_id = ANY($1::bigint[])
+           ORDER BY d.created_at DESC
+           LIMIT 40`,
+          [approvedIds]
+        );
+        approvedDatasets = dsRes.rows.map((d) => ({
+          id: `approved-${d.id}`,
+          ownerName: d.owner_name,
+          ownerUuid: d.owner_uuid,
+          name: `${d.name} (${d.owner_name})`,
+          sourceFormat: d.source_format || 'Shared Line',
+          dataType: d.data_type || 'vector',
+          detectedCrs: d.detected_crs || 'EPSG:4326',
+          featureCount: Number(d.feature_count || 0),
+          sizeBytes: Number(d.size_bytes || 0),
+          geometryTypes: d.geometry_types || [],
+          columns: d.columns || [],
+          bbox: d.bbox || undefined,
+          geojson: d.geojson || undefined,
+          warnings: [],
+        }));
+      }
+
+      const trackers = r.rows.map((row) => ({
+        userId: Number(row.user_id),
+        uuid: String(row.uuid || ''),
+        displayName: String(row.display_name || row.email || 'Field User'),
+        isSelf: Number(row.user_id) === user.id,
+        isLive: Boolean(row.is_live),
+        shareWithApproved: Boolean(row.share_with_approved),
+        lat: row.lat !== null ? Number(row.lat) : null,
+        lng: row.lng !== null ? Number(row.lng) : null,
+        speedKmh: Number(row.speed_kmh || 0),
+        speedLimitKmh: row.speed_limit_kmh !== null ? Number(row.speed_limit_kmh) : null,
+        headingDeg: row.heading_deg !== null ? Number(row.heading_deg) : null,
+        compass: String(row.compass || ''),
+        lsd: String(row.lsd || ''),
+        roadName: String(row.road_name || ''),
+        trailPoints: Array.isArray(row.trail_points) ? row.trail_points : [],
+        pins: Array.isArray(row.pins) ? row.pins : [],
+        updatedAt: row.updated_at,
+      }));
+
+      res.json({ trackers, approvedDatasets });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load live feed.' });
+    }
+  });
+
   app.get('/api/v1/maps', async (req, res) => {
     const user = await getAuthenticatedUser(req);
     const pool = getPool();

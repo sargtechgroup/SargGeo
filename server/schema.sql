@@ -338,3 +338,21 @@ DROP TRIGGER IF EXISTS trg_geo_datasets_storage ON geo_datasets;
 CREATE TRIGGER trg_geo_datasets_storage
   AFTER INSERT OR UPDATE OF size_bytes OR DELETE ON geo_datasets
   FOR EACH ROW EXECUTE FUNCTION fn_sync_user_storage();
+
+-- 11. LIVE GPS FIELD TRACKING & APPROVED ACCOUNT LOCATION/TRAIL SHARING
+CREATE TABLE IF NOT EXISTS live_field_tracks (
+  user_id             BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  is_live             BOOLEAN NOT NULL DEFAULT FALSE,
+  share_with_approved BOOLEAN NOT NULL DEFAULT TRUE,
+  lat                 DOUBLE PRECISION,
+  lng                 DOUBLE PRECISION,
+  speed_kmh           DOUBLE PRECISION DEFAULT 0,
+  speed_limit_kmh     INTEGER,
+  heading_deg         INTEGER,
+  compass             TEXT NOT NULL DEFAULT '',
+  lsd                 TEXT NOT NULL DEFAULT '',
+  road_name           TEXT NOT NULL DEFAULT '',
+  trail_points        JSONB NOT NULL DEFAULT '[]'::jsonb,
+  pins                JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

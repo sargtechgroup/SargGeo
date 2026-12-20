@@ -159,6 +159,41 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Automatically sync cloud-saved layers, tracks & lines from account onto Web/App whenever signed in
+  useEffect(() => {
+    if (!authUser) return;
+    fetch('/api/v1/datasets')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!Array.isArray(data?.datasets) || data.datasets.length === 0) return;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const cloudDs: ParsedDataset[] = data.datasets.map((d: any) => ({
+          id: String(d.id),
+          name: d.name,
+          sourceFormat: d.source_format || 'Cloud Layer',
+          dataType: d.data_type || 'vector',
+          detectedCrs: d.detected_crs || 'EPSG:4326',
+          featureCount: Number(d.feature_count || 0),
+          sizeBytes: Number(d.size_bytes || 0),
+          geometryTypes: d.geometry_types || [],
+          columns: d.columns || [],
+          bbox: d.bbox || undefined,
+          geojson: d.geojson || undefined,
+          rasterInfo: d.raster_meta || undefined,
+          warnings: [],
+        }));
+        setDatasets((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          const merged = [...prev];
+          for (const cd of cloudDs) {
+            if (!seen.has(cd.id)) merged.push(cd);
+          }
+          return merged;
+        });
+      })
+      .catch(() => {});
+  }, [authUser?.id]);
+
   const handleAccountLogout = async () => {
     await fetch('/api/v1/auth/logout', { method: 'POST' });
     setAuthUser(null);
