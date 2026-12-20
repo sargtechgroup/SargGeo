@@ -181,6 +181,7 @@ export const CLOUD_SAVE_COST = 0.25;
 export const ENERGY_SEARCH_COST = 0.5;
 export const FEATURE_WORKSPACE_COST = 0.25;
 export const FEATURE_EXPORT_COST = 0.5;
+export const LSD_MAP_LOOKUP_COST = 0.25;
 
 export function estimateCombineCost(layerCount: number, totalSizeBytes = 0): number {
   if (layerCount < 2) return 0;

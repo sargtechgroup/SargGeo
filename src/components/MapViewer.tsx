@@ -55,6 +55,7 @@ import {
   ENERGY_SEARCH_COST,
   FEATURE_WORKSPACE_COST,
   FEATURE_EXPORT_COST,
+  LSD_MAP_LOOKUP_COST,
   estimateCombineCost,
 } from '../engine/credits.ts';
 import { AddDataModal, type MapOverlayLayer } from './AddDataModal.tsx';
@@ -469,6 +470,8 @@ export function MapViewer({
   onOpenAppMenu,
 }: MapViewerProps) {
   const { account, spendCredits, openPricing } = useCredits();
+  const spendCreditsRef = useRef(spendCredits);
+  spendCreditsRef.current = spendCredits;
   const containerRef = useRef<HTMLDivElement>(null);
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -1071,11 +1074,22 @@ export function MapViewer({
         .openOn(map);
 
       const rev = await reverseLsdExact(lat, lng);
+      if (rev) {
+        const ok = await spendCreditsRef.current(
+          LSD_MAP_LOOKUP_COST,
+          `Map LSD Lookup (${rev.parsed.normalized})`
+        );
+        if (!ok) {
+          map.closePopup(popup);
+          return;
+        }
+      }
+
       const lsdLine = rev
         ? `<div style="font-weight:800;color:#0284c7;font-family:monospace;font-size:13px">${rev.parsed.normalized}</div>
            <div style="font-size:11px;color:#334155">LSD ${rev.parsed.lsd ?? '—'} · ${rev.quarterCode} · Sec ${rev.parsed.section} · Twp ${rev.parsed.township} · Rge ${rev.parsed.range} · ${rev.parsed.direction}${rev.parsed.meridian}</div>
-           ${rev.source ? `<div style="font-size:10px;color:#0d9488;margin-top:2px">${rev.source}</div>` : ''}`
-        : `<div style="font-size:11px;color:#64748b">Outside Western Canada DLS/ATS grid</div>`;
+           ${rev.source ? `<div style="font-size:10px;color:#0d9488;margin-top:2px">${rev.source} · ${LSD_MAP_LOOKUP_COST.toFixed(2)} cr</div>` : ''}`
+        : `<div style="font-size:11px;color:#64748b">Outside Western Canada DLS/ATS grid (0 cr)</div>`;
 
       popup.setContent(
         `<div style="font-size:12px;min-width:200px">
@@ -1500,6 +1514,12 @@ export function MapViewer({
       }
     }
 
+    const ok = await spendCredits(
+      LSD_MAP_LOOKUP_COST,
+      `Map LSD Lookup (${res.parsed.normalized})`
+    );
+    if (!ok) return;
+
     setActiveLsd(res);
     recordSavedLocation(res);
     const focusBox = res.lsdBox ?? res.quarterBox ?? res.sectionBox;
@@ -1510,7 +1530,9 @@ export function MapViewer({
       ],
       { padding: [60, 60], maxZoom: 16 }
     );
-    notify(`Saved "${res.parsed.normalized}" to Saved Locations (${res.source || 'DLS'}).`);
+    notify(
+      `Saved "${res.parsed.normalized}" to Saved Locations (${res.source || 'DLS'} · ${LSD_MAP_LOOKUP_COST.toFixed(2)} cr).`
+    );
   };
 
   const handleLoadEnergyAround = async (e: React.FormEvent) => {
@@ -2607,11 +2629,11 @@ export function MapViewer({
                 type="submit"
                 className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shrink-0 transition"
               >
-                Add
+                Add ({LSD_MAP_LOOKUP_COST.toFixed(2)} cr)
               </button>
             </form>
             <div className="px-2.5 py-0.5 rounded-full bg-slate-900/70 text-[10px] text-white/90 font-medium backdrop-blur-xs pointer-events-none">
-              Right-click anywhere on map to see ATS LSD &amp; GPS
+              Right-click anywhere on map for ATS LSD &amp; GPS ({LSD_MAP_LOOKUP_COST.toFixed(2)} cr)
             </div>
           </div>
 
