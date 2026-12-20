@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import JSZip from 'jszip';
 import {
   Upload,
@@ -16,6 +16,8 @@ import {
   ArrowRight,
   PackageCheck,
   Wand2,
+  FolderKanban,
+  ChevronDown,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -53,6 +55,65 @@ export function ConverterWorkspace({
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [wizardDataset, setWizardDataset] = useState<ParsedDataset | null>(null);
+  const [projectLookup, setProjectLookup] = useState<Record<string, string>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  // Load local + cloud Saved Projects so workspace datasets are grouped with their associated Project Name
+  useEffect(() => {
+    const buildMap = (
+      projects: { title?: string; datasets?: { id?: string; name?: string }[] }[]
+    ) => {
+      const map: Record<string, string> = {};
+      for (const proj of projects) {
+        const title = String(proj.title || '').trim();
+        if (!title) continue;
+        for (const d of proj.datasets || []) {
+          if (d?.id) map[String(d.id)] = title;
+        }
+      }
+      return map;
+    };
+
+    let merged: Record<string, string> = {};
+    try {
+      const raw = localStorage.getItem('my_geocenter_saved_projects_v2');
+      if (raw) {
+        merged = { ...merged, ...buildMap(JSON.parse(raw)) };
+      }
+    } catch {
+      // ignore
+    }
+    setProjectLookup(merged);
+
+    fetch('/api/v1/maps')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.projects)) {
+          setProjectLookup((prev) => ({ ...prev, ...buildMap(data.projects) }));
+        }
+      })
+      .catch(() => {});
+  }, [datasets.length]);
+
+  const groupedDatasets = useMemo(() => {
+    const groups = new Map<string, { projectName: string; isProject: boolean; items: ParsedDataset[] }>();
+    for (const ds of datasets) {
+      const projName =
+        projectLookup[ds.id] ||
+        (ds.sourceFolder ? `Folder: ${ds.sourceFolder}` : 'Standalone Workspace Data');
+      const isProject = Boolean(projectLookup[ds.id]);
+      const existing = groups.get(projName);
+      if (existing) {
+        existing.items.push(ds);
+      } else {
+        groups.set(projName, { projectName: projName, isProject, items: [ds] });
+      }
+    }
+    return Array.from(groups.values()).sort((a, b) => {
+      if (a.isProject !== b.isProject) return a.isProject ? -1 : 1;
+      return a.projectName.localeCompare(b.projectName);
+    });
+  }, [datasets, projectLookup]);
 
   const activeDataset =
     datasets.find((d) => d.id === selectedId) ?? datasets[0] ?? null;
@@ -291,97 +352,161 @@ export function ConverterWorkspace({
                 No files loaded yet. Upload files above or click a sample dataset to get started.
               </div>
             ) : (
-              <div className="divide-y divide-slate-100">
-                {datasets.map((ds) => {
-                  const isSel = activeDataset?.id === ds.id;
+              <div className="divide-y divide-slate-200/80">
+                {groupedDatasets.map((grp) => {
+                  const isCollapsed = Boolean(collapsedGroups[grp.projectName]);
+                  const totalFeats = grp.items.reduce((s, d) => s + (d.featureCount || 0), 0);
                   return (
-                    <div
-                      key={ds.id}
-                      onClick={() => {
-                        setSelectedId(ds.id);
-                        setSourceCrs(ds.detectedCrs || 'EPSG:4326');
-                      }}
-                      className={`p-4 cursor-pointer transition flex items-start justify-between gap-3 ${
-                        isSel ? 'bg-sky-50/70' : 'hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-sm text-slate-900 truncate">
-                            {ds.name}
+                    <div key={grp.projectName}>
+                      {/* Project Group Header */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedGroups((prev) => ({
+                            ...prev,
+                            [grp.projectName]: !prev[grp.projectName],
+                          }))
+                        }
+                        className={`w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left transition ${
+                          grp.isProject
+                            ? 'bg-sky-50/80 hover:bg-sky-100/70'
+                            : 'bg-slate-50/90 hover:bg-slate-100/80'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FolderKanban
+                            className={`w-4 h-4 shrink-0 ${
+                              grp.isProject ? 'text-sky-600' : 'text-slate-400'
+                            }`}
+                          />
+                          <span className="text-xs font-extrabold text-slate-900 truncate">
+                            {grp.projectName}
                           </span>
                           <span
-                            className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
-                              ds.dataType === 'raster'
-                                ? 'bg-purple-100 text-purple-700'
-                                : 'bg-teal-100 text-teal-700'
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                              grp.isProject
+                                ? 'bg-sky-600 text-white'
+                                : 'bg-slate-200 text-slate-700'
                             }`}
                           >
-                            {ds.dataType.toUpperCase()}
+                            {grp.items.length} {grp.items.length === 1 ? 'dataset' : 'datasets'}
                           </span>
-                          <span className="text-xs text-slate-500 font-mono">
-                            {ds.sourceFormat}
+                          <span className="text-[11px] text-slate-500 hidden sm:inline">
+                            • {totalFeats.toLocaleString()} features
                           </span>
                         </div>
-                        <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
-                          <span>
-                            {ds.dataType === 'raster'
-                              ? ds.rasterInfo?.width
-                                ? `${ds.rasterInfo.width} × ${ds.rasterInfo.height} cells`
-                                : 'Image raster'
-                              : `${ds.featureCount.toLocaleString()} features`}
-                          </span>
-                          <span>CRS: <code className="font-mono text-sky-700">{ds.detectedCrs}</code></span>
-                          {ds.geometryTypes.length > 0 && (
-                            <span>Geometry: {ds.geometryTypes.join(', ')}</span>
-                          )}
-                        </div>
-                        {ds.warnings.length > 0 && (
-                          <div className="text-xs text-amber-700 flex items-center gap-1 pt-0.5">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            <span>{ds.warnings[0]}</span>
-                          </div>
-                        )}
-                      </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-500 shrink-0 transition-transform ${
+                            isCollapsed ? '-rotate-90' : 'rotate-0'
+                          }`}
+                        />
+                      </button>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setWizardDataset(ds);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 hover:border-sky-400 text-xs font-semibold text-sky-700 flex items-center gap-1"
-                          title="Open Pre-Save Wizard"
-                        >
-                          <Wand2 className="w-3.5 h-3.5" />
-                          Wizard
-                        </button>
-                        {ds.dataType === 'vector' && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenInMap(ds.id);
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-xs font-medium text-slate-700 flex items-center gap-1"
-                          >
-                            <MapIcon className="w-3.5 h-3.5 text-sky-600" />
-                            Map
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
-                          }}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
-                          title="Remove dataset"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                      {/* Datasets belonging to this Project */}
+                      {!isCollapsed && (
+                        <div className="divide-y divide-slate-100">
+                          {grp.items.map((ds) => {
+                            const isSel = activeDataset?.id === ds.id;
+                            return (
+                              <div
+                                key={ds.id}
+                                onClick={() => {
+                                  setSelectedId(ds.id);
+                                  setSourceCrs(ds.detectedCrs || 'EPSG:4326');
+                                }}
+                                className={`p-4 pl-6 cursor-pointer transition flex items-start justify-between gap-3 ${
+                                  isSel ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-semibold text-sm text-slate-900 truncate">
+                                      {ds.name}
+                                    </span>
+                                    {grp.isProject && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200/80">
+                                        {grp.projectName}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                                        ds.dataType === 'raster'
+                                          ? 'bg-purple-100 text-purple-700'
+                                          : 'bg-teal-100 text-teal-700'
+                                      }`}
+                                    >
+                                      {ds.dataType.toUpperCase()}
+                                    </span>
+                                    <span className="text-xs text-slate-500 font-mono">
+                                      {ds.sourceFormat}
+                                    </span>
+                                  </div>
+                                  <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
+                                    <span>
+                                      {ds.dataType === 'raster'
+                                        ? ds.rasterInfo?.width
+                                          ? `${ds.rasterInfo.width} × ${ds.rasterInfo.height} cells`
+                                          : 'Image raster'
+                                        : `${ds.featureCount.toLocaleString()} features`}
+                                    </span>
+                                    <span>CRS: <code className="font-mono text-sky-700">{ds.detectedCrs}</code></span>
+                                    {ds.geometryTypes.length > 0 && (
+                                      <span>Geometry: {ds.geometryTypes.join(', ')}</span>
+                                    )}
+                                  </div>
+                                  {ds.warnings.length > 0 && (
+                                    <div className="text-xs text-amber-700 flex items-center gap-1 pt-0.5">
+                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                      <span>{ds.warnings[0]}</span>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setWizardDataset(ds);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 hover:border-sky-400 text-xs font-semibold text-sky-700 flex items-center gap-1"
+                                    title="Open Pre-Save Wizard"
+                                  >
+                                    <Wand2 className="w-3.5 h-3.5" />
+                                    Wizard
+                                  </button>
+                                  {ds.dataType === 'vector' && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenInMap(ds.id);
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-xs font-medium text-slate-700 flex items-center gap-1"
+                                    >
+                                      <MapIcon className="w-3.5 h-3.5 text-sky-600" />
+                                      Map
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, { method: 'DELETE' }).catch(() => {});
+                                      setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
+                                      if (selectedId === ds.id) setSelectedId(null);
+                                    }}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                                    title="Remove dataset"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
