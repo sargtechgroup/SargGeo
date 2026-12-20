@@ -39,6 +39,7 @@ import {
   Truck,
   Building2,
   ClipboardPlus,
+  HelpCircle,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -59,6 +60,7 @@ import { DeliveryModule } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
 import { DeliveryMap, type DeliveryMapFocusPoint } from './components/DeliveryMap.tsx';
 import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
+import { HelpFaqPage } from './components/HelpFaqPage.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
@@ -67,7 +69,7 @@ import { GeoDudeChat } from './components/GeoDudeChat.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery_map' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery_map' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'faq' | 'admin';
 
 const DELIVERY_TABS: TabId[] = ['delivery_map', 'delivery', 'delivery_form', 'company_portal'];
 
@@ -86,6 +88,7 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'formats', label: 'Formats', desc: 'Supported file directory', icon: FileStack },
   { id: 'crs', label: 'CRS', desc: '7,000+ coordinate systems', icon: Compass },
   { id: 'api', label: 'API', desc: 'REST API & playground', icon: Code2 },
+  { id: 'faq', label: 'Help & FAQ', desc: 'Instructions & answers for everything', icon: HelpCircle },
 ];
 
 interface MenuGroup {
@@ -101,7 +104,7 @@ const DEFAULT_MENU_GROUPS: MenuGroup[] = [
   { id: 'grp-field', title: 'Field & Mapping', items: ['map', 'workbench', 'photos'] },
   { id: 'grp-modules', title: 'Modules', items: ['delivery_map', 'delivery', 'delivery_form', 'company_portal'] },
   { id: 'grp-survey', title: 'Survey & Land', items: ['lsd', 'survey'] },
-  { id: 'grp-team', title: 'Team & Developer', items: ['connect', 'api'] },
+  { id: 'grp-team', title: 'Team, API & Help', items: ['connect', 'api', 'faq'] },
 ];
 
 interface OsmAuthStatus {
@@ -156,7 +159,14 @@ export default function App() {
       const raw = localStorage.getItem(CUSTOM_MENU_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as MenuGroup[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const hasFaq = parsed.some((g) => Array.isArray(g.items) && g.items.includes('faq'));
+          if (!hasFaq) {
+            const last = parsed[parsed.length - 1];
+            parsed[parsed.length - 1] = { ...last, items: [...last.items, 'faq'] };
+          }
+          return parsed;
+        }
       }
     } catch {
       // ignore
@@ -1748,6 +1758,13 @@ export default function App() {
         )}
         {activeTab === 'crs' && <CrsDirectory />}
         {activeTab === 'api' && <ApiDocsPlayground />}
+        {activeTab === 'faq' && (
+          <HelpFaqPage
+            onNavigateTab={(t) => selectTab(t as TabId)}
+            onOpenGeoDude={() => setGeoDudeOpen(true)}
+            deliveryActive={deliveryActive}
+          />
+        )}
         {activeTab === 'admin' && authUser?.isAdmin && (
           <AdminDashboard
             onDeliveryStatusChanged={() => {
@@ -1781,6 +1798,9 @@ export default function App() {
               </button>
               <button type="button" onClick={() => setActiveTab('api')} className="hover:text-sky-600">
                 API Docs
+              </button>
+              <button type="button" onClick={() => setActiveTab('faq')} className="hover:text-sky-600 font-semibold text-sky-700">
+                Help &amp; FAQ
               </button>
               <span className="text-slate-300">|</span>
               <button type="button" onClick={() => setLegalTab('privacy')} className="hover:text-sky-600">
