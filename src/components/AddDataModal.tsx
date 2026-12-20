@@ -328,8 +328,10 @@ export function AddDataModal({
     const lsdCount = countLsdFeatures(pendingImport);
     const lsdCost = Number((lsdCount * LSD_MAP_LOOKUP_COST).toFixed(2));
     const firstDs = pendingImport[0];
-    const previewCols = (firstDs?.columns || []).filter((c) => !AUTO_LSD_KEYS.has(c)).slice(0, 5);
-    const previewRows = (firstDs?.geojson?.features || []).slice(0, 5);
+    const previewCols = (firstDs?.columns || []).filter((c) => !AUTO_LSD_KEYS.has(c)).slice(0, 6);
+    const previewRows = pendingImport.flatMap((d) =>
+      (d.geojson?.features || []).map((f) => ({ layerName: d.name, feature: f }))
+    );
 
     return (
       <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6">
@@ -411,15 +413,15 @@ export function AddDataModal({
               </div>
             </div>
 
-            {/* Compact Spreadsheet Preview */}
+            {/* Full Scrollable Spreadsheet Preview of ALL Features */}
             {previewRows.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Data Preview (first {previewRows.length} of {totalFeatures} features)
+                  Data Preview (all {previewRows.length} features)
                 </div>
-                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <div className="max-h-64 overflow-auto rounded-xl border border-slate-200">
                   <table className="w-full text-[11px] text-left">
-                    <thead className="bg-slate-50 text-slate-500 font-semibold">
+                    <thead className="bg-slate-50 text-slate-500 font-semibold sticky top-0 z-10">
                       <tr>
                         <th className="px-2.5 py-1.5">#</th>
                         {previewCols.map((col) => (
@@ -431,15 +433,15 @@ export function AddDataModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {previewRows.map((f, idx) => (
-                        <tr key={idx}>
+                      {previewRows.map(({ feature: f }, idx) => (
+                        <tr key={idx} className="hover:bg-slate-50/70">
                           <td className="px-2.5 py-1.5 font-mono text-slate-400">{idx + 1}</td>
                           {previewCols.map((col) => (
                             <td key={col} className="px-2.5 py-1.5 text-slate-700 truncate max-w-[120px]">
                               {String(f.properties?.[col] ?? '—')}
                             </td>
                           ))}
-                          <td className="px-2.5 py-1.5 font-mono">
+                          <td className="px-2.5 py-1.5 font-mono whitespace-nowrap">
                             {includeLsd ? (
                               <span className="text-amber-800 font-bold">
                                 Included ({LSD_MAP_LOOKUP_COST.toFixed(2)} cr)
