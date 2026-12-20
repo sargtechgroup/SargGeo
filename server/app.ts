@@ -3995,13 +3995,81 @@ export function createApiApp() {
     const admin = await requireAdmin(req, res);
     if (!admin) return;
     const pool = getPool()!;
+    await ensureDeliveryModuleTables();
     const r = await pool.query(
-      `SELECT id, uuid, email, display_name, plan_id, credit_balance, credits_used_total,
-              max_credits, storage_used_bytes, storage_limit_bytes, organization, role_title,
-              country, is_admin, is_active, created_at
-       FROM users ORDER BY created_at DESC LIMIT 200`
+      `SELECT u.id, u.uuid, u.email, u.display_name, u.plan_id, u.credit_balance, u.credits_used_total,
+              u.max_credits, u.storage_used_bytes, u.storage_limit_bytes, u.organization, u.role_title,
+              u.country, u.is_admin, u.is_active, u.created_at,
+              s.status AS delivery_status,
+              s.plan_tier AS delivery_plan_tier,
+              s.seat_limit AS delivery_seat_limit,
+              s.company_name AS delivery_company_name
+       FROM users u
+       LEFT JOIN company_module_subscriptions s ON s.owner_user_id = u.id AND s.module_id = 'delivery'
+       ORDER BY u.created_at DESC LIMIT 200`
     );
     res.json({ users: r.rows });
+  });
+
+  app.post('/api/v1/admin/users/:id/delivery', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const targetId = Number(req.params.id);
+    try {
+      await ensureDeliveryModuleTables();
+      const b = req.body || {};
+      const active = Boolean(b.active);
+      const uRes = await pool.query(`SELECT id, display_name, organization FROM users WHERE id = $1`, [targetId]);
+      if (uRes.rows.length === 0) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      const targetUser = uRes.rows[0];
+
+      if (!active) {
+        await pool.query(
+          `UPDATE company_module_subscriptions SET status = 'canceled', updated_at = NOW()
+           WHERE owner_user_id = $1 AND module_id = 'delivery'`,
+          [targetId]
+        );
+        res.json({ ok: true, active: false });
+        return;
+      }
+
+      const planTier = b.planTier === 'fleet_pro' ? 'fleet_pro' : 'starter';
+      const basePrice = planTier === 'fleet_pro' ? 149 : 49;
+      const perUserPrice = planTier === 'fleet_pro' ? 20 : 25;
+      const defaultSeats = planTier === 'fleet_pro' ? 6 : 2;
+      const seatLimit = Math.max(defaultSeats, Math.min(200, Math.round(Number(b.seatLimit) || defaultSeats)));
+      const companyName = String(b.companyName || targetUser.organization || `${targetUser.display_name} Dispatch`).trim().slice(0, 120);
+
+      const upsert = await pool.query(
+        `INSERT INTO company_module_subscriptions
+          (owner_user_id, company_name, module_id, plan_tier, base_price_monthly, per_user_price, seat_limit, status, updated_at)
+         VALUES ($1, $2, 'delivery', $3, $4, $5, $6, 'active', NOW())
+         ON CONFLICT (owner_user_id, module_id)
+         DO UPDATE SET
+           company_name = EXCLUDED.company_name,
+           plan_tier = EXCLUDED.plan_tier,
+           base_price_monthly = EXCLUDED.base_price_monthly,
+           per_user_price = EXCLUDED.per_user_price,
+           seat_limit = EXCLUDED.seat_limit,
+           status = 'active',
+           updated_at = NOW()
+         RETURNING id`,
+        [targetId, companyName, planTier, basePrice, perUserPrice, seatLimit]
+      );
+      await pool.query(
+        `INSERT INTO company_module_members (subscription_id, user_id, role)
+         VALUES ($1, $2, 'dispatcher')
+         ON CONFLICT (subscription_id, user_id) DO NOTHING`,
+        [upsert.rows[0].id, targetId]
+      );
+      res.json({ ok: true, active: true, planTier, seatLimit });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to toggle Delivery Mode.' });
+    }
   });
 
   app.patch('/api/v1/admin/users/:id', async (req, res) => {

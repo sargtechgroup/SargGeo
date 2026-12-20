@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Plus,
   RotateCcw,
+  Truck,
 } from 'lucide-react';
 
 interface AdminOverview {
@@ -33,6 +34,10 @@ interface AdminUserRow {
   is_admin: boolean;
   is_active: boolean;
   created_at: string;
+  delivery_status?: string | null;
+  delivery_plan_tier?: string | null;
+  delivery_seat_limit?: number | null;
+  delivery_company_name?: string | null;
 }
 
 interface AdminGuestRow {
@@ -54,7 +59,11 @@ interface AdminPaymentRow {
   created_at: string;
 }
 
-export function AdminDashboard() {
+interface AdminDashboardProps {
+  onDeliveryStatusChanged?: () => void;
+}
+
+export function AdminDashboard({ onDeliveryStatusChanged }: AdminDashboardProps) {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [guests, setGuests] = useState<AdminGuestRow[]>([]);
@@ -113,6 +122,27 @@ export function AdminDashboard() {
     if (resp.ok) {
       showNotice(`Updated user #${userId}.`);
       loadAll();
+    }
+  };
+
+  const toggleDeliveryMode = async (
+    userId: number,
+    active: boolean,
+    planTier: 'starter' | 'fleet_pro' = 'fleet_pro'
+  ) => {
+    const resp = await fetch(`/api/v1/admin/users/${userId}/delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active, planTier }),
+    });
+    if (resp.ok) {
+      showNotice(
+        active
+          ? `Activated Delivery Mode (${planTier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'}) for user #${userId}!`
+          : `Disabled Delivery Mode for user #${userId}.`
+      );
+      loadAll();
+      onDeliveryStatusChanged?.();
     }
   };
 
@@ -192,6 +222,7 @@ export function AdminDashboard() {
                 <th className="px-4 py-2.5">Plan</th>
                 <th className="px-4 py-2.5">Credits</th>
                 <th className="px-4 py-2.5">Quick Grant</th>
+                <th className="px-4 py-2.5">Delivery Mode</th>
                 <th className="px-4 py-2.5">Status / Role</th>
               </tr>
             </thead>
@@ -244,6 +275,42 @@ export function AdminDashboard() {
                         <Plus className="w-3 h-3" />500
                       </button>
                     </div>
+                  </td>
+                  <td className="px-4 py-3">
+                    {u.delivery_status === 'active' || u.delivery_status === 'trial' ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-extrabold">
+                          <Truck className="w-3 h-3" />
+                          {u.delivery_plan_tier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'} ({u.delivery_seat_limit || 2})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => toggleDeliveryMode(u.id, false)}
+                          className="px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10px] font-bold"
+                        >
+                          Disable
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => toggleDeliveryMode(u.id, true, 'starter')}
+                          className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-bold"
+                          title="Activate Starter Delivery Mode ($49/mo)"
+                        >
+                          + Starter
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleDeliveryMode(u.id, true, 'fleet_pro')}
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold"
+                          title="Activate Fleet Pro Delivery Mode ($149/mo)"
+                        >
+                          + Fleet Pro
+                        </button>
+                      </div>
+                    )}
                   </td>
                   <td className="px-4 py-3 space-x-1.5">
                     <button

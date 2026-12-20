@@ -1758,7 +1758,16 @@ export default function App() {
         )}
         {activeTab === 'crs' && <CrsDirectory />}
         {activeTab === 'api' && <ApiDocsPlayground />}
-        {activeTab === 'admin' && authUser?.isAdmin && <AdminDashboard />}
+        {activeTab === 'admin' && authUser?.isAdmin && (
+          <AdminDashboard
+            onDeliveryStatusChanged={() => {
+              fetch('/api/v1/modules/delivery/overview')
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data) => setDeliveryActive(Boolean(data?.subscription)))
+                .catch(() => {});
+            }}
+          />
+        )}
       </main>
 
       {/* Footer (hidden on full-page Map Viewer) */}
