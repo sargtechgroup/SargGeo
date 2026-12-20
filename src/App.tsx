@@ -23,6 +23,8 @@ import {
   Mountain,
   Calculator,
   Users,
+  Menu,
+  X,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -48,17 +50,17 @@ import { useCredits } from './context/CreditsContext.tsx';
 
 type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
 
-const NAV_TABS: { id: TabId; label: string; icon: typeof ArrowLeftRight }[] = [
-  { id: 'converter', label: 'Converter', icon: ArrowLeftRight },
-  { id: 'map', label: 'Map', icon: MapIcon },
-  { id: 'lsd', label: 'LSD', icon: Grid2x2 },
-  { id: 'survey', label: 'Survey', icon: Calculator },
-  { id: 'connect', label: 'Connect', icon: Users },
-  { id: 'workbench', label: 'Workbench', icon: FolderKanban },
-  { id: 'photos', label: 'Photos', icon: Camera },
-  { id: 'formats', label: 'Formats', icon: FileStack },
-  { id: 'crs', label: 'CRS', icon: Compass },
-  { id: 'api', label: 'API', icon: Code2 },
+const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeftRight }[] = [
+  { id: 'converter', label: 'Converter', desc: '126 GIS, CAD & Raster formats', icon: ArrowLeftRight },
+  { id: 'map', label: 'Map', desc: 'Wells, Pipelines, Ships & Land', icon: MapIcon },
+  { id: 'lsd', label: 'LSD', desc: 'Canadian ATS/DLS ↔ GPS', icon: Grid2x2 },
+  { id: 'survey', label: 'Survey', desc: 'Coordinate King & UTM tools', icon: Calculator },
+  { id: 'connect', label: 'Connect', desc: 'Sync & share across devices', icon: Users },
+  { id: 'workbench', label: 'Workbench', desc: 'Saved projects & folders', icon: FolderKanban },
+  { id: 'photos', label: 'Photos', desc: 'EXIF GPS photos to map', icon: Camera },
+  { id: 'formats', label: 'Formats', desc: 'Supported file directory', icon: FileStack },
+  { id: 'crs', label: 'CRS', desc: '7,000+ coordinate systems', icon: Compass },
+  { id: 'api', label: 'API', desc: 'REST API & playground', icon: Code2 },
 ];
 
 interface OsmAuthStatus {
@@ -79,10 +81,23 @@ export default function App() {
   const [pendingElevationFocus, setPendingElevationFocus] = useState<ElevationFocusPoint | null>(null);
   const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const [cookieSettingsOpen, setCookieSettingsOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileModal, setProfileModal] = useState<{ open: boolean; onboarding: boolean }>({
     open: false,
     onboarding: false,
   });
+
+  const allNavTabs = [
+    ...NAV_TABS,
+    ...(authUser?.isAdmin
+      ? [{ id: 'admin' as TabId, label: 'Admin', desc: 'Users & system control', icon: Shield }]
+      : []),
+  ];
+  const currentTabMeta = allNavTabs.find((t) => t.id === activeTab) || NAV_TABS[0];
+  const selectTab = (id: TabId) => {
+    setActiveTab(id);
+    setMobileMenuOpen(false);
+  };
 
   // Sync user's UUID into the browser URL (/u/<uuid>) whenever signed in
   useEffect(() => {
@@ -147,7 +162,7 @@ export default function App() {
         <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setActiveTab('converter')}
+            onClick={() => selectTab('converter')}
             className="flex items-center gap-2 text-left group shrink-0"
           >
             <img
@@ -163,25 +178,25 @@ export default function App() {
                 GIS • CAD • Raster
               </div>
             </div>
-            <div className="xl:hidden font-extrabold text-slate-900 tracking-tight text-sm">
-              My GeoCenter
+            <div className="xl:hidden">
+              <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm">
+                My GeoCenter
+              </div>
+              <div className="md:hidden text-[10px] font-semibold text-sky-600 mt-0.5">
+                {currentTabMeta.label}
+              </div>
             </div>
           </button>
 
-          <nav className="flex items-center gap-0.5 sm:gap-1 min-w-0 overflow-x-auto no-scrollbar">
-            {[
-              ...NAV_TABS,
-              ...(authUser?.isAdmin
-                ? [{ id: 'admin' as TabId, label: 'Admin', icon: Shield }]
-                : []),
-            ].map((tab) => {
+          <nav className="hidden md:flex items-center gap-0.5 sm:gap-1 min-w-0 overflow-x-auto no-scrollbar">
+            {allNavTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => selectTab(tab.id)}
                   className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition ${
                     isActive
                       ? 'bg-slate-900 text-white shadow-xs'
@@ -204,7 +219,7 @@ export default function App() {
             })}
           </nav>
 
-          {/* Credits Balance Pill + Account + OSM */}
+          {/* Credits Balance Pill + Account + Mobile Menu Button */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -230,7 +245,7 @@ export default function App() {
                   title="Edit profile & security"
                 >
                   <User className="w-3.5 h-3.5 text-sky-700 shrink-0" />
-                  <span className="text-xs font-semibold text-sky-900 max-w-[90px] truncate">
+                  <span className="hidden sm:inline text-xs font-semibold text-sky-900 max-w-[90px] truncate">
                     {authUser.displayName}
                   </span>
                 </button>
@@ -250,9 +265,22 @@ export default function App() {
                 className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition"
               >
                 <User className="w-3.5 h-3.5" />
-                Sign In
+                <span>Sign In</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className={`md:hidden p-2 rounded-xl border transition ${
+                mobileMenuOpen
+                  ? 'bg-slate-900 border-slate-900 text-white'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+              aria-label="Open full navigation menu"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
           </div>
         </div>
       </header>
@@ -524,7 +552,7 @@ export default function App() {
 
       {/* Footer (hidden on full-page Map Viewer) */}
       {activeTab !== 'map' && (
-        <footer className="border-t border-slate-200 bg-white mt-12">
+        <footer className="border-t border-slate-200 bg-white mt-12 pb-20 md:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
             <div className="flex items-center gap-2">
               <img src="/logo.jpg" alt="My GeoCenter" className="w-5 h-5 rounded-md object-cover" />
@@ -604,6 +632,289 @@ export default function App() {
           onUpdated={(updated) => setAuthUser(updated)}
         />
       )}
+
+      {/* Full-View Mobile PWA Navigation Sheet */}
+      {mobileMenuOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-[700] bg-slate-900/60 backdrop-blur-xs flex flex-col justify-end"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div
+            className="bg-white rounded-t-3xl shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Sheet Handle & Header */}
+            <div className="px-5 pt-3 pb-3.5 border-b border-slate-100 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <img
+                  src="/logo.jpg"
+                  alt="My GeoCenter"
+                  className="w-8 h-8 rounded-xl object-cover ring-1 ring-slate-900/10"
+                />
+                <div>
+                  <div className="text-base font-extrabold text-slate-900 leading-tight">
+                    My GeoCenter Menu
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Tap any tool below to open
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+                aria-label="Close menu"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Scrollable Full-View Tool Grid */}
+            <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+              {/* Quick Account & Credits Bar */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    openPricing();
+                  }}
+                  className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-left flex items-center gap-2.5 active:scale-[0.98] transition"
+                >
+                  <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                    <Coins className="w-4.5 h-4.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-amber-950 font-mono">
+                      {account.balance.toFixed(2)} cr
+                    </div>
+                    <div className="text-[11px] text-amber-800 truncate">
+                      Plans &amp; Credits
+                    </div>
+                  </div>
+                </button>
+
+                {authUser ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setProfileModal({ open: true, onboarding: false });
+                    }}
+                    className="p-3 rounded-2xl bg-sky-50 border border-sky-200 text-left flex items-center gap-2.5 active:scale-[0.98] transition"
+                  >
+                    <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
+                      <User className="w-4.5 h-4.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-sky-950 truncate">
+                        {authUser.displayName}
+                      </div>
+                      <div className="text-[11px] text-sky-700 truncate">
+                        Profile &amp; Security
+                      </div>
+                    </div>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setAuthModalOpen(true);
+                    }}
+                    className="p-3 rounded-2xl bg-slate-900 text-white text-left flex items-center gap-2.5 active:scale-[0.98] transition"
+                  >
+                    <div className="w-9 h-9 rounded-xl bg-white/15 text-white flex items-center justify-center shrink-0">
+                      <User className="w-4.5 h-4.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold">Sign In</div>
+                      <div className="text-[11px] text-slate-300 truncate">
+                        Sync across devices
+                      </div>
+                    </div>
+                  </button>
+                )}
+              </div>
+
+              {/* All Navigation Tools as Large 2-Column Touch Cards */}
+              <div className="grid grid-cols-2 gap-2.5">
+                {allNavTabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => selectTab(tab.id)}
+                      className={`p-3.5 rounded-2xl border text-left flex items-start gap-3 active:scale-[0.98] transition ${
+                        isActive
+                          ? 'bg-slate-900 border-slate-900 text-white shadow-md'
+                          : 'bg-slate-50/80 border-slate-200/90 text-slate-800 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                          isActive ? 'bg-sky-500 text-white' : 'bg-white border border-slate-200 text-sky-700 shadow-2xs'
+                        }`}
+                      >
+                        <Icon className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-bold leading-tight flex items-center gap-1.5">
+                          <span>{tab.label}</span>
+                          {tab.id === 'map' && datasets.length > 0 && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                                isActive ? 'bg-white/20 text-white' : 'bg-sky-100 text-sky-700'
+                              }`}
+                            >
+                              {datasets.length}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className={`text-[11px] mt-0.5 leading-snug line-clamp-2 ${
+                            isActive ? 'text-slate-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {tab.desc}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Legal & Sign Out Footer inside Mobile Sheet */}
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setLegalTab('privacy');
+                    }}
+                    className="font-medium hover:text-sky-600"
+                  >
+                    Privacy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setLegalTab('terms');
+                    }}
+                    className="font-medium hover:text-sky-600"
+                  >
+                    Terms
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setLegalTab('refund');
+                    }}
+                    className="font-medium hover:text-sky-600"
+                  >
+                    Refunds
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setCookieSettingsOpen(true);
+                    }}
+                    className="font-medium hover:text-sky-600"
+                  >
+                    Cookies
+                  </button>
+                </div>
+                {authUser && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      handleAccountLogout();
+                    }}
+                    className="text-rose-600 font-semibold flex items-center gap-1"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Native-Style Mobile PWA Bottom Tab Bar */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.08)] pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="grid grid-cols-5 h-16">
+          {(
+            [
+              { id: 'converter' as TabId, label: 'Convert', icon: ArrowLeftRight },
+              { id: 'map' as TabId, label: 'Map', icon: MapIcon },
+              { id: 'lsd' as TabId, label: 'LSD', icon: Grid2x2 },
+              { id: 'connect' as TabId, label: 'Connect', icon: Users },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id && !mobileMenuOpen;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectTab(item.id)}
+                className={`relative flex flex-col items-center justify-center gap-1 transition ${
+                  isActive ? 'text-sky-600' : 'text-slate-500 active:text-slate-900'
+                }`}
+              >
+                {isActive && (
+                  <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-sky-600" />
+                )}
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {item.id === 'map' && datasets.length > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-sky-600 text-white text-[9px] font-bold flex items-center justify-center">
+                      {datasets.length}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] font-semibold leading-none">{item.label}</span>
+              </button>
+            );
+          })}
+
+          {/* Full Menu / More Button */}
+          {(() => {
+            const isOtherTab = !['converter', 'map', 'lsd', 'connect'].includes(activeTab);
+            const activeMore = mobileMenuOpen || isOtherTab;
+            return (
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                className={`relative flex flex-col items-center justify-center gap-1 transition ${
+                  activeMore ? 'text-sky-600' : 'text-slate-500 active:text-slate-900'
+                }`}
+              >
+                {activeMore && (
+                  <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-sky-600" />
+                )}
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+                <span className="text-[11px] font-semibold leading-none">
+                  {isOtherTab && !mobileMenuOpen ? currentTabMeta.label : 'All Tools'}
+                </span>
+              </button>
+            );
+          })()}
+        </div>
+      </nav>
     </div>
   );
 }

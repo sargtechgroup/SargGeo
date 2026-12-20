@@ -2134,7 +2134,7 @@ export function MapViewer({
   return (
     <div
       ref={containerRef}
-      className="h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
+      className="h-[calc(100dvh-8rem)] md:h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
     >
       {/* Hidden File Inputs */}
       <input
@@ -2492,9 +2492,9 @@ export function MapViewer({
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl flex items-center gap-2">
-          <Check className="w-4 h-4 text-emerald-400" />
-          {toast}
+        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl flex items-center gap-2 max-w-[92vw]">
+          <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span className="truncate">{toast}</span>
         </div>
       )}
 
