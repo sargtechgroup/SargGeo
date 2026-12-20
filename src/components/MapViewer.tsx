@@ -2716,11 +2716,69 @@ export function MapViewer({
     };
     pollFeed();
     const id = setInterval(pollFeed, 5000);
+
+    // If user is signed in & sharing live location, quietly share current GPS fix even before hitting REC
+    // (only when geolocation permission is already granted so we never annoy with unexpected prompts)
+    const sharePassiveLocation = () => {
+      if (!navigator.onLine || !shareLiveWithApproved || gpsRecording || !('geolocation' in navigator)) return;
+      const sendFix = () => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+            let lsd = '';
+            try {
+              lsd = gpsToLsd(lat, lng)?.parsed?.normalized || '';
+            } catch {
+              // ignore
+            }
+            const speedKmh =
+              typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed > 0
+                ? Math.round(pos.coords.speed * 3.6)
+                : 0;
+            const headingDeg =
+              typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+                ? Math.round(((pos.coords.heading % 360) + 360) % 360)
+                : null;
+            fetch('/api/v1/live/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                isLive: true,
+                shareWithApproved: true,
+                lat,
+                lng,
+                speedKmh,
+                headingDeg,
+                compass: headingDeg !== null ? bearingToCompass(headingDeg) : '',
+                lsd,
+                trailPoints: [{ lat, lng, lsd }],
+                pins: [],
+              }),
+            }).catch(() => { });
+          },
+          () => { },
+          { enableHighAccuracy: false, maximumAge: 15000, timeout: 8000 }
+        );
+      };
+      if (navigator.permissions?.query) {
+        navigator.permissions
+          .query({ name: 'geolocation' as PermissionName })
+          .then((st) => {
+            if (st.state === 'granted') sendFix();
+          })
+          .catch(() => { });
+      }
+    };
+    sharePassiveLocation();
+    const passiveId = setInterval(sharePassiveLocation, 20000);
+
     return () => {
       cancelled = true;
       clearInterval(id);
+      clearInterval(passiveId);
     };
-  }, [isAuthenticated, mapReady]);
+  }, [isAuthenticated, mapReady, shareLiveWithApproved, gpsRecording]);
 
   // Auto-fetch live DEM elevation for the currently selected online user
   const selectedOnlineUser =

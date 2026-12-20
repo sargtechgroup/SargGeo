@@ -181,6 +181,19 @@ function getOsmSession(req: express.Request): OsmSession | undefined {
   return sid ? osmSessions.get(sid) : undefined;
 }
 
+const lastSeenTouchCache = new Map<number, number>();
+let lastSeenColumnEnsured = false;
+
+async function ensureLastSeenColumn(pool: ReturnType<typeof getPool>) {
+  if (lastSeenColumnEnsured || !pool) return;
+  try {
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT NOW()`);
+    lastSeenColumnEnsured = true;
+  } catch {
+    // ignore if restricted
+  }
+}
+
 async function getAuthenticatedUser(req: express.Request): Promise<AuthUser | null> {
   const rawToken = parseCookie(req.headers.cookie, 'geocenter_auth_token');
   if (!rawToken) return null;
@@ -199,7 +212,18 @@ async function getAuthenticatedUser(req: express.Request): Promise<AuthUser | nu
       [tokenHash]
     );
     const r = res.rows[0];
-    return r ? mapUserRow(r) : null;
+    if (!r) return null;
+    const mapped = mapUserRow(r);
+    // Throttled live presence heartbeat (max once per 20s per user) so phone/web users always show Online!
+    const now = Date.now();
+    const lastTouch = lastSeenTouchCache.get(mapped.id) || 0;
+    if (now - lastTouch > 20000) {
+      lastSeenTouchCache.set(mapped.id, now);
+      ensureLastSeenColumn(pool)
+        .then(() => pool.query(`UPDATE users SET last_seen_at = NOW() WHERE id = $1`, [mapped.id]))
+        .catch(() => {});
+    }
+    return mapped;
   } catch {
     return null;
   }
@@ -3695,8 +3719,8 @@ export function createApiApp() {
     }
 
     try {
-      // Ensure last_seen_at exists and record this user's live presence heartbeat
-      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT NOW()`).catch(() => {});
+      // Ensure last_seen_at exists once (not every poll!) and touch current user presence
+      await ensureLastSeenColumn(pool);
       await pool.query(`UPDATE users SET last_seen_at = NOW() WHERE id = $1`, [user.id]).catch(() => {});
 
       const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
@@ -3802,7 +3826,7 @@ export function createApiApp() {
         const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
         const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
         const recentMs = Math.max(updatedMs, lastSeenMs);
-        const recentlyActive = recentMs > 0 && nowMs - recentMs < 5 * 60 * 1000;
+        const recentlyActive = recentMs > 0 && nowMs - recentMs < 10 * 60 * 1000;
         const isSelf = Number(row.user_id) === user.id;
         const org = String(row.organization || '').trim();
         const sameOrg = Boolean(myOrg && org && org.toLowerCase() === myOrg.toLowerCase());
@@ -3843,6 +3867,7 @@ export function createApiApp() {
 
       res.json({ trackers, approvedDatasets });
     } catch (err) {
+      console.error('[live/feed] error:', err);
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load live feed.' });
     }
   });

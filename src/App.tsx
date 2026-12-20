@@ -271,6 +271,19 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Keep user marked ONLINE across all tabs (phone & web) with a lightweight 30s heartbeat
+  useEffect(() => {
+    if (!authUser) return;
+    const ping = () => {
+      if (navigator.onLine) {
+        fetch('/api/v1/auth/me').catch(() => {});
+      }
+    };
+    ping();
+    const id = setInterval(ping, 30000);
+    return () => clearInterval(id);
+  }, [authUser?.id]);
+
   // Automatically sync cloud-saved layers, tracks & lines from account onto Web/App whenever signed in
   useEffect(() => {
     if (!authUser) return;
