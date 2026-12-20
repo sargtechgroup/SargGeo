@@ -747,6 +747,15 @@ export function MapViewer({
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [offlineProgress, setOfflineProgress] = useState<{ done: number; total: number } | null>(null);
   const [offlinePack, setOfflinePack] = useState<OfflineFieldPack | null>(() => loadOfflineFieldPack());
+
+  // On-Map Live Camera & Link Preview Overlay
+  const [onMapPreview, setOnMapPreview] = useState<{
+    title: string;
+    subtitle?: string;
+    url: string;
+    isImage: boolean;
+    refreshTs: number;
+  } | null>(null);
   const [weatherHover, setWeatherHover] = useState<{
     available: boolean;
     tempC?: number;
@@ -2526,21 +2535,27 @@ export function MapViewer({
         },
         onEachFeature: (feature, lyr) => {
           const props = feature.properties || {};
-          const photoSrc = typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/') ? props.Photo_Data : '';
+          const photoSrc =
+            typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/')
+              ? props.Photo_Data
+              : typeof props.Live_Camera === 'string' && props.Live_Camera.includes('/map/Cctv/')
+              ? props.Live_Camera
+              : '';
           const entries = Object.entries(props).filter(([k]) => k !== 'Photo_Data');
           if (entries.length > 0 || photoSrc) {
             const rows = entries
               .slice(0, 12)
               .map(([k, v]) => {
                 const str = String(v ?? '');
-                const valHtml = str.startsWith('http://') || str.startsWith('https://')
-                  ? `<a href="${str}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;font-weight:700;text-decoration:underline">Open Link ↗</a>`
-                  : str;
+                const valHtml =
+                  str.startsWith('http://') || str.startsWith('https://')
+                    ? `<span style="color:#0284c7;font-weight:700">Live feed open on map</span>`
+                    : str;
                 return `<tr><td style="font-weight:600;padding:2px 8px 2px 0;color:#475569">${k}</td><td style="padding:2px 0;color:#0f172a">${valHtml}</td></tr>`;
               })
               .join('');
             const photoHtml = photoSrc
-              ? `<img src="${photoSrc}" alt="Field photo" style="width:100%;max-width:230px;max-height:150px;object-fit:cover;border-radius:8px;margin-bottom:6px;display:block;border:1px solid #e2e8f0" />`
+              ? `<img src="${photoSrc}" alt="Live preview" style="width:100%;max-width:230px;max-height:150px;object-fit:cover;border-radius:8px;margin-bottom:6px;display:block;border:1px solid #e2e8f0" />`
               : '';
             lyr.bindPopup(
               `<div style="font-size:12px;max-width:250px"><div style="font-weight:700;margin-bottom:4px;color:${isElevLayer ? '#ea580c' : color}">${ds.name}</div>${photoHtml}<table>${rows}</table></div>`
@@ -2556,6 +2571,21 @@ export function MapViewer({
               sourceFormat: ds.sourceFormat,
               feature: isolated,
             });
+            const liveUrl =
+              typeof props.Live_Camera === 'string' && props.Live_Camera.startsWith('http')
+                ? props.Live_Camera
+                : typeof props.Details === 'string' && props.Details.startsWith('http')
+                ? props.Details
+                : '';
+            if (liveUrl) {
+              setOnMapPreview({
+                title: String(props.Name || ds.name),
+                subtitle: [props.Province, props.Source].filter(Boolean).join(' · '),
+                url: liveUrl,
+                isImage: liveUrl.includes('/map/Cctv/'),
+                refreshTs: Date.now(),
+              });
+            }
           });
           // Hover tooltip for live AIS ships showing name, speed & heading
           if (isShipLayer) {
@@ -3974,6 +4004,69 @@ export function MapViewer({
             </div>
           )}
 
+          {/* On-Map Live Highway Camera & Link Viewer Overlay */}
+          {onMapPreview && (
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-[620] w-[94%] max-w-lg bg-slate-950/95 backdrop-blur-md rounded-2xl border border-white/15 shadow-2xl overflow-hidden text-white">
+              <div className="px-3.5 py-2.5 bg-slate-900 border-b border-white/10 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Camera className="w-4 h-4 text-sky-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold truncate">{onMapPreview.title}</div>
+                    {onMapPreview.subtitle && (
+                      <div className="text-[10px] text-slate-400 truncate">{onMapPreview.subtitle}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onMapPreview.isImage && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOnMapPreview((prev) => (prev ? { ...prev, refreshTs: Date.now() } : null))
+                      }
+                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold flex items-center gap-1 transition"
+                      title="Refresh live camera image"
+                    >
+                      <RefreshCw className="w-3 h-3 text-sky-400" />
+                      Refresh
+                    </button>
+                  )}
+                  <a
+                    href={onMapPreview.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-[11px] font-bold transition"
+                  >
+                    Tab ↗
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setOnMapPreview(null)}
+                    className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200"
+                    title="Close viewer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="bg-black flex items-center justify-center">
+                {onMapPreview.isImage ? (
+                  <img
+                    src={`${onMapPreview.url}${onMapPreview.url.includes('?') ? '&' : '?'}t=${onMapPreview.refreshTs}`}
+                    alt={onMapPreview.title}
+                    className="w-full max-h-[52vh] object-contain"
+                  />
+                ) : (
+                  <iframe
+                    src={onMapPreview.url}
+                    title={onMapPreview.title}
+                    className="w-full h-[52vh] bg-white border-0"
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Selected Well / Pipeline / Feature Export Card */}
           {selectedFeature && (
             <div className="absolute bottom-3 right-3 z-[400] w-80 bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl overflow-hidden">
@@ -4049,8 +4142,35 @@ export function MapViewer({
                       ? buildNavLinks(navLat, navLng)
                       : null;
 
+                  const liveLinkUrl =
+                    typeof p.Live_Camera === 'string' && p.Live_Camera.startsWith('http')
+                      ? p.Live_Camera
+                      : typeof p.Details === 'string' && p.Details.startsWith('http')
+                      ? p.Details
+                      : '';
+
                   return (
                     <div className="space-y-2">
+                      {liveLinkUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOnMapPreview({
+                              title: String(p.Name || selectedFeature.layerName),
+                              subtitle: [p.Province, p.Source].filter(Boolean).join(' · '),
+                              url: liveLinkUrl,
+                              isImage: liveLinkUrl.includes('/map/Cctv/'),
+                              refreshTs: Date.now(),
+                            })
+                          }
+                          className="w-full py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition"
+                        >
+                          <Camera className="w-3.5 h-3.5 text-sky-400" />
+                          {liveLinkUrl.includes('/map/Cctv/')
+                            ? 'View Live Highway Camera on Map'
+                            : 'Open Details on Map'}
+                        </button>
+                      )}
                       {photoSrc && (
                         <img
                           src={photoSrc}
