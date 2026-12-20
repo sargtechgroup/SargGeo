@@ -1070,10 +1070,10 @@ export default function App() {
                     Live Field Tracking Preview
                   </div>
                   <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-white">
-                    See Live GPS Tracking, Auto-LSD &amp; Field Photo Pins in Action
+                    See Live GPS Tracking, Photo Pins, Snow Depth &amp; Weather in Action
                   </h2>
                   <p className="text-xs text-slate-300 mt-0.5 max-w-2xl">
-                    Record lease roads &amp; right-of-ways on iPhone or Android with live speed, heading &amp; posted speed limits, drop photo pins with instant Canadian LSD, edit trails online, and sync live to your web map &amp; approved team accounts.
+                    Record lease roads &amp; right-of-ways online or offline with auto-LSD, drop field photo pins, edit trails online, and check live snow coverage (cm/in on hover), wind flow, storm radar &amp; 511 highway cams right on the map.
                   </p>
                 </div>
                 <button
@@ -1087,7 +1087,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 {/* Screenshot 1: Live GPS Breadcrumb Track + Start/End LSD */}
                 <div className="group rounded-xl overflow-hidden border border-white/15 bg-slate-950/60 flex flex-col">
                   <button
@@ -1174,6 +1174,51 @@ export default function App() {
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-emerald-200">Camera &amp; Desktop Upload</span>
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-sky-200">Instant LSD Tagging</span>
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-purple-200">Team Account Sharing</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Screenshot 3: Live Snow Coverage, Hover Depth & Weather/Wind HUD */}
+                <div className="group rounded-xl overflow-hidden border border-white/15 bg-slate-950/60 flex flex-col">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTrackingLightbox({
+                        src: '/tracking-preview-weather-snow.jpg',
+                        title: 'Live Snow Coverage, Hover Depth & Weather HUD',
+                        subtitle: 'Custom-colored Canada/US snowpack overlay • Hover snow depth (cm & in) • Live wind speed, gusts, temperature & storm radar',
+                      })
+                    }
+                    className="relative aspect-[16/10] w-full overflow-hidden bg-slate-900 text-left"
+                    title="Click to enlarge"
+                  >
+                    <img
+                      src="/tracking-preview-weather-snow.jpg"
+                      alt="My GeoCenter Live Snow Coverage overlay with hover cm/in depth tooltip and live wind & temperature HUD"
+                      className="w-full h-full object-cover object-center group-hover:scale-[1.02] transition duration-300"
+                      loading="lazy"
+                    />
+                    <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/80 backdrop-blur text-[11px] font-bold text-cyan-300 border border-cyan-400/30">
+                      <Palette className="w-3 h-3" />
+                      Live Snow Depth &amp; Weather
+                    </span>
+                    <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-slate-950/75 text-[10px] font-semibold text-white/90">
+                      Click to zoom
+                    </span>
+                  </button>
+                  <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-bold text-white">
+                        Live Snow Coverage, Hover Depths &amp; Wind HUD
+                      </div>
+                      <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                        Overlay live 2.5 km Canada &amp; NOAA snowpack in your chosen custom color, hover or tap anywhere for instant snow depth (cm &amp; in), and monitor live wind speed, gusts, temperature, radar, wildfires &amp; highway cams.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-cyan-200">Hover cm / in Depth</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-amber-200">Custom Overlay Color</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/10 text-sky-200">Wind, Radar &amp; 511 Cams</span>
                     </div>
                   </div>
                 </div>
