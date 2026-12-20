@@ -22,6 +22,7 @@ import {
   ArrowRight,
   Mountain,
   Calculator,
+  Users,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -37,19 +38,22 @@ import { ProfileModal } from './components/ProfileModal.tsx';
 import { ProjectWorkbench } from './components/ProjectWorkbench.tsx';
 import { LsdConverter } from './components/LsdConverter.tsx';
 import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
+import { ConnectHub } from './components/ConnectHub.tsx';
+import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
 import { CookieConsentBanner } from './components/CookieConsentBanner.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
 
 const NAV_TABS: { id: TabId; label: string; icon: typeof ArrowLeftRight }[] = [
   { id: 'converter', label: 'Converter', icon: ArrowLeftRight },
   { id: 'map', label: 'Map', icon: MapIcon },
   { id: 'lsd', label: 'LSD', icon: Grid2x2 },
   { id: 'survey', label: 'Survey', icon: Calculator },
+  { id: 'connect', label: 'Connect', icon: Users },
   { id: 'workbench', label: 'Workbench', icon: FolderKanban },
   { id: 'photos', label: 'Photos', icon: Camera },
   { id: 'formats', label: 'Formats', icon: FileStack },
@@ -135,6 +139,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col topo-bg">
+      {/* iPhone & Android PWA Install Banner */}
+      <InstallAppBanner />
+
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2">
@@ -161,7 +168,7 @@ export default function App() {
             </div>
           </button>
 
-          <nav className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+          <nav className="flex items-center gap-0.5 sm:gap-1 min-w-0 overflow-x-auto no-scrollbar">
             {[
               ...NAV_TABS,
               ...(authUser?.isAdmin
@@ -454,6 +461,34 @@ export default function App() {
             onSendToMap={(ds) => {
               setDatasets((prev) => [...prev, ds]);
               setMapFocusId(ds.id);
+              setActiveTab('map');
+            }}
+          />
+        )}
+        {activeTab === 'connect' && (
+          <ConnectHub
+            user={authUser}
+            datasets={datasets}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onImportSharedDataset={(ds) => {
+              const copy: ParsedDataset = { ...ds, id: `shared-${Date.now()}` };
+              setDatasets((prev) => [...prev, copy]);
+              setMapFocusId(copy.id);
+              setActiveTab('map');
+            }}
+            onOpenSharedProject={(proj) => {
+              setPendingProject(proj);
+              setActiveTab('map');
+            }}
+            onLocateSharedPoint={(lat, lng, label, lsd) => {
+              setPendingElevationFocus({
+                lat,
+                lng,
+                elevationM: 0,
+                distanceKm: 0,
+                label,
+                lsd,
+              });
               setActiveTab('map');
             }}
           />

@@ -3194,5 +3194,282 @@ export function createApiApp() {
     }
   });
 
+  // ==================== Account-to-Account Connect & Live Sharing (Web / iPhone / Android PWA) ====================
+
+  let connectTablesReady = false;
+  async function ensureConnectTables() {
+    const pool = getPool();
+    if (!pool || connectTablesReady) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS account_connections (
+        id BIGSERIAL PRIMARY KEY,
+        requester_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (requester_id, recipient_id)
+      );
+      CREATE TABLE IF NOT EXISTS shared_items (
+        id BIGSERIAL PRIMARY KEY,
+        sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        item_type TEXT NOT NULL CHECK (item_type IN ('location', 'dataset', 'project', 'note')),
+        title TEXT NOT NULL,
+        message TEXT NOT NULL DEFAULT '',
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_shared_items_recipient ON shared_items(recipient_id, created_at DESC);
+    `);
+    connectTablesReady = true;
+  }
+
+  app.get('/api/v1/connect/summary', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to connect and share across accounts.' });
+      return;
+    }
+    try {
+      await ensureConnectTables();
+      const [connRes, inboxRes, sentRes] = await Promise.all([
+        pool.query(
+          `SELECT c.id, c.requester_id, c.recipient_id, c.status, c.created_at,
+                  u.id AS partner_id, u.uuid AS partner_uuid, u.email AS partner_email,
+                  u.display_name AS partner_name, COALESCE(u.organization, '') AS partner_org
+           FROM account_connections c
+           JOIN users u ON u.id = CASE WHEN c.requester_id = $1 THEN c.recipient_id ELSE c.requester_id END
+           WHERE (c.requester_id = $1 OR c.recipient_id = $1) AND c.status != 'declined'
+           ORDER BY c.updated_at DESC`,
+          [user.id]
+        ),
+        pool.query(
+          `SELECT s.id, s.item_type, s.title, s.message, s.payload, s.is_read, s.created_at,
+                  u.display_name AS sender_name, u.email AS sender_email
+           FROM shared_items s
+           JOIN users u ON u.id = s.sender_id
+           WHERE s.recipient_id = $1
+           ORDER BY s.created_at DESC
+           LIMIT 50`,
+          [user.id]
+        ),
+        pool.query(
+          `SELECT s.id, s.item_type, s.title, s.message, s.created_at,
+                  u.display_name AS recipient_name, u.email AS recipient_email
+           FROM shared_items s
+           JOIN users u ON u.id = s.recipient_id
+           WHERE s.sender_id = $1
+           ORDER BY s.created_at DESC
+           LIMIT 30`,
+          [user.id]
+        ),
+      ]);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const connections = connRes.rows.map((r: any) => ({
+        id: Number(r.id),
+        status: r.status,
+        direction: Number(r.requester_id) === user.id ? 'outgoing' : 'incoming',
+        partnerId: Number(r.partner_id),
+        partnerUuid: String(r.partner_uuid || ''),
+        partnerEmail: r.partner_email,
+        partnerName: r.partner_name,
+        partnerOrg: r.partner_org,
+        createdAt: r.created_at,
+      }));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const inbox = inboxRes.rows.map((r: any) => ({
+        id: Number(r.id),
+        itemType: r.item_type,
+        title: r.title,
+        message: r.message,
+        payload: r.payload,
+        isRead: Boolean(r.is_read),
+        createdAt: r.created_at,
+        senderName: r.sender_name,
+        senderEmail: r.sender_email,
+      }));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const sent = sentRes.rows.map((r: any) => ({
+        id: Number(r.id),
+        itemType: r.item_type,
+        title: r.title,
+        message: r.message,
+        createdAt: r.created_at,
+        recipientName: r.recipient_name,
+        recipientEmail: r.recipient_email,
+      }));
+
+      res.json({
+        connections,
+        inbox,
+        sent,
+        unreadCount: inbox.filter((x) => !x.isRead).length,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not load connections.' });
+    }
+  });
+
+  app.post('/api/v1/connect/request', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const target = String(req.body?.target || '').trim();
+    if (!target) {
+      res.status(400).json({ error: 'Enter a teammate email or Account UUID.' });
+      return;
+    }
+    try {
+      await ensureConnectTables();
+      const found = await pool.query(
+        `SELECT id, email, display_name FROM users
+         WHERE LOWER(email) = LOWER($1) OR uuid::text = $1
+         LIMIT 1`,
+        [target]
+      );
+      if (found.rows.length === 0) {
+        res.status(404).json({ error: 'No My GeoCenter account found with that email or Account UUID.' });
+        return;
+      }
+      const partner = found.rows[0];
+      if (Number(partner.id) === user.id) {
+        res.status(400).json({ error: 'You cannot connect with your own account.' });
+        return;
+      }
+
+      // Check if an inverse pending request exists — auto-accept if so
+      const inverse = await pool.query(
+        `SELECT id, status FROM account_connections WHERE requester_id = $1 AND recipient_id = $2`,
+        [partner.id, user.id]
+      );
+      if (inverse.rows.length > 0) {
+        await pool.query(
+          `UPDATE account_connections SET status = 'accepted', updated_at = NOW() WHERE id = $1`,
+          [inverse.rows[0].id]
+        );
+        res.json({ ok: true, status: 'accepted', partnerName: partner.display_name });
+        return;
+      }
+
+      await pool.query(
+        `INSERT INTO account_connections (requester_id, recipient_id, status)
+         VALUES ($1, $2, 'pending')
+         ON CONFLICT (requester_id, recipient_id)
+         DO UPDATE SET status = CASE WHEN account_connections.status = 'accepted' THEN 'accepted' ELSE 'pending' END, updated_at = NOW()`,
+        [user.id, partner.id]
+      );
+      res.json({ ok: true, status: 'pending', partnerName: partner.display_name });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Connection request failed.' });
+    }
+  });
+
+  app.post('/api/v1/connect/respond', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const connectionId = Number(req.body?.connectionId);
+    const action = req.body?.action === 'accept' ? 'accepted' : 'declined';
+    try {
+      await ensureConnectTables();
+      await pool.query(
+        `UPDATE account_connections SET status = $1, updated_at = NOW()
+         WHERE id = $2 AND recipient_id = $3`,
+        [action, connectionId, user.id]
+      );
+      res.json({ ok: true, status: action });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not update connection.' });
+    }
+  });
+
+  app.delete('/api/v1/connect/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureConnectTables();
+      await pool.query(
+        `DELETE FROM account_connections WHERE id = $1 AND (requester_id = $2 OR recipient_id = $2)`,
+        [Number(req.params.id), user.id]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not remove connection.' });
+    }
+  });
+
+  app.post('/api/v1/connect/share', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const { recipientId, itemType, title, message = '', payload = {} } = req.body || {};
+    if (!recipientId || !itemType || !title) {
+      res.status(400).json({ error: 'Missing recipientId, itemType, or title.' });
+      return;
+    }
+    try {
+      await ensureConnectTables();
+      // Verify accepted connection
+      const conn = await pool.query(
+        `SELECT id FROM account_connections
+         WHERE status = 'accepted'
+           AND ((requester_id = $1 AND recipient_id = $2) OR (requester_id = $2 AND recipient_id = $1))
+         LIMIT 1`,
+        [user.id, Number(recipientId)]
+      );
+      if (conn.rows.length === 0) {
+        res.status(403).json({ error: 'You must have an accepted connection with this account first.' });
+        return;
+      }
+      const inserted = await pool.query(
+        `INSERT INTO shared_items (sender_id, recipient_id, item_type, title, message, payload)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+         RETURNING id, created_at`,
+        [user.id, Number(recipientId), String(itemType), String(title).slice(0, 140), String(message).slice(0, 500), JSON.stringify(payload)]
+      );
+      res.json({ ok: true, id: Number(inserted.rows[0].id), createdAt: inserted.rows[0].created_at });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Share failed.' });
+    }
+  });
+
+  app.post('/api/v1/connect/items/:id/read', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureConnectTables();
+      await pool.query(
+        `UPDATE shared_items SET is_read = TRUE WHERE id = $1 AND recipient_id = $2`,
+        [Number(req.params.id), user.id]
+      );
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Could not mark read.' });
+    }
+  });
+
   return app;
 }
