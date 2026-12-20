@@ -4610,6 +4610,92 @@ export function createApiApp() {
   });
 
   // ==================== MODULES: DELIVERY & LIVE DISPATCH (PAID MONTHLY) ====================
+  // Real road-network driving distance, driving hours & polyline via OSRM (not crow-flies!)
+  const osrmRouteCache = new Map<
+    string,
+    { distanceKm: number; durationHours: number; geometry: [number, number][]; ts: number }
+  >();
+
+  app.get('/api/v1/roads/route', async (req, res) => {
+    const fromLat = Number(req.query.fromLat);
+    const fromLng = Number(req.query.fromLng);
+    const toLat = Number(req.query.toLat);
+    const toLng = Number(req.query.toLng);
+    if (
+      !Number.isFinite(fromLat) ||
+      !Number.isFinite(fromLng) ||
+      !Number.isFinite(toLat) ||
+      !Number.isFinite(toLng)
+    ) {
+      res.status(400).json({ error: 'Valid fromLat, fromLng, toLat, toLng required.' });
+      return;
+    }
+
+    const key = `${fromLat.toFixed(4)},${fromLng.toFixed(4)}->${toLat.toFixed(4)},${toLng.toFixed(4)}`;
+    const hit = osrmRouteCache.get(key);
+    if (hit && Date.now() - hit.ts < 30 * 60 * 1000) {
+      res.json({
+        distanceKm: hit.distanceKm,
+        durationHours: hit.durationHours,
+        geometry: hit.geometry,
+        source: 'osrm',
+      });
+      return;
+    }
+
+    try {
+      const url = `https://router.project-osrm.org/route/v1/driving/${fromLng.toFixed(5)},${fromLat.toFixed(5)};${toLng.toFixed(5)},${toLat.toFixed(5)}?overview=full&geometries=geojson`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6500);
+      const r = await fetch(url, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'MyGeoCenter/1.0' },
+      });
+      clearTimeout(timer);
+      if (r.ok) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const data = (await r.json()) as any;
+        const route = data?.routes?.[0];
+        if (route && Number.isFinite(route.distance) && Number.isFinite(route.duration)) {
+          const distanceKm = Math.round((Number(route.distance) / 1000) * 100) / 100;
+          const durationHours = Math.round((Number(route.duration) / 3600) * 100) / 100;
+          const rawCoords: [number, number][] = Array.isArray(route.geometry?.coordinates)
+            ? route.geometry.coordinates.map((c: number[]) => [Number(c[1]), Number(c[0])] as [number, number])
+            : [
+                [fromLat, fromLng],
+                [toLat, toLng],
+              ];
+          osrmRouteCache.set(key, { distanceKm, durationHours, geometry: rawCoords, ts: Date.now() });
+          if (osrmRouteCache.size > 400) {
+            const firstKey = osrmRouteCache.keys().next().value;
+            if (firstKey) osrmRouteCache.delete(firstKey);
+          }
+          res.json({ distanceKm, durationHours, geometry: rawCoords, source: 'osrm' });
+          return;
+        }
+      }
+    } catch {
+      // fall through to haversine road-factor fallback
+    }
+
+    const R = 6371;
+    const dLat = ((toLat - fromLat) * Math.PI) / 180;
+    const dLng = ((toLng - fromLng) * Math.PI) / 180;
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos((fromLat * Math.PI) / 180) * Math.cos((toLat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+    const distanceKm = Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 1.28 * 100) / 100;
+    const durationHours = Math.round((distanceKm / 80) * 100) / 100;
+    res.json({
+      distanceKm,
+      durationHours,
+      geometry: [
+        [fromLat, fromLng],
+        [toLat, toLng],
+      ],
+      source: 'fallback',
+    });
+  });
   let deliveryTablesReady = false;
   async function ensureDeliveryModuleTables() {
     if (deliveryTablesReady) return;

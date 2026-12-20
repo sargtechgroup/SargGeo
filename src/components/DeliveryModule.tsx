@@ -18,6 +18,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
+import { fetchRoadRoute } from '../engine/roadRouting.ts';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -318,10 +319,13 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
         }
       }
 
-      const estKm =
-        pickupLat !== null && pickupLng !== null && dropoffLat !== null && dropoffLng !== null
-          ? Math.round(haversineKm(pickupLat, pickupLng, dropoffLat, dropoffLng) * 1.25 * 100) / 100
-          : 0;
+      let estKm = 0;
+      let estHours = 0;
+      if (pickupLat !== null && pickupLng !== null && dropoffLat !== null && dropoffLng !== null) {
+        const route = await fetchRoadRoute(pickupLat, pickupLng, dropoffLat, dropoffLng);
+        estKm = route.distanceKm;
+        estHours = route.durationHours;
+      }
 
       const resp = await fetch('/api/v1/modules/delivery/jobs', {
         method: 'POST',
@@ -345,6 +349,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
           ratePerHour: parseFloat(ratePerHour) || 0,
           taxRate: parseFloat(taxRate) || 0,
           trackedKm: estKm,
+          trackedHours: estHours,
         }),
       });
       const data = await resp.json();

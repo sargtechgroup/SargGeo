@@ -17,6 +17,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
+import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface PortalDelivery {
@@ -109,6 +110,7 @@ export function CompanyDeliveryPortal({
   const [itemDescription, setItemDescription] = useState('');
   const [notes, setNotes] = useState('');
   const [estHours, setEstHours] = useState('1.5');
+  const [roadRoute, setRoadRoute] = useState<RoadRouteResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -174,21 +176,40 @@ export function CompanyDeliveryPortal({
     return { lat: res.center.lat, lng: res.center.lng, normalized: parsed.normalized };
   }, [dropoffLsd]);
 
+  // Compute real highway/road driving KM & Hours via OSRM whenever Pickup & Dropoff are set
+  useEffect(() => {
+    if (!pickupCoords || !dropoffCoords) {
+      setRoadRoute(null);
+      return;
+    }
+    let cancelled = false;
+    fetchRoadRoute(pickupCoords.lat, pickupCoords.lng, dropoffCoords.lat, dropoffCoords.lng).then((res) => {
+      if (!cancelled) {
+        setRoadRoute(res);
+        setEstHours(res.durationHours.toFixed(2));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pickupCoords, dropoffCoords]);
+
   const liveEstimate = useMemo(() => {
     const ratePerKm = priority === 'rush' ? 2.75 : 2.25;
     const ratePerHour = priority === 'rush' ? 115 : 95;
     const flatFee = priority === 'rush' ? 50 : 0;
     const taxRate = 5;
-    const km =
-      pickupCoords && dropoffCoords
-        ? Math.round(haversineKm(pickupCoords.lat, pickupCoords.lng, dropoffCoords.lat, dropoffCoords.lng) * 1.25 * 100) / 100
+    const km = roadRoute
+      ? roadRoute.distanceKm
+      : pickupCoords && dropoffCoords
+        ? Math.round(haversineKm(pickupCoords.lat, pickupCoords.lng, dropoffCoords.lat, dropoffCoords.lng) * 1.28 * 100) / 100
         : 0;
     const hrs = Math.max(0, parseFloat(estHours) || 0);
     const subtotal = flatFee + km * ratePerKm + hrs * ratePerHour;
     const tax = subtotal * (taxRate / 100);
     const total = Math.round((subtotal + tax) * 100) / 100;
-    return { ratePerKm, ratePerHour, flatFee, taxRate, km, hrs, subtotal, tax, total };
-  }, [priority, pickupCoords, dropoffCoords, estHours]);
+    return { ratePerKm, ratePerHour, flatFee, taxRate, km, hrs, subtotal, tax, total, durationLabel: roadRoute?.durationLabel || '' };
+  }, [priority, pickupCoords, dropoffCoords, estHours, roadRoute]);
 
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();

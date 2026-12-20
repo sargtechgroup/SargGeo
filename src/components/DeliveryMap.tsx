@@ -14,6 +14,7 @@ import {
   Package,
 } from 'lucide-react';
 import { gpsToLsd, lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
+import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -66,16 +67,6 @@ interface ResolvedLocation {
   lsd: string;
 }
 
-function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLng = ((lng2 - lng1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
 export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -92,6 +83,8 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
   const [dropoffQuery, setDropoffQuery] = useState('');
   const [pickupLoc, setPickupLoc] = useState<ResolvedLocation | null>(null);
   const [dropoffLoc, setDropoffLoc] = useState<ResolvedLocation | null>(null);
+  const [draftRoute, setDraftRoute] = useState<RoadRouteResult | null>(null);
+  const [jobRoutes, setJobRoutes] = useState<Record<number, RoadRouteResult>>({});
   const [searching, setSearching] = useState<'pickup' | 'dropoff' | null>(null);
 
   // Quick dispatch assignment fields
@@ -324,18 +317,73 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
           .addTo(g);
       }
       if (d.pickupLat !== null && d.pickupLng !== null && d.dropoffLat !== null && d.dropoffLng !== null) {
-        L.polyline(
-          [
-            [d.pickupLat, d.pickupLng],
-            [d.dropoffLat, d.dropoffLng],
-          ],
-          { color: d.status === 'pending' ? '#f59e0b' : '#0284c7', weight: 3, dashArray: '6 6', opacity: 0.8 }
-        ).addTo(g);
+        const cachedRoute = jobRoutes[d.id];
+        const lineCoords: [number, number][] =
+          cachedRoute && cachedRoute.geometry.length >= 2
+            ? cachedRoute.geometry
+            : [
+                [d.pickupLat, d.pickupLng],
+                [d.dropoffLat, d.dropoffLng],
+              ];
+        L.polyline(lineCoords, {
+          color: d.status === 'pending' ? '#f59e0b' : '#0284c7',
+          weight: cachedRoute?.source === 'osrm' ? 4 : 3,
+          dashArray: cachedRoute?.source === 'osrm' ? undefined : '6 6',
+          opacity: 0.88,
+        })
+          .bindTooltip(
+            cachedRoute
+              ? `${d.invoiceNumber}: ${cachedRoute.distanceKm.toFixed(1)} km • ${cachedRoute.durationLabel}`
+              : d.invoiceNumber,
+            { sticky: true }
+          )
+          .addTo(g);
       }
     }
-  }, [teamMembers, deliveries]);
+  }, [teamMembers, deliveries, jobRoutes]);
 
-  // Render Draft Pickup / Dropoff Pins being assigned
+  // Fetch real highway/road routes for active deliveries so they follow actual roads (not crow-flies!)
+  useEffect(() => {
+    let cancelled = false;
+    const loadMissingRoutes = async () => {
+      for (const d of deliveries) {
+        if (d.status === 'canceled' || d.status === 'invoiced') continue;
+        if (d.pickupLat === null || d.pickupLng === null || d.dropoffLat === null || d.dropoffLng === null) continue;
+        if (jobRoutes[d.id]) continue;
+        const res = await fetchRoadRoute(d.pickupLat, d.pickupLng, d.dropoffLat, d.dropoffLng);
+        if (!cancelled) {
+          setJobRoutes((prev) => ({ ...prev, [d.id]: res }));
+        }
+      }
+    };
+    loadMissingRoutes();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveries]);
+
+  // Compute real road route (KM, driving hours & road polyline) whenever draft pickup & dropoff are set
+  useEffect(() => {
+    if (!pickupLoc || !dropoffLoc) {
+      setDraftRoute(null);
+      return;
+    }
+    let cancelled = false;
+    fetchRoadRoute(pickupLoc.lat, pickupLoc.lng, dropoffLoc.lat, dropoffLoc.lng).then((res) => {
+      if (!cancelled) {
+        setDraftRoute(res);
+        if (res.geometry.length >= 2 && mapRef.current) {
+          mapRef.current.fitBounds(L.latLngBounds(res.geometry), { padding: [48, 48] });
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pickupLoc, dropoffLoc]);
+
+  // Render Draft Pickup / Dropoff Pins & Real Road Route being assigned
   useEffect(() => {
     const dg = draftRef.current;
     if (!dg) return;
@@ -363,15 +411,16 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
         .addTo(dg);
     }
     if (pickupLoc && dropoffLoc) {
-      L.polyline(
-        [
-          [pickupLoc.lat, pickupLoc.lng],
-          [dropoffLoc.lat, dropoffLoc.lng],
-        ],
-        { color: '#10b981', weight: 4, opacity: 0.9 }
-      ).addTo(dg);
+      const coords: [number, number][] =
+        draftRoute && draftRoute.geometry.length >= 2
+          ? draftRoute.geometry
+          : [
+              [pickupLoc.lat, pickupLoc.lng],
+              [dropoffLoc.lat, dropoffLoc.lng],
+            ];
+      L.polyline(coords, { color: '#0284c7', weight: 4.5, opacity: 0.92 }).addTo(dg);
     }
-  }, [pickupLoc, dropoffLoc]);
+  }, [pickupLoc, dropoffLoc, draftRoute]);
 
   const handleAssignNewLocation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -385,10 +434,13 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
     }
     setAssigning(true);
     try {
-      const estKm =
-        pickupLoc && dropoffLoc
-          ? Math.round(haversineKm(pickupLoc.lat, pickupLoc.lng, dropoffLoc.lat, dropoffLoc.lng) * 1.25 * 100) / 100
-          : 0;
+      let estKm = draftRoute?.distanceKm ?? 0;
+      let estHours = draftRoute?.durationHours ?? 0;
+      if (pickupLoc && dropoffLoc && !draftRoute) {
+        const route = await fetchRoadRoute(pickupLoc.lat, pickupLoc.lng, dropoffLoc.lat, dropoffLoc.lng);
+        estKm = route.distanceKm;
+        estHours = route.durationHours;
+      }
       const resp = await fetch('/api/v1/modules/delivery/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -405,6 +457,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
           dropoffLat: dropoffLoc?.lat ?? pickupLoc?.lat ?? null,
           dropoffLng: dropoffLoc?.lng ?? pickupLoc?.lng ?? null,
           trackedKm: estKm,
+          trackedHours: estHours,
         }),
       });
       const data = await resp.json();
@@ -600,6 +653,15 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
               ))}
             </select>
           </div>
+
+          {draftRoute && (
+            <div className="rounded-xl bg-sky-50 border border-sky-200 px-3 py-2 flex items-center justify-between text-xs">
+              <span className="font-bold text-sky-900">GPS Road Route</span>
+              <span className="font-mono font-extrabold text-sky-700">
+                {draftRoute.distanceKm.toFixed(1)} km • {draftRoute.durationLabel} ({draftRoute.durationHours.toFixed(2)} hr)
+              </span>
+            </div>
+          )}
 
           <button
             type="submit"
