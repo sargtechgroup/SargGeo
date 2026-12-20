@@ -17,7 +17,7 @@ import {
 } from '../engine/geoConverter.ts';
 import { lookupLsdExact, reverseLsdExact } from '../engine/lsdConverter.ts';
 import { latLonToUtm, utmToLatLon } from '../engine/coordinateKing.ts';
-import { estimateConversionCost, PRICING_TIERS } from '../engine/credits.ts';
+import { estimateConversionCost, LSD_MAP_LOOKUP_COST, PRICING_TIERS } from '../engine/credits.ts';
 import { useCredits } from '../context/CreditsContext.tsx';
 
 interface GeoDudeChatProps {
@@ -32,7 +32,14 @@ interface ChatMessage {
   sender: 'dude' | 'user';
   text: string;
   details?: { label: string; value: string }[];
-  quickFormats?: { formatId: string; label: string; dataset: ParsedDataset }[];
+  quickFormats?: { formatId: string; label: string; cost: number; dataset: ParsedDataset }[];
+  paidAction?: {
+    label: string;
+    cost: number;
+    description: string;
+    unlocked?: boolean;
+    onUnlock: () => Promise<void>;
+  };
   download?: { url: string; fileName: string; format: string };
   locate?: { lat: number; lng: number; label: string; lsd?: string };
   navAction?: { label: string; tab?: string; openPricing?: boolean };
@@ -229,18 +236,29 @@ export function GeoDudeChat({
         sender: 'user',
         text: `Uploaded: ${ds.name} (${ds.sourceFormat}, ${ds.featureCount} features)`,
       });
+      const formatList = [
+        { formatId: 'kmz', label: 'KMZ' },
+        { formatId: 'kml', label: 'KML' },
+        { formatId: 'csv', label: 'Clean CSV' },
+        { formatId: 'xlsx', label: 'Excel' },
+        { formatId: 'gpx', label: 'GPX' },
+        { formatId: 'geojson', label: 'GeoJSON' },
+        { formatId: 'dxf', label: 'DXF' },
+      ].map((f) => ({
+        ...f,
+        cost: estimateConversionCost({
+          sourceFormat: ds.sourceFormat,
+          targetFormat: f.formatId,
+          dataType: ds.dataType,
+          sizeBytes: ds.sizeBytes ?? 12000,
+          reprojecting: false,
+        }),
+        dataset: ds,
+      }));
       pushMsg({
         sender: 'dude',
-        text: `Got "${ds.name}" (${ds.sourceFormat} · ${ds.featureCount} features · ${ds.detectedCrs}). Pick a format below to convert right now — or type "convert to kmz / csv / gpx / geojson / dxf / xlsx":`,
-        quickFormats: [
-          { formatId: 'kmz', label: 'KMZ', dataset: ds },
-          { formatId: 'kml', label: 'KML', dataset: ds },
-          { formatId: 'csv', label: 'Clean CSV', dataset: ds },
-          { formatId: 'xlsx', label: 'Excel', dataset: ds },
-          { formatId: 'gpx', label: 'GPX', dataset: ds },
-          { formatId: 'geojson', label: 'GeoJSON', dataset: ds },
-          { formatId: 'dxf', label: 'DXF', dataset: ds },
-        ],
+        text: `Got "${ds.name}" (${ds.sourceFormat} · ${ds.featureCount} features · ${ds.detectedCrs}). Paid conversion — pick a format below to pay & convert:`,
+        quickFormats: formatList,
         datasetToMap: ds.dataType === 'vector' ? ds : undefined,
       });
     } catch (err) {
@@ -268,43 +286,93 @@ export function GeoDudeChat({
       }
     }
 
-    // 2. Unit conversion (km <-> miles, acres <-> hectares, ft <-> m, knots <-> km/h)
+    // 2. Unit conversion (paid button — 0.25 cr)
     const unitRes = tryUnitConversion(q);
     if (unitRes) {
-      pushMsg({
-        sender: 'dude',
-        text: 'Here is your exact unit conversion:',
-        details: unitRes,
-      });
+      const msgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: msgId,
+          sender: 'dude',
+          text: `Ready to run unit conversion ("${q}"). This is a paid conversion (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+          paidAction: {
+            label: `Convert (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`,
+            cost: LSD_MAP_LOOKUP_COST,
+            description: `GEO Dude Unit Conversion: ${q}`,
+            onUnlock: async () => {
+              const ok = await spendCredits(LSD_MAP_LOOKUP_COST, `GEO Dude Unit Conversion: ${q}`);
+              if (!ok) return;
+              setMessages((cur) =>
+                cur.map((item) =>
+                  item.id === msgId
+                    ? {
+                        ...item,
+                        text: `Unit conversion complete (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+                        details: unitRes,
+                        paidAction: undefined,
+                      }
+                    : item
+                )
+              );
+            },
+          },
+        },
+      ]);
       return;
     }
 
-    // 3. DMS coordinates -> Decimal Degrees, UTM & LSD
+    // 3. DMS coordinates -> Decimal Degrees, UTM & LSD (paid 0.25 cr)
     const dms = parseDmsPair(q);
     if (dms) {
-      const utm = latLonToUtm(dms.lat, dms.lng);
-      const rev = await reverseLsdExact(dms.lat, dms.lng);
-      pushMsg({
-        sender: 'dude',
-        text: 'Converted DMS coordinates to WGS 84, UTM & Canadian LSD:',
-        details: [
-          { label: 'Latitude / Longitude', value: `${dms.lat.toFixed(6)}, ${dms.lng.toFixed(6)}` },
-          { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band} (${utm.hemisphere})` },
-          { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
-          { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
-          { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || utm.lsd || 'Outside Western Canada' },
-        ],
-        locate: {
-          lat: dms.lat,
-          lng: dms.lng,
-          label: rev?.parsed.normalized || `${dms.lat.toFixed(4)}, ${dms.lng.toFixed(4)}`,
-          lsd: rev?.parsed.normalized,
+      const msgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: msgId,
+          sender: 'dude',
+          text: `Detected DMS coordinates. Paid conversion (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr) to WGS 84 Decimal Degrees, UTM Northing/Easting & Canadian LSD:`,
+          paidAction: {
+            label: `Convert & Unlock (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`,
+            cost: LSD_MAP_LOOKUP_COST,
+            description: `GEO Dude DMS Conversion`,
+            onUnlock: async () => {
+              const ok = await spendCredits(LSD_MAP_LOOKUP_COST, `GEO Dude DMS Conversion`);
+              if (!ok) return;
+              const utm = latLonToUtm(dms.lat, dms.lng);
+              const rev = await reverseLsdExact(dms.lat, dms.lng);
+              setMessages((cur) =>
+                cur.map((item) =>
+                  item.id === msgId
+                    ? {
+                        ...item,
+                        text: `Converted DMS to WGS 84, UTM & LSD (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+                        details: [
+                          { label: 'Latitude / Longitude', value: `${dms.lat.toFixed(6)}, ${dms.lng.toFixed(6)}` },
+                          { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band} (${utm.hemisphere})` },
+                          { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
+                          { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
+                          { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || utm.lsd || 'Outside Western Canada' },
+                        ],
+                        locate: {
+                          lat: dms.lat,
+                          lng: dms.lng,
+                          label: rev?.parsed.normalized || `${dms.lat.toFixed(4)}, ${dms.lng.toFixed(4)}`,
+                          lsd: rev?.parsed.normalized,
+                        },
+                        paidAction: undefined,
+                      }
+                    : item
+                )
+              );
+            },
+          },
         },
-      });
+      ]);
       return;
     }
 
-    // 4. UTM -> Lat/Lon, DMS & LSD (e.g. "UTM 12 334768 5934712" or "zone 11 E 635000 N 5657000")
+    // 4. UTM -> Lat/Lon, DMS & LSD (paid 0.25 cr)
     const utmMatch = q.match(
       /(?:utm|zone)\s*(\d{1,2})\s*([NS])?[,;\s]+(?:e(?:asting)?[:=\s]*)?(\d{5,7}(?:\.\d+)?)[,;\s]+(?:n(?:orthing)?[:=\s]*)?(\d{6,8}(?:\.\d+)?)/i
     );
@@ -313,83 +381,175 @@ export function GeoDudeChat({
       const hemi = (utmMatch[2]?.toUpperCase() === 'S' ? 'S' : 'N') as 'N' | 'S';
       const easting = Number(utmMatch[3]);
       const northing = Number(utmMatch[4]);
-      const res = utmToLatLon(easting, northing, zone, hemi);
-      const rev = await reverseLsdExact(res.lat, res.lng);
-      pushMsg({
-        sender: 'dude',
-        text: `Converted UTM Zone ${zone}${hemi} to WGS 84 GPS & LSD:`,
-        details: [
-          { label: 'Latitude', value: `${res.lat.toFixed(6)}° (${formatDms(res.lat, true)})` },
-          { label: 'Longitude', value: `${res.lng.toFixed(6)}° (${formatDms(res.lng, false)})` },
-          { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || res.lsd || 'Outside Western Canada' },
-        ],
-        locate: {
-          lat: res.lat,
-          lng: res.lng,
-          label: rev?.parsed.normalized || `UTM ${zone}${hemi}`,
-          lsd: rev?.parsed.normalized,
+      const msgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: msgId,
+          sender: 'dude',
+          text: `Detected UTM Zone ${zone}${hemi} (E ${easting}, N ${northing}). Paid conversion (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr) to WGS 84 GPS, DMS & LSD:`,
+          paidAction: {
+            label: `Convert UTM (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`,
+            cost: LSD_MAP_LOOKUP_COST,
+            description: `GEO Dude UTM → GPS (Zone ${zone}${hemi})`,
+            onUnlock: async () => {
+              const ok = await spendCredits(
+                LSD_MAP_LOOKUP_COST,
+                `GEO Dude UTM → GPS (Zone ${zone}${hemi})`
+              );
+              if (!ok) return;
+              const res = utmToLatLon(easting, northing, zone, hemi);
+              const rev = await reverseLsdExact(res.lat, res.lng);
+              setMessages((cur) =>
+                cur.map((item) =>
+                  item.id === msgId
+                    ? {
+                        ...item,
+                        text: `Converted UTM Zone ${zone}${hemi} (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+                        details: [
+                          { label: 'Latitude', value: `${res.lat.toFixed(6)}° (${formatDms(res.lat, true)})` },
+                          { label: 'Longitude', value: `${res.lng.toFixed(6)}° (${formatDms(res.lng, false)})` },
+                          { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || res.lsd || 'Outside Western Canada' },
+                        ],
+                        locate: {
+                          lat: res.lat,
+                          lng: res.lng,
+                          label: rev?.parsed.normalized || `UTM ${zone}${hemi}`,
+                          lsd: rev?.parsed.normalized,
+                        },
+                        paidAction: undefined,
+                      }
+                    : item
+                )
+              );
+            },
+          },
         },
-      });
+      ]);
       return;
     }
 
-    // 5. Canadian LSD / Quarter-Section -> GPS & UTM (e.g. "13-5-53-26-W4" or "NW-27-60-25-W4")
+    // 5. Canadian LSD / Quarter-Section -> GPS & UTM (paid 0.25 cr)
     const lsdMatch = q.match(
       /\b((?:1[0-6]|[1-9]|NE|NW|SE|SW)\s*[-/]\s*(?:3[0-6]|[12]?\d)\s*[-/]\s*(?:12[0-6]|1[01]\d|[1-9]?\d)\s*[-/]\s*(?:3[0-4]|[12]?\d)\s*[-/]\s*[WE][1-6])\b/i
     );
     if (lsdMatch) {
-      const lsdStr = lsdMatch[1];
-      const res = await lookupLsdExact(lsdStr);
-      if (res) {
-        const lat = res.center.lat;
-        const lng = res.center.lng;
-        const utm = latLonToUtm(lat, lng);
-        pushMsg({
+      const lsdStr = lsdMatch[1].toUpperCase();
+      const msgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: msgId,
           sender: 'dude',
-          text: `Converted ${res.parsed.normalized} (${res.source || 'ATS/DLS'}):`,
-          details: [
-            { label: 'Latitude', value: `${lat.toFixed(6)}° (${formatDms(lat, true)})` },
-            { label: 'Longitude', value: `${lng.toFixed(6)}° (${formatDms(lng, false)})` },
-            { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
-            { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
-            { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band}` },
-          ],
-          locate: {
-            lat,
-            lng,
-            label: res.parsed.normalized,
-            lsd: res.parsed.normalized,
+          text: `Detected LSD ${lsdStr}. Paid conversion (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr) to official ATS/DLS GPS, DMS & UTM Northing/Easting:`,
+          paidAction: {
+            label: `Convert LSD (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`,
+            cost: LSD_MAP_LOOKUP_COST,
+            description: `GEO Dude LSD Lookup (${lsdStr})`,
+            onUnlock: async () => {
+              const res = await lookupLsdExact(lsdStr);
+              if (!res) {
+                setMessages((cur) =>
+                  cur.map((item) =>
+                    item.id === msgId
+                      ? { ...item, text: `Could not locate LSD "${lsdStr}" (0 cr charged).`, paidAction: undefined }
+                      : item
+                  )
+                );
+                return;
+              }
+              const ok = await spendCredits(
+                LSD_MAP_LOOKUP_COST,
+                `GEO Dude LSD Lookup (${res.parsed.normalized})`
+              );
+              if (!ok) return;
+              const lat = res.center.lat;
+              const lng = res.center.lng;
+              const utm = latLonToUtm(lat, lng);
+              setMessages((cur) =>
+                cur.map((item) =>
+                  item.id === msgId
+                    ? {
+                        ...item,
+                        text: `Converted ${res.parsed.normalized} (${res.source || 'ATS/DLS'} · ${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+                        details: [
+                          { label: 'Latitude', value: `${lat.toFixed(6)}° (${formatDms(lat, true)})` },
+                          { label: 'Longitude', value: `${lng.toFixed(6)}° (${formatDms(lng, false)})` },
+                          { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
+                          { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
+                          { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band}` },
+                        ],
+                        locate: {
+                          lat,
+                          lng,
+                          label: res.parsed.normalized,
+                          lsd: res.parsed.normalized,
+                        },
+                        paidAction: undefined,
+                      }
+                    : item
+                )
+              );
+            },
           },
-        });
-        return;
-      }
+        },
+      ]);
+      return;
     }
 
-    // 6. Decimal GPS Lat, Lon -> LSD, UTM & DMS (e.g. "53.5461, -113.4938")
+    // 6. Decimal GPS Lat, Lon -> LSD, UTM & DMS (paid 0.25 cr)
     const gpsMatch = q.match(/(-?\d{1,2}\.\d{2,})\s*[,;\s]\s*(-?\d{1,3}\.\d{2,})/);
     if (gpsMatch) {
       const lat = Number(gpsMatch[1]);
       const lng = Number(gpsMatch[2]);
       if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
-        const utm = latLonToUtm(lat, lng);
-        const rev = await reverseLsdExact(lat, lng);
-        pushMsg({
-          sender: 'dude',
-          text: `Converted GPS ${lat.toFixed(6)}, ${lng.toFixed(6)}:`,
-          details: [
-            { label: 'DMS', value: `${formatDms(lat, true)}, ${formatDms(lng, false)}` },
-            { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
-            { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
-            { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band} (${utm.hemisphere})` },
-            { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || utm.lsd || 'Outside Western Canada' },
-          ],
-          locate: {
-            lat,
-            lng,
-            label: rev?.parsed.normalized || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
-            lsd: rev?.parsed.normalized,
+        const msgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: msgId,
+            sender: 'dude',
+            text: `Detected GPS (${lat.toFixed(5)}, ${lng.toFixed(5)}). Paid conversion (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr) to DMS, UTM Northing/Easting & Canadian LSD:`,
+            paidAction: {
+              label: `Convert GPS (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`,
+              cost: LSD_MAP_LOOKUP_COST,
+              description: `GEO Dude GPS → UTM/LSD (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+              onUnlock: async () => {
+                const ok = await spendCredits(
+                  LSD_MAP_LOOKUP_COST,
+                  `GEO Dude GPS → UTM/LSD (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+                );
+                if (!ok) return;
+                const utm = latLonToUtm(lat, lng);
+                const rev = await reverseLsdExact(lat, lng);
+                setMessages((cur) =>
+                  cur.map((item) =>
+                    item.id === msgId
+                      ? {
+                          ...item,
+                          text: `Converted GPS ${lat.toFixed(6)}, ${lng.toFixed(6)} (${LSD_MAP_LOOKUP_COST.toFixed(2)} cr):`,
+                          details: [
+                            { label: 'DMS', value: `${formatDms(lat, true)}, ${formatDms(lng, false)}` },
+                            { label: 'UTM Northing', value: `${utm.northing.toFixed(2)} m` },
+                            { label: 'UTM Easting', value: `${utm.easting.toFixed(2)} m` },
+                            { label: 'UTM Zone', value: `Zone ${utm.zone}${utm.band} (${utm.hemisphere})` },
+                            { label: 'ATS / DLS LSD', value: rev?.parsed.normalized || utm.lsd || 'Outside Western Canada' },
+                          ],
+                          locate: {
+                            lat,
+                            lng,
+                            label: rev?.parsed.normalized || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+                            lsd: rev?.parsed.normalized,
+                          },
+                          paidAction: undefined,
+                        }
+                      : item
+                  )
+                );
+              },
+            },
           },
-        });
+        ]);
         return;
       }
     }
@@ -474,10 +634,10 @@ export function GeoDudeChat({
       return;
     }
 
-    if (/\b(survey|coordinate king|utm|chainage|dms|sunrise|sunset|projection)\b/i.test(lower)) {
+    if (/\b(survey|geodesy|utm|chainage|dms|sunrise|sunset|projection)\b/i.test(lower)) {
       pushMsg({
         sender: 'dude',
-        text: 'The Survey tab includes all 8 Coordinate King calculators: Lat/Lon ↔ UTM, Great-Circle Chainage, DMS ↔ DD, Line Projections, Bulk Chainage Fill, NOAA Sunrise/Sunset, and UTM Round-Trip Error — plus you can type any GPS, UTM, or DMS right here in chat for an instant conversion!',
+        text: 'The Survey tab includes all 8 WGS-84 Survey & Geodesy calculators: Lat/Lon ↔ UTM, Great-Circle Chainage, DMS ↔ DD, Line Projections, Bulk Chainage Fill, NOAA Sunrise/Sunset, and UTM Round-Trip Error — plus you can run paid coordinate conversions (0.25 cr) right here in chat!',
         navAction: { label: 'Open Survey Suite', tab: 'survey' },
       });
       return;
@@ -660,6 +820,29 @@ export function GeoDudeChat({
                     </div>
                   )}
 
+                  {m.paidAction && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await m.paidAction!.onUnlock();
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="w-full py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold flex items-center justify-between gap-2 shadow-xs transition"
+                      >
+                        <span>{m.paidAction.label}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-950/15 text-[10px] font-mono">
+                          Paid
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
                   {m.quickFormats && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       {m.quickFormats.map((qf) => (
@@ -670,7 +853,10 @@ export function GeoDudeChat({
                           className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center gap-1"
                         >
                           <FileSpreadsheet className="w-3 h-3" />
-                          {qf.label}
+                          <span>{qf.label}</span>
+                          <span className="text-[10px] font-mono text-sky-200">
+                            {qf.cost.toFixed(2)} cr
+                          </span>
                         </button>
                       ))}
                     </div>

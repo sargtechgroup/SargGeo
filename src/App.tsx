@@ -57,7 +57,7 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'converter', label: 'Converter', desc: '126 GIS, CAD & Raster formats', icon: ArrowLeftRight },
   { id: 'map', label: 'Map', desc: 'Wells, Pipelines, Ships & Land', icon: MapIcon },
   { id: 'lsd', label: 'LSD', desc: 'Canadian ATS/DLS ↔ GPS', icon: Grid2x2 },
-  { id: 'survey', label: 'Survey', desc: 'Coordinate King & UTM tools', icon: Calculator },
+  { id: 'survey', label: 'Survey', desc: 'WGS-84 Geodesy & UTM tools', icon: Calculator },
   { id: 'connect', label: 'Connect', desc: 'Sync & share across devices', icon: Users },
   { id: 'workbench', label: 'Workbench', desc: 'Saved projects & folders', icon: FolderKanban },
   { id: 'photos', label: 'Photos', desc: 'EXIF GPS photos to map', icon: Camera },
@@ -337,7 +337,7 @@ export default function App() {
                   </span>
                 </h1>
                 <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
-                  Convert 126 GIS/CAD/Raster formats &amp; 7,000+ CRS, explore a full-screen map with custom-colored Crown Land, Native Reserves, Freehold, Live Snow &amp; 3D Elevation overlays, run Coordinate King survey math, and sync projects across iPhone, Android &amp; Desktop.
+                  Convert 126 GIS/CAD/Raster formats &amp; 7,000+ CRS, explore a full-screen map with custom-colored Crown Land, Native Reserves, Freehold, Live Snow &amp; 3D Elevation overlays, run WGS-84 survey &amp; pipeline geodesy math, and sync projects across iPhone, Android &amp; Desktop.
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
@@ -431,7 +431,7 @@ export default function App() {
                 </p>
               </button>
 
-              {/* 3. Coordinate King Survey Suite */}
+              {/* 3. Survey & Geodesy Suite */}
               <button
                 type="button"
                 onClick={() => selectTab('survey')}
@@ -446,7 +446,7 @@ export default function App() {
                   </span>
                 </div>
                 <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
-                  Coordinate King Survey Suite
+                  Survey &amp; Geodesy Suite
                   <ArrowRight className="w-3.5 h-3.5 text-violet-600 group-hover:translate-x-0.5 transition shrink-0" />
                 </div>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">

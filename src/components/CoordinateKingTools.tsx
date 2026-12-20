@@ -474,7 +474,7 @@ export function CoordinateKingTools({ onSendToMap }: CoordinateKingToolsProps) {
           <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/30">
               <Layers className="w-3.5 h-3.5" />
-              Coordinate King · WGS-84 Survey &amp; Pipeline Suite
+              My GeoCenter · WGS-84 Survey &amp; Pipeline Suite
             </div>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
               Survey &amp; Geodesy Calculators
