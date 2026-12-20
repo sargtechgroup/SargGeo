@@ -78,6 +78,7 @@ interface DeliveryJob {
   placardsRequired?: boolean;
   placardClasses?: string;
   sdsSheets?: SdsSheetItem[];
+  driverAckAt?: string | null;
   status: 'pending' | 'dispatched' | 'en_route' | 'delivered' | 'invoiced' | 'canceled';
   ratePerKm: number;
   ratePerHour: number;
@@ -165,6 +166,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
   const watchRef = useRef<number | null>(null);
   const lastPosRef = useRef<{ lat: number; lng: number } | null>(null);
   const accumKmRef = useRef<number>(0);
+  const knownUnackedRef = useRef<Set<number>>(new Set());
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -185,7 +187,16 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
         setSubscription(data.subscription || null);
         onSubscriptionChange?.(Boolean(data.subscription || data.hasAccess));
         setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
-        setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
+        const nextDeliveries: DeliveryJob[] = Array.isArray(data.deliveries) ? data.deliveries : [];
+        for (const d of nextDeliveries) {
+          if (d.driverAckAt && knownUnackedRef.current.has(d.id)) {
+            knownUnackedRef.current.delete(d.id);
+            flash(`✓ ${d.assignedName || 'Driver'} accepted pickup ${d.invoiceNumber}!`);
+          } else if (!d.driverAckAt && d.assignedUserId && ['dispatched', 'en_route'].includes(d.status)) {
+            knownUnackedRef.current.add(d.id);
+          }
+        }
+        setDeliveries(nextDeliveries);
         if (data.subscription?.companyName && !companyNameInput) {
           setCompanyNameInput(data.subscription.companyName);
         }
@@ -1161,10 +1172,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                             ? 'bg-amber-100 text-amber-800'
                             : 'bg-sky-100 text-sky-800';
 
-                    const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
-  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
-
-  return (
+                    return (
                       <div
                         key={job.id}
                         className={`rounded-2xl bg-white border p-4 shadow-xs space-y-3 ${
@@ -1180,6 +1188,18 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                               <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${statusBadge}`}>
                                 {job.status.replace('_', ' ')}
                               </span>
+                              {job.driverAckAt && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Driver Accepted · {new Date(job.driverAckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                              )}
+                              {!job.driverAckAt && job.assignedUserId && job.status === 'dispatched' && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                                  <Clock className="w-3 h-3" />
+                                  Awaiting Driver Approval
+                                </span>
+                              )}
                               {isTrackingThis && (
                                 <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600 text-white animate-pulse">
                                   GPS KM &amp; HRS LIVE

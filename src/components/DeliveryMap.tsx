@@ -12,6 +12,9 @@ import {
   Navigation,
   CheckCircle2,
   Package,
+  Info,
+  X,
+  Clock,
 } from 'lucide-react';
 import { gpsToLsd, lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
@@ -58,6 +61,7 @@ interface DeliveryJob {
   placardsRequired?: boolean;
   placardClasses?: string;
   sdsSheets?: SdsSheetItem[];
+  driverAckAt?: string | null;
   status: string;
   trackedKm: number;
   invoiceTotal: number;
@@ -95,6 +99,8 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [clickMode, setClickMode] = useState<'none' | 'pickup' | 'dropoff'>('none');
+  const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
+  const knownUnackedRef = useRef<Set<number>>(new Set());
 
   // Address / GPS / LSD search inputs
   const [pickupQuery, setPickupQuery] = useState('');
@@ -129,7 +135,17 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
       if (r.ok) {
         const data = await r.json();
         setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
-        setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
+        const nextDeliveries: DeliveryJob[] = Array.isArray(data.deliveries) ? data.deliveries : [];
+        // Notify dispatcher live if a driver just approved/accepted a pickup
+        for (const d of nextDeliveries) {
+          if (d.driverAckAt && knownUnackedRef.current.has(d.id)) {
+            knownUnackedRef.current.delete(d.id);
+            flash(`✓ ${d.assignedName || 'Driver'} accepted pickup ${d.invoiceNumber}!`);
+          } else if (!d.driverAckAt && d.assignedUserId && ['dispatched', 'en_route'].includes(d.status)) {
+            knownUnackedRef.current.add(d.id);
+          }
+        }
+        setDeliveries(nextDeliveries);
       }
     } catch {
       // ignore offline
@@ -241,6 +257,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
     draftRef.current = L.featureGroup().addTo(map);
     focusRef.current = L.featureGroup().addTo(map);
     mapRef.current = map;
+    setTimeout(() => map.invalidateSize(), 200);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
       const mode = clickModeRef.current;
@@ -363,7 +380,13 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
         })
           .bindTooltip(`${d.invoiceNumber} • ${d.customerName}`, { direction: 'top', offset: [0, -10] })
           .bindPopup(
-            `<b>Dropoff (${d.invoiceNumber})</b><br/>Customer: ${d.customerName}<br/>Driver: ${d.assignedName || 'Unassigned'}<br/>${d.dropoffAddress || d.dropoffLsd}`
+            `<b>Dropoff (${d.invoiceNumber})</b><br/>Customer: ${d.customerName}<br/>Driver: ${d.assignedName || 'Unassigned'}<br/>${
+              d.driverAckAt
+                ? `<span style="color:#047857;font-weight:700">✓ Driver Accepted (${new Date(d.driverAckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})</span><br/>`
+                : d.assignedUserId && d.status === 'dispatched'
+                  ? `<span style="color:#b45309;font-weight:700">⏳ Awaiting Driver Approval</span><br/>`
+                  : ''
+            }${d.dropoffAddress || d.dropoffLsd}`
           )
           .addTo(g);
       }
@@ -548,6 +571,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   };
 
   const pendingJobs = deliveries.filter((d) => d.status === 'pending' || !d.assignedUserId);
+  const activeAssignedJobs = deliveries.filter((d) => ['dispatched', 'en_route'].includes(d.status) && d.assignedUserId);
 
   return (
     <div className="h-[100dvh] md:h-screen w-full flex flex-col lg:flex-row bg-slate-50 text-slate-900 overflow-hidden relative">
@@ -557,25 +581,109 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
         </div>
       )}
 
-      {/* Left Dispatch Control Column (Clean White SaaS UI matching My GeoCenter) */}
-      <div className="w-full lg:w-[390px] shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col max-h-[46vh] lg:max-h-full overflow-y-auto shadow-xs">
-        <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
+      {/* Left Dispatch & Information Panel: always visible on desktop (lg+), slide-over drawer on mobile/PWA so the map stays 100% full-screen! */}
+      <div
+        className={`${
+          mobileInfoOpen
+            ? 'fixed inset-0 z-[600] flex flex-col bg-white'
+            : 'hidden'
+        } lg:static lg:z-auto lg:flex lg:flex-col lg:w-[390px] shrink-0 bg-white lg:border-r border-slate-200 overflow-y-auto shadow-xs pb-20 lg:pb-0`}
+      >
+        <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70 sticky top-0 z-10">
           <div>
             <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-600 flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" />
-              Delivery Dispatch Map
+              Delivery Dispatch &amp; Info
             </div>
             <h2 className="text-sm font-extrabold text-slate-900">Assign Address, GPS or LSD to Drivers</h2>
           </div>
-          <button
-            type="button"
-            onClick={fetchDispatchData}
-            className="p-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-600"
-            title="Refresh live drivers & deliveries"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={fetchDispatchData}
+              className="p-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-600"
+              title="Refresh live drivers & deliveries"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileInfoOpen(false)}
+              className="lg:hidden px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-extrabold flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" />
+              Map
+            </button>
+          </div>
         </div>
+
+        {/* Active Dispatches & Driver Approval Status (live visible to dispatcher & driver) */}
+        {activeAssignedJobs.length > 0 && (
+          <div className="p-4 border-b border-slate-200 space-y-2 bg-sky-50/40">
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-800 flex items-center gap-1.5">
+              <Truck className="w-3.5 h-3.5 text-sky-600" />
+              Active Dispatches ({activeAssignedJobs.length})
+            </div>
+            {activeAssignedJobs.slice(0, 6).map((job) => (
+              <div key={job.id} className="p-2.5 rounded-xl bg-white border border-slate-200 shadow-2xs space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-slate-900 truncate">{job.customerName}</span>
+                  <span className="font-mono text-[10px] font-bold text-sky-700 shrink-0">{job.invoiceNumber}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] text-slate-600">
+                    Driver: <strong className="text-slate-900">{job.assignedName || 'Unassigned'}</strong>
+                  </span>
+                  {job.driverAckAt ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Driver Accepted {new Date(job.driverAckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold">
+                      <Clock className="w-3 h-3" />
+                      Awaiting Approval
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-500 truncate">
+                  P: {job.pickupAddress || job.pickupLsd || '—'} → D: {job.dropoffAddress || job.dropoffLsd || '—'}
+                </div>
+                <HazmatSdsBadges
+                  placardsRequired={job.placardsRequired}
+                  placardClasses={job.placardClasses}
+                  sdsSheets={job.sdsSheets}
+                />
+                <div className="flex items-center gap-1.5 pt-1">
+                  {job.pickupLat !== null && job.pickupLng !== null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mapRef.current?.setView([job.pickupLat!, job.pickupLng!], 14, { animate: true });
+                        setMobileInfoOpen(false);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-[10px] font-bold"
+                    >
+                      Show Pickup
+                    </button>
+                  )}
+                  {job.dropoffLat !== null && job.dropoffLng !== null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mapRef.current?.setView([job.dropoffLat!, job.dropoffLng!], 14, { animate: true });
+                        setMobileInfoOpen(false);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-bold"
+                    >
+                      Show Dropoff
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Assign New Location to Driver Form */}
         <form onSubmit={handleAssignNewLocation} className="p-4 space-y-3 border-b border-slate-200">
@@ -585,7 +693,11 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
               <span>1. Pickup (Address, GPS or LSD)</span>
               <button
                 type="button"
-                onClick={() => setClickMode(clickMode === 'pickup' ? 'none' : 'pickup')}
+                onClick={() => {
+                  const next = clickMode === 'pickup' ? 'none' : 'pickup';
+                  setClickMode(next);
+                  if (next !== 'none') setMobileInfoOpen(false);
+                }}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition ${
                   clickMode === 'pickup'
                     ? 'bg-sky-600 text-white'
@@ -632,7 +744,11 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
               <span>2. Dropoff (Address, GPS or LSD)</span>
               <button
                 type="button"
-                onClick={() => setClickMode(clickMode === 'dropoff' ? 'none' : 'dropoff')}
+                onClick={() => {
+                  const next = clickMode === 'dropoff' ? 'none' : 'dropoff';
+                  setClickMode(next);
+                  if (next !== 'none') setMobileInfoOpen(false);
+                }}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition ${
                   clickMode === 'dropoff'
                     ? 'bg-indigo-600 text-white'
@@ -854,6 +970,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                         map.setView([m.lat!, m.lng!], 15, { animate: true });
                         mk.openPopup();
                       }
+                      setMobileInfoOpen(false);
                       flash(`Centered Delivery Map on ${m.displayName}`);
                     }}
                     className="p-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-slate-700"
@@ -868,9 +985,24 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
         </div>
       </div>
 
-      {/* Right Full-Screen Live Delivery Map */}
-      <div className="flex-1 relative min-h-[360px]">
+      {/* Right Full-Screen Live Delivery Map (100% full screen on mobile/PWA!) */}
+      <div className="flex-1 relative w-full h-full">
         <div ref={mapContainerRef} className="w-full h-full z-0" />
+
+        {/* Mobile / PWA Floating Information & Dispatch Button */}
+        <button
+          type="button"
+          onClick={() => setMobileInfoOpen(true)}
+          className="lg:hidden absolute top-3 left-14 z-[430] px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold shadow-lg flex items-center gap-1.5 border border-white/25"
+        >
+          <Info className="w-4 h-4" />
+          <span>Information</span>
+          {(activeAssignedJobs.length + pendingJobs.length) > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-white text-sky-700 text-[10px] font-black leading-none">
+              {activeAssignedJobs.length + pendingJobs.length}
+            </span>
+          )}
+        </button>
 
         {clickMode !== 'none' && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[450] px-4 py-2 rounded-full bg-slate-900 text-white text-xs font-bold shadow-xl flex items-center gap-2">
