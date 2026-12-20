@@ -2391,6 +2391,225 @@ export function createApiApp() {
     }
   });
 
+  // Live Wildfires & Satellite Thermal Hotspots (NASA VIIRS + EONET + NIFC)
+  const wildfireCache = new Map<string, { ts: number; data: unknown }>();
+
+  app.get('/api/v1/weather/wildfires', async (req, res) => {
+    const south = Number(req.query.south);
+    const north = Number(req.query.north);
+    const west = Number(req.query.west);
+    const east = Number(req.query.east);
+    const hasBbox =
+      [south, north, west, east].every(Number.isFinite) && north > south && east > west;
+    const cacheKey = hasBbox
+      ? `${south.toFixed(1)},${west.toFixed(1)},${north.toFixed(1)},${east.toFixed(1)}`
+      : 'global';
+    const cached = wildfireCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+
+    const geomParams = hasBbox
+      ? `&geometry=${encodeURIComponent(`${west},${south},${east},${north}`)}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`
+      : '';
+
+    const viirsUrl =
+      `https://services9.arcgis.com/RHVPKKiFTONKtxq3/arcgis/rest/services/Satellite_VIIRS_Thermal_Hotspots_and_Fire_Activity/FeatureServer/0/query` +
+      `?where=1=1&outFields=BRIGHT_TI4,CONFIDENCE,FRP,ACQ_DATE,ACQ_TIME,DAYNIGHT&f=geojson&resultRecordCount=250${geomParams}`;
+    const nifcUrl =
+      `https://services9.arcgis.com/RHVPKKiFTONKtxq3/arcgis/rest/services/USA_Wildfires_v1/FeatureServer/0/query` +
+      `?where=1=1&outFields=IncidentName,DailyAcres,PercentContained,POOCounty,POOState,FireDiscoveryDateTime&f=geojson&resultRecordCount=120${geomParams}`;
+    const eonetUrl = 'https://eonet.gsfc.nasa.gov/api/v3/events?category=wildfires&status=open&limit=120';
+
+    const features: { type: 'Feature'; geometry: unknown; properties: Record<string, unknown> }[] = [];
+
+    const [viirsRes, nifcRes, eonetRes] = await Promise.allSettled([
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch(viirsUrl).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch(nifcUrl).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch(eonetUrl).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+    ]);
+
+    if (viirsRes.status === 'fulfilled' && viirsRes.value?.features) {
+      for (const f of viirsRes.value.features) {
+        if (!f.geometry) continue;
+        const p = f.properties || {};
+        features.push({
+          type: 'Feature',
+          geometry: f.geometry,
+          properties: {
+            Name: 'VIIRS Satellite Hotspot',
+            Type: 'Thermal Hotspot',
+            Fire_Power_MW: p.FRP ?? '—',
+            Confidence: p.CONFIDENCE ?? 'Nominal',
+            Detected: p.ACQ_DATE ? new Date(p.ACQ_DATE).toISOString().slice(0, 10) : 'Live',
+            Source: 'NASA VIIRS 375m',
+          },
+        });
+      }
+    }
+
+    if (nifcRes.status === 'fulfilled' && nifcRes.value?.features) {
+      for (const f of nifcRes.value.features) {
+        if (!f.geometry) continue;
+        const p = f.properties || {};
+        features.push({
+          type: 'Feature',
+          geometry: f.geometry,
+          properties: {
+            Name: p.IncidentName || 'Active Wildfire',
+            Type: 'Active Wildfire',
+            Acres: p.DailyAcres ?? '—',
+            Contained_Pct: p.PercentContained !== undefined && p.PercentContained !== null ? `${p.PercentContained}%` : '—',
+            Region: [p.POOCounty, p.POOState].filter(Boolean).join(', ') || 'North America',
+            Source: 'NIFC Active Fires',
+          },
+        });
+      }
+    }
+
+    if (eonetRes.status === 'fulfilled' && Array.isArray(eonetRes.value?.events)) {
+      for (const ev of eonetRes.value.events) {
+        const g = Array.isArray(ev.geometry) ? ev.geometry[ev.geometry.length - 1] : null;
+        if (!g?.coordinates || g.coordinates.length < 2) continue;
+        const [lng, lat] = g.coordinates;
+        if (hasBbox && (lat < south || lat > north || lng < west || lng > east)) continue;
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [lng, lat] },
+          properties: {
+            Name: ev.title || 'Active Wildfire',
+            Type: 'Named Wildfire',
+            Detected: g.date ? String(g.date).slice(0, 10) : 'Active',
+            Source: 'NASA EONET Global',
+          },
+        });
+      }
+    }
+
+    const payload = {
+      type: 'FeatureCollection',
+      features,
+      count: features.length,
+      updatedAt: new Date().toISOString(),
+    };
+    if (wildfireCache.size > 60) wildfireCache.clear();
+    wildfireCache.set(cacheKey, { ts: Date.now(), data: payload });
+    res.json(payload);
+  });
+
+  // Live Road Conditions & Highway Cameras (Alberta 511, DriveBC, SK Highway Hotline)
+  let roadsCache: { ts: number; data: unknown } | null = null;
+
+  app.get('/api/v1/roads/conditions', async (_req, res) => {
+    if (roadsCache && Date.now() - roadsCache.ts < 5 * 60 * 1000) {
+      res.json(roadsCache.data);
+      return;
+    }
+
+    const cameraFeatures: { type: 'Feature'; geometry: unknown; properties: Record<string, unknown> }[] = [];
+    const eventFeatures: { type: 'Feature'; geometry: unknown; properties: Record<string, unknown> }[] = [];
+
+    const [abCams, abInc, skCams, bcEvents] = await Promise.allSettled([
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://511.alberta.ca/map/mapIcons/Cameras').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://511.alberta.ca/map/mapIcons/Incidents').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://hotline.gov.sk.ca/map/mapIcons/Cameras').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://api.open511.gov.bc.ca/events?status=ACTIVE&limit=120').then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+    ]);
+
+    if (abCams.status === 'fulfilled' && Array.isArray(abCams.value?.item2)) {
+      for (const item of abCams.value.item2) {
+        if (!Array.isArray(item.location) || item.location.length < 2) continue;
+        const [lat, lng] = item.location;
+        cameraFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [Number(lng), Number(lat)] },
+          properties: {
+            Name: item.title || `Alberta 511 Camera #${item.itemId}`,
+            Province: 'Alberta',
+            Type: 'Highway Camera',
+            Live_Camera: `https://511.alberta.ca/map/Cctv/${item.itemId}`,
+            Source: 'Alberta 511',
+          },
+        });
+      }
+    }
+
+    if (abInc.status === 'fulfilled' && Array.isArray(abInc.value?.item2)) {
+      for (const item of abInc.value.item2) {
+        if (!Array.isArray(item.location) || item.location.length < 2) continue;
+        const [lat, lng] = item.location;
+        eventFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [Number(lng), Number(lat)] },
+          properties: {
+            Name: item.title || `Alberta 511 Road Incident #${item.itemId}`,
+            Province: 'Alberta',
+            Type: 'Road Incident',
+            Details: `https://511.alberta.ca/map/Incidents/${item.itemId}`,
+            Source: 'Alberta 511',
+          },
+        });
+      }
+    }
+
+    if (skCams.status === 'fulfilled' && Array.isArray(skCams.value?.item2)) {
+      for (const item of skCams.value.item2) {
+        if (!Array.isArray(item.location) || item.location.length < 2) continue;
+        const [lat, lng] = item.location;
+        cameraFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [Number(lng), Number(lat)] },
+          properties: {
+            Name: item.title || `SK Highway Camera #${item.itemId}`,
+            Province: 'Saskatchewan',
+            Type: 'Highway Camera',
+            Live_Camera: `https://hotline.gov.sk.ca/map/Cctv/${item.itemId}`,
+            Source: 'SK Highway Hotline',
+          },
+        });
+      }
+    }
+
+    if (bcEvents.status === 'fulfilled' && Array.isArray(bcEvents.value?.events)) {
+      for (const ev of bcEvents.value.events) {
+        const g = ev.geography;
+        if (!g?.coordinates) continue;
+        eventFeatures.push({
+          type: 'Feature',
+          geometry: g,
+          properties: {
+            Name: ev.headline || ev.event_type || 'DriveBC Event',
+            Province: 'British Columbia',
+            Type: ev.event_type || 'Road Condition',
+            Severity: ev.severity || 'Moderate',
+            Road: ev.roads?.[0]?.name || 'BC Highway',
+            Description: String(ev.description || '').slice(0, 220),
+            Updated: ev.updated ? String(ev.updated).slice(0, 16).replace('T', ' ') : '',
+            Source: 'DriveBC Open511',
+          },
+        });
+      }
+    }
+
+    const payload = {
+      cameras: { type: 'FeatureCollection', features: cameraFeatures },
+      events: { type: 'FeatureCollection', features: eventFeatures },
+      camerasCount: cameraFeatures.length,
+      eventsCount: eventFeatures.length,
+      updatedAt: new Date().toISOString(),
+    };
+    roadsCache = { ts: Date.now(), data: payload };
+    res.json(payload);
+  });
+
   app.get('/api/v1/land/search', async (req, res) => {
     try {
       const lsdQuery = String(req.query.lsd || '').trim();

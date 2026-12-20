@@ -1,4 +1,5 @@
-const CACHE_NAME = 'my-geocenter-pwa-v1';
+const CACHE_NAME = 'my-geocenter-pwa-v2';
+const OFFLINE_TILE_CACHE = 'my-geocenter-offline-tiles-v1';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/logo.jpg'];
 
 self.addEventListener('install', (event) => {
@@ -11,22 +12,41 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== OFFLINE_TILE_CACHE)
+          .map((k) => caches.delete(k))
+      )
     )
   );
   self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // Always go straight to network for live APIs & map tiles
-  if (
-    event.request.method !== 'GET' ||
-    url.pathname.startsWith('/api/') ||
-    url.origin !== self.location.origin
-  ) {
+
+  // Serve cached offline basemap tiles when out of cell service
+  const isMapTile =
+    url.hostname.includes('tile.openstreetmap.org') ||
+    url.hostname.includes('arcgisonline.com') ||
+    url.hostname.includes('opentopomap.org') ||
+    url.hostname.includes('tile.openstreetmap.fr');
+
+  if (isMapTile) {
+    event.respondWith(
+      fetch(event.request).catch(() =>
+        caches.open(OFFLINE_TILE_CACHE).then((c) => c.match(event.request))
+      )
+    );
     return;
   }
+
+  // Always go straight to network for live APIs & other cross-origin URLs
+  if (url.pathname.startsWith('/api/') || url.origin !== self.location.origin) {
+    return;
+  }
+
   event.respondWith(
     fetch(event.request)
       .then((resp) => {

@@ -38,6 +38,12 @@ import {
   Wind,
   CloudRain,
   CloudLightning,
+  Navigation,
+  Camera,
+  ImagePlus,
+  WifiOff,
+  CircleDot,
+  Square,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -79,6 +85,15 @@ import {
 } from '../engine/elevation.ts';
 import { ElevationProfileModal } from './ElevationProfileModal.tsx';
 import { WindFlowCanvas } from './WindFlowCanvas.tsx';
+import {
+  buildNavLinks,
+  compressImageToDataUrl,
+  cacheViewportTiles,
+  saveOfflineFieldPack,
+  loadOfflineFieldPack,
+  clearOfflineFieldCache,
+  type OfflineFieldPack,
+} from '../engine/fieldTools.ts';
 
 export interface ElevationFocusPoint {
   lat: number;
@@ -280,6 +295,7 @@ interface SavedLsdLocation {
   source: string;
   lsdResult: LsdResult;
   savedAt: string;
+  photoData?: string;
 }
 
 // Geodesic Haversine distance in meters
@@ -500,6 +516,11 @@ export function MapViewer({
   const overlayLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
   const addFileInputRef = useRef<HTMLInputElement>(null);
   const openProjectInputRef = useRef<HTMLInputElement>(null);
+  const cameraPhotoInputRef = useRef<HTMLInputElement>(null);
+  const uploadPhotoInputRef = useRef<HTMLInputElement>(null);
+  const photoTargetRef = useRef<'gps' | 'selected' | { savedLocId: string }>('gps');
+  const gpsWatchIdRef = useRef<number | null>(null);
+  const gpsGroupRef = useRef<L.FeatureGroup | null>(null);
   const lastFittedKeyRef = useRef<string>('');
 
   const [basemap, setBasemap] = useState<BasemapKey>('osm');
@@ -705,6 +726,27 @@ export function MapViewer({
   const [weatherRadar, setWeatherRadar] = useState(true);
   const [weatherAlerts, setWeatherAlerts] = useState(false);
   const [weatherAlertsBusy, setWeatherAlertsBusy] = useState(false);
+  const [weatherWildfires, setWeatherWildfires] = useState(false);
+  const [wildfiresBusy, setWildfiresBusy] = useState(false);
+  const [roadsOn, setRoadsOn] = useState(false);
+  const [roadsBusy, setRoadsBusy] = useState(false);
+
+  // Live GPS Breadcrumb & Field Note Recorder
+  const [gpsDrawerOpen, setGpsDrawerOpen] = useState(false);
+  const [gpsRecording, setGpsRecording] = useState(false);
+  const [gpsPoints, setGpsPoints] = useState<{ lat: number; lng: number; lsd?: string; time: string }[]>([]);
+  const [gpsNotes, setGpsNotes] = useState<
+    { id: string; lat: number; lng: number; lsd?: string; note: string; photoData?: string; time: string }[]
+  >([]);
+  const [gpsNoteText, setGpsNoteText] = useState('');
+  const [gpsPendingPhoto, setGpsPendingPhoto] = useState<string | null>(null);
+  const [gpsLastLsd, setGpsLastLsd] = useState<string>('');
+
+  // Offline Field Cache
+  const [offlineDrawerOpen, setOfflineDrawerOpen] = useState(false);
+  const [offlineBusy, setOfflineBusy] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState<{ done: number; total: number } | null>(null);
+  const [offlinePack, setOfflinePack] = useState<OfflineFieldPack | null>(() => loadOfflineFieldPack());
   const [weatherHover, setWeatherHover] = useState<{
     available: boolean;
     tempC?: number;
@@ -841,11 +883,439 @@ export function MapViewer({
       notify('Live Weather & Wind enabled — hover or tap anywhere for wind & temp.');
     } else {
       setOverlays((prev) => prev.filter((o) => o.id !== 'preset-weather-radar'));
-      setDatasets((prev) => prev.filter((d) => d.id !== 'live-storm-alerts'));
+      setDatasets((prev) =>
+        prev.filter(
+          (d) =>
+            d.id !== 'live-storm-alerts' &&
+            d.id !== 'live-wildfires' &&
+            d.id !== 'live-road-cams' &&
+            d.id !== 'live-road-events'
+        )
+      );
       setWeatherAlerts(false);
+      setWeatherWildfires(false);
+      setRoadsOn(false);
       setWeatherHover(null);
       notify('Live Weather & Wind turned off.');
     }
+  };
+
+  const toggleWildfiresLayer = async (turnOn: boolean) => {
+    const fireId = 'live-wildfires';
+    if (!turnOn) {
+      setWeatherWildfires(false);
+      setDatasets((prev) => prev.filter((d) => d.id !== fireId));
+      return;
+    }
+    setWeatherWildfires(true);
+    setWildfiresBusy(true);
+    try {
+      const b = mapRef.current?.getBounds();
+      const qs = b
+        ? `?south=${b.getSouth().toFixed(2)}&west=${b.getWest().toFixed(2)}&north=${b.getNorth().toFixed(2)}&east=${b.getEast().toFixed(2)}`
+        : '';
+      const resp = await fetch(`/api/v1/weather/wildfires${qs}`);
+      const data = await resp.json();
+      if (!data.features?.length) {
+        notify('No active wildfire hotspots in current view — try zooming out.');
+        setWeatherWildfires(false);
+        return;
+      }
+      const ds: ParsedDataset = {
+        id: fireId,
+        name: `Active Wildfires & Hotspots (${data.count})`,
+        sourceFormat: 'Wildfires & Hotspots',
+        dataType: 'vector',
+        detectedCrs: 'EPSG:4326',
+        geojson: { type: 'FeatureCollection', features: data.features },
+        featureCount: data.features.length,
+        geometryTypes: ['Point'],
+        columns: ['Name', 'Type', 'Fire_Power_MW', 'Acres', 'Contained_Pct', 'Detected', 'Source'],
+        bbox: computeBbox({ type: 'FeatureCollection', features: data.features }),
+        warnings: [],
+      };
+      skipNextAutoFitRef.current = true;
+      setDatasets((prev) => [...prev.filter((d) => d.id !== fireId), ds]);
+      setLayerStyles((prev) => ({
+        ...prev,
+        [fireId]: { color: '#ea580c', weight: 2, pointIcon: 'flag' },
+      }));
+      notify(`Loaded ${data.count} live wildfire hotspots & active fires.`);
+    } catch {
+      notify('Could not load wildfire hotspots right now.');
+      setWeatherWildfires(false);
+    } finally {
+      setWildfiresBusy(false);
+    }
+  };
+
+  const toggleRoadsLayer = async (turnOn: boolean) => {
+    const camsId = 'live-road-cams';
+    const eventsId = 'live-road-events';
+    if (!turnOn) {
+      setRoadsOn(false);
+      setDatasets((prev) => prev.filter((d) => d.id !== camsId && d.id !== eventsId));
+      return;
+    }
+    setRoadsOn(true);
+    setRoadsBusy(true);
+    try {
+      const resp = await fetch('/api/v1/roads/conditions');
+      const data = await resp.json();
+      const added: ParsedDataset[] = [];
+      const newStyles: Record<string, LayerStyle> = {};
+      if (data.cameras?.features?.length > 0) {
+        added.push({
+          id: camsId,
+          name: `511 Highway Cameras (${data.camerasCount})`,
+          sourceFormat: '511 Highway Cameras',
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.cameras,
+          featureCount: data.cameras.features.length,
+          geometryTypes: ['Point'],
+          columns: ['Name', 'Province', 'Type', 'Live_Camera', 'Source'],
+          bbox: computeBbox(data.cameras),
+          warnings: [],
+        });
+        newStyles[camsId] = { color: '#0284c7', weight: 2, pointIcon: 'pin' };
+      }
+      if (data.events?.features?.length > 0) {
+        added.push({
+          id: eventsId,
+          name: `511 Road Conditions & Incidents (${data.eventsCount})`,
+          sourceFormat: '511 Road Events',
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.events,
+          featureCount: data.events.features.length,
+          geometryTypes: ['Point', 'LineString'],
+          columns: ['Name', 'Province', 'Type', 'Severity', 'Road', 'Description', 'Source'],
+          bbox: computeBbox(data.events),
+          warnings: [],
+        });
+        newStyles[eventsId] = { color: '#d97706', weight: 3, pointIcon: 'star' };
+      }
+      if (added.length === 0) {
+        notify('No 511 road cameras or incidents available right now.');
+        setRoadsOn(false);
+        return;
+      }
+      skipNextAutoFitRef.current = true;
+      setDatasets((prev) => [
+        ...prev.filter((d) => d.id !== camsId && d.id !== eventsId),
+        ...added,
+      ]);
+      setLayerStyles((prev) => ({ ...prev, ...newStyles }));
+      notify(`Loaded ${data.camerasCount} highway cams & ${data.eventsCount} road events (AB/BC/SK).`);
+    } catch {
+      notify('Could not load 511 road conditions right now.');
+      setRoadsOn(false);
+    } finally {
+      setRoadsBusy(false);
+    }
+  };
+
+  // Photo attachment handler (phone camera capture OR computer file upload)
+  const triggerPhotoAttach = (
+    target: 'gps' | 'selected' | { savedLocId: string },
+    useCamera: boolean
+  ) => {
+    photoTargetRef.current = target;
+    if (useCamera) cameraPhotoInputRef.current?.click();
+    else uploadPhotoInputRef.current?.click();
+  };
+
+  const handlePhotoFileChosen = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 840, 0.76);
+      const target = photoTargetRef.current;
+      if (target === 'gps') {
+        setGpsPendingPhoto(dataUrl);
+        notify('Photo attached to next field pin!');
+      } else if (target === 'selected' && selectedFeature) {
+        const updatedFeature: GeoFeature = {
+          ...selectedFeature.feature,
+          properties: {
+            ...(selectedFeature.feature.properties || {}),
+            Photo_Data: dataUrl,
+            Photo_Added: new Date().toLocaleString(),
+          },
+        };
+        setSelectedFeature({ ...selectedFeature, feature: updatedFeature });
+        setDatasets((prev) =>
+          prev.map((ds) => {
+            if (ds.name !== selectedFeature.layerName || !ds.geojson) return ds;
+            const targetCoords = JSON.stringify(selectedFeature.feature.geometry?.coordinates);
+            return {
+              ...ds,
+              geojson: {
+                ...ds.geojson,
+                features: ds.geojson.features.map((f) =>
+                  JSON.stringify(f.geometry?.coordinates) === targetCoords
+                    ? {
+                        ...f,
+                        properties: {
+                          ...(f.properties || {}),
+                          Photo_Data: dataUrl,
+                          Photo_Added: new Date().toLocaleString(),
+                        },
+                      }
+                    : f
+                ),
+              },
+            };
+          })
+        );
+        notify('Photo attached to map point!');
+      } else if (typeof target === 'object' && target.savedLocId) {
+        setSavedLocations((prev) => {
+          const next = prev.map((loc) =>
+            loc.id === target.savedLocId ? { ...loc, photoData: dataUrl } : loc
+          );
+          try {
+            localStorage.setItem(SAVED_LOCATIONS_KEY, JSON.stringify(next));
+          } catch {
+            // ignore quota
+          }
+          return next;
+        });
+        notify('Photo attached to Saved Location!');
+      }
+    } catch {
+      notify('Could not process photo file.');
+    }
+  };
+
+  // Live GPS Breadcrumb Recorder handlers
+  const handleToggleGpsRecording = () => {
+    if (gpsRecording) {
+      if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+        gpsWatchIdRef.current = null;
+      }
+      setGpsRecording(false);
+      notify(`Stopped GPS recording (${gpsPoints.length} points logged).`);
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      notify('GPS location is not supported in this browser.');
+      return;
+    }
+    setGpsRecording(true);
+    notify('Recording live GPS track & auto-LSD...');
+    gpsWatchIdRef.current = navigator.geolocation.watchPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        let lsdStr = '';
+        try {
+          const rev = await reverseLsdExact(lat, lng);
+          if (rev) {
+            lsdStr = rev.parsed.normalized;
+            setGpsLastLsd(lsdStr);
+          }
+        } catch {
+          // ignore
+        }
+        setGpsPoints((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && Math.hypot(last.lat - lat, last.lng - lng) < 0.00004) return prev;
+          return [...prev, { lat, lng, lsd: lsdStr, time: new Date().toISOString() }];
+        });
+        mapRef.current?.panTo([lat, lng], { animate: true });
+      },
+      (err) => {
+        notify(`GPS error: ${err.message}`);
+        setGpsRecording(false);
+      },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+    );
+  };
+
+  const handleDropFieldPin = async () => {
+    const lastGps = gpsPoints[gpsPoints.length - 1];
+    const center = mapRef.current?.getCenter();
+    const lat = lastGps ? lastGps.lat : center?.lat ?? 53.5461;
+    const lng = lastGps ? lastGps.lng : center?.lng ?? -113.4938;
+    let lsdStr = lastGps?.lsd || '';
+    if (!lsdStr) {
+      try {
+        const rev = await reverseLsdExact(lat, lng);
+        if (rev) lsdStr = rev.parsed.normalized;
+      } catch {
+        // ignore
+      }
+    }
+    const pin = {
+      id: `pin-${Date.now()}`,
+      lat,
+      lng,
+      lsd: lsdStr,
+      note: gpsNoteText.trim() || `Field Pin #${gpsNotes.length + 1}`,
+      photoData: gpsPendingPhoto || undefined,
+      time: new Date().toISOString(),
+    };
+    setGpsNotes((prev) => [...prev, pin]);
+    setGpsNoteText('');
+    setGpsPendingPhoto(null);
+    notify(`Dropped "${pin.note}"${lsdStr ? ` (${lsdStr})` : ''}.`);
+  };
+
+  const buildGpsTrackDataset = (): ParsedDataset | null => {
+    const features: GeoFeature[] = [];
+    if (gpsPoints.length >= 2) {
+      const distM = polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)));
+      features.push({
+        type: 'Feature',
+        geometry: {
+          type: 'LineString',
+          coordinates: gpsPoints.map((p) => [p.lng, p.lat]),
+        },
+        properties: {
+          Name: `GPS Track (${new Date().toLocaleDateString()})`,
+          Distance: formatDistance(distM),
+          Points: gpsPoints.length,
+          Start_LSD: gpsPoints[0]?.lsd || '',
+          End_LSD: gpsPoints[gpsPoints.length - 1]?.lsd || '',
+        },
+      });
+    }
+    for (const n of gpsNotes) {
+      features.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [n.lng, n.lat] },
+        properties: {
+          Name: n.note,
+          LSD: n.lsd || '',
+          Latitude: Number(n.lat.toFixed(6)),
+          Longitude: Number(n.lng.toFixed(6)),
+          Recorded_At: n.time,
+          ...(n.photoData ? { Photo_Data: n.photoData } : {}),
+        },
+      });
+    }
+    if (features.length === 0) return null;
+    const fc = { type: 'FeatureCollection' as const, features };
+    return {
+      id: `gps-track-${Date.now()}`,
+      name: `Field Track & Pins (${features.length})`,
+      sourceFormat: 'GPS Field Track',
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: fc,
+      featureCount: features.length,
+      geometryTypes: Array.from(new Set(features.map((f) => f.geometry?.type || 'Point'))),
+      columns: ['Name', 'LSD', 'Distance', 'Latitude', 'Longitude', 'Recorded_At'],
+      bbox: computeBbox(fc),
+      warnings: [],
+    };
+  };
+
+  const handleSaveGpsToMap = () => {
+    const ds = buildGpsTrackDataset();
+    if (!ds) {
+      notify('Record GPS points or drop a field pin first.');
+      return;
+    }
+    setDatasets((prev) => [...prev, ds]);
+    setLayerStyles((prev) => ({
+      ...prev,
+      [ds.id]: { color: '#06b6d4', weight: 4, pointIcon: 'pin' },
+    }));
+    setSelectedTableId(ds.id);
+    notify(`Saved "${ds.name}" to Active Layers!`);
+  };
+
+  const handleExportGpsTrack = async (fmt: 'kmz' | 'gpx' | 'csv') => {
+    const ds = buildGpsTrackDataset();
+    if (!ds) {
+      notify('Record GPS points or drop a field pin first.');
+      return;
+    }
+    const ok = await spendCredits(
+      MAP_EXPORT_COST,
+      `Export Field Track & Pins → ${fmt.toUpperCase()}`
+    );
+    if (!ok) return;
+    const res = await convertDataset(ds, {
+      targetFormat: fmt,
+      sourceCrs: 'EPSG:4326',
+      targetCrs: 'EPSG:4326',
+    });
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(`Exported ${res.fileName} (${MAP_EXPORT_COST.toFixed(2)} cr).`);
+  };
+
+  // Offline Field Cache handlers
+  const handleCacheAreaOffline = async () => {
+    const map = mapRef.current;
+    if (!map) return;
+    setOfflineBusy(true);
+    setOfflineProgress({ done: 0, total: 1 });
+    try {
+      const b = map.getBounds();
+      const bmUrl = BASEMAPS[basemap].url;
+      const tileRes = await cacheViewportTiles(
+        {
+          south: b.getSouth(),
+          west: b.getWest(),
+          north: b.getNorth(),
+          east: b.getEast(),
+        },
+        map.getZoom(),
+        bmUrl,
+        (done, total) => setOfflineProgress({ done, total })
+      );
+      const c = map.getCenter();
+      const pack: OfflineFieldPack = {
+        savedAt: new Date().toISOString(),
+        basemap,
+        tileCount: tileRes.cached,
+        center: { lat: c.lat, lng: c.lng, zoom: map.getZoom() },
+        datasets,
+        savedLocations,
+        drawnFeatures,
+      };
+      saveOfflineFieldPack(pack);
+      setOfflinePack(pack);
+      notify(`Cached ${tileRes.cached} map tiles + ${datasets.length} layers & ${savedLocations.length} LSDs for offline use!`);
+    } catch {
+      notify('Could not cache offline tiles.');
+    } finally {
+      setOfflineBusy(false);
+    }
+  };
+
+  const handleRestoreOfflinePack = () => {
+    const pack = loadOfflineFieldPack();
+    if (!pack) {
+      notify('No offline field pack saved yet.');
+      return;
+    }
+    if (Array.isArray(pack.datasets)) setDatasets(pack.datasets as ParsedDataset[]);
+    if (Array.isArray(pack.savedLocations)) setSavedLocations(pack.savedLocations as SavedLsdLocation[]);
+    if (Array.isArray(pack.drawnFeatures)) setDrawnFeatures(pack.drawnFeatures as GeoFeature[]);
+    if (pack.basemap && pack.basemap in BASEMAPS) setBasemap(pack.basemap as BasemapKey);
+    if (pack.center && mapRef.current) {
+      mapRef.current.setView([pack.center.lat, pack.center.lng], pack.center.zoom);
+    }
+    setOfflineDrawerOpen(false);
+    notify(`Restored offline field pack (${pack.tileCount} cached tiles).`);
+  };
+
+  const handleClearOfflineCache = async () => {
+    await clearOfflineFieldCache();
+    setOfflinePack(null);
+    setOfflineProgress(null);
+    notify('Cleared offline map tiles & field cache.');
   };
 
   const handleLoadLandPolygonsAroundCenter = async () => {
@@ -1049,6 +1519,7 @@ export function MapViewer({
     groupRef.current = L.featureGroup().addTo(map);
     drawGroupRef.current = L.featureGroup().addTo(map);
     lsdGroupRef.current = L.featureGroup().addTo(map);
+    gpsGroupRef.current = L.featureGroup().addTo(map);
     mapRef.current = map;
     setMapReady(true);
 
@@ -1091,10 +1562,18 @@ export function MapViewer({
            ${rev.source ? `<div style="font-size:10px;color:#0d9488;margin-top:2px">${rev.source} · ${LSD_MAP_LOOKUP_COST.toFixed(2)} cr</div>` : ''}`
         : `<div style="font-size:11px;color:#64748b">Outside Western Canada DLS/ATS grid (0 cr)</div>`;
 
+      const nav = buildNavLinks(lat, lng);
       popup.setContent(
-        `<div style="font-size:12px;min-width:200px">
+        `<div style="font-size:12px;min-width:210px">
           ${lsdLine}
           <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#0f172a">GPS: ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
+          <div style="margin-top:6px;padding-top:6px;border-top:1px solid #e2e8f0;display:flex;gap:6px;font-size:11px;font-weight:700">
+            <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Drive (Google) ↗</a>
+            <span style="color:#cbd5e1">·</span>
+            <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Apple ↗</a>
+            <span style="color:#cbd5e1">·</span>
+            <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
+          </div>
         </div>`
       );
       if (rev) {
@@ -1107,6 +1586,9 @@ export function MapViewer({
     ro.observe(mapElRef.current);
 
     return () => {
+      if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      }
       ro.disconnect();
       map.remove();
       mapRef.current = null;
@@ -1355,6 +1837,65 @@ export function MapViewer({
       container.style.cursor = '';
     };
   }, [drawTool, drawName, drawnFeatures.length]);
+
+  // Render Live GPS Breadcrumb Track & Field Pins onto map
+  useEffect(() => {
+    const gg = gpsGroupRef.current;
+    if (!gg) return;
+    gg.clearLayers();
+
+    if (gpsPoints.length >= 2) {
+      L.polyline(
+        gpsPoints.map((p) => [p.lat, p.lng] as [number, number]),
+        { color: '#06b6d4', weight: 4.5, opacity: 0.92 }
+      ).addTo(gg);
+    }
+    if (gpsPoints.length > 0) {
+      const cur = gpsPoints[gpsPoints.length - 1];
+      L.circleMarker([cur.lat, cur.lng], {
+        radius: 7,
+        color: '#ffffff',
+        weight: 2.5,
+        fillColor: '#06b6d4',
+        fillOpacity: 1,
+      })
+        .bindTooltip(cur.lsd ? `GPS · ${cur.lsd}` : 'Live GPS', {
+          permanent: gpsRecording,
+          direction: 'top',
+          offset: [0, -10],
+          className: 'text-[10px] font-bold',
+        })
+        .addTo(gg);
+    }
+
+    for (const pin of gpsNotes) {
+      const nav = buildNavLinks(pin.lat, pin.lng);
+      const photoHtml = pin.photoData
+        ? `<img src="${pin.photoData}" alt="Field photo" style="width:100%;max-width:220px;max-height:140px;object-fit:cover;border-radius:8px;margin-bottom:6px;display:block" />`
+        : '';
+      L.circleMarker([pin.lat, pin.lng], {
+        radius: 7,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: '#f59e0b',
+        fillOpacity: 1,
+      })
+        .bindPopup(
+          `<div style="font-size:12px;max-width:230px">
+            <div style="font-weight:800;color:#0f172a;margin-bottom:4px">${pin.note}</div>
+            ${photoHtml}
+            ${pin.lsd ? `<div style="font-family:monospace;font-weight:700;color:#0284c7">${pin.lsd}</div>` : ''}
+            <div style="font-family:monospace;font-size:10px;color:#64748b">${pin.lat.toFixed(6)}, ${pin.lng.toFixed(6)}</div>
+            <div style="margin-top:5px;padding-top:5px;border-top:1px solid #e2e8f0;display:flex;gap:6px;font-size:11px;font-weight:700">
+              <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7">Google ↗</a>
+              <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7">Apple ↗</a>
+              <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7">Waze ↗</a>
+            </div>
+          </div>`
+        )
+        .addTo(gg);
+    }
+  }, [gpsPoints, gpsNotes, gpsRecording]);
 
   // Render Measure & Draw overlay
   useEffect(() => {
@@ -1985,17 +2526,24 @@ export function MapViewer({
         },
         onEachFeature: (feature, lyr) => {
           const props = feature.properties || {};
-          const entries = Object.entries(props);
-          if (entries.length > 0) {
+          const photoSrc = typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/') ? props.Photo_Data : '';
+          const entries = Object.entries(props).filter(([k]) => k !== 'Photo_Data');
+          if (entries.length > 0 || photoSrc) {
             const rows = entries
               .slice(0, 12)
-              .map(
-                ([k, v]) =>
-                  `<tr><td style="font-weight:600;padding:2px 8px 2px 0;color:#475569">${k}</td><td style="padding:2px 0;color:#0f172a">${String(v ?? '')}</td></tr>`
-              )
+              .map(([k, v]) => {
+                const str = String(v ?? '');
+                const valHtml = str.startsWith('http://') || str.startsWith('https://')
+                  ? `<a href="${str}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;font-weight:700;text-decoration:underline">Open Link ↗</a>`
+                  : str;
+                return `<tr><td style="font-weight:600;padding:2px 8px 2px 0;color:#475569">${k}</td><td style="padding:2px 0;color:#0f172a">${valHtml}</td></tr>`;
+              })
               .join('');
+            const photoHtml = photoSrc
+              ? `<img src="${photoSrc}" alt="Field photo" style="width:100%;max-width:230px;max-height:150px;object-fit:cover;border-radius:8px;margin-bottom:6px;display:block;border:1px solid #e2e8f0" />`
+              : '';
             lyr.bindPopup(
-              `<div style="font-size:12px"><div style="font-weight:700;margin-bottom:4px;color:${isElevLayer ? '#ea580c' : color}">${ds.name}</div><table>${rows}</table></div>`
+              `<div style="font-size:12px;max-width:250px"><div style="font-weight:700;margin-bottom:4px;color:${isElevLayer ? '#ea580c' : color}">${ds.name}</div>${photoHtml}<table>${rows}</table></div>`
             );
           }
           lyr.on('click', (e: L.LeafletMouseEvent) => {
@@ -2584,6 +3132,27 @@ export function MapViewer({
         className="hidden"
         onChange={(e) => {
           handleOpenProjectFile(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={cameraPhotoInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => {
+          handlePhotoFileChosen(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={uploadPhotoInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          handlePhotoFileChosen(e.target.files);
           e.target.value = '';
         }}
       />
@@ -3183,6 +3752,228 @@ export function MapViewer({
             </div>
           )}
 
+          {/* Live GPS Breadcrumb & Field Note Recorder Drawer */}
+          {gpsDrawerOpen && (
+            <div className="absolute top-3 left-3 right-3 sm:right-auto sm:w-84 z-[460] bg-white/96 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3 max-h-[calc(100%-6rem)] overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <CircleDot className={`w-4 h-4 ${gpsRecording ? 'text-rose-600 animate-pulse' : 'text-cyan-600'}`} />
+                  GPS Breadcrumb &amp; Field Notes
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGpsDrawerOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleGpsRecording}
+                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition ${
+                    gpsRecording
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                      : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+                  }`}
+                >
+                  {gpsRecording ? <Square className="w-3.5 h-3.5" /> : <CircleDot className="w-3.5 h-3.5" />}
+                  {gpsRecording ? 'Stop Recording' : 'Start GPS Record'}
+                </button>
+                {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGpsPoints([]);
+                      setGpsNotes([]);
+                      setGpsLastLsd('');
+                    }}
+                    className="py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 text-xs font-semibold"
+                    title="Clear current track"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                  <div className="text-[10px] text-slate-500 uppercase font-bold">Points</div>
+                  <div className="text-xs font-mono font-extrabold text-slate-900">{gpsPoints.length}</div>
+                </div>
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                  <div className="text-[10px] text-slate-500 uppercase font-bold">Distance</div>
+                  <div className="text-xs font-mono font-extrabold text-cyan-700">
+                    {gpsPoints.length >= 2
+                      ? formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[0] +
+                        ' ' +
+                        formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[1]
+                      : '0 m'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                  <div className="text-[10px] text-slate-500 uppercase font-bold">Pins</div>
+                  <div className="text-xs font-mono font-extrabold text-amber-700">{gpsNotes.length}</div>
+                </div>
+              </div>
+
+              {gpsLastLsd && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] font-mono font-bold text-sky-900 flex items-center justify-between">
+                  <span>Current LSD:</span>
+                  <span>{gpsLastLsd}</span>
+                </div>
+              )}
+
+              {/* Drop Pin + Note + Camera / Upload Photo */}
+              <div className="space-y-2 pt-2 border-t border-slate-100">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  Drop Pin, Note &amp; Photo (at GPS or Map Center)
+                </div>
+                <input
+                  type="text"
+                  value={gpsNoteText}
+                  onChange={(e) => setGpsNoteText(e.target.value)}
+                  placeholder="Field note (e.g. Gate locked, Valve #4, Washout)..."
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:border-cyan-400"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerPhotoAttach('gps', true)}
+                    className="flex-1 py-1.5 px-2 rounded-lg bg-slate-100 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-sky-600" />
+                    Take Photo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerPhotoAttach('gps', false)}
+                    className="flex-1 py-1.5 px-2 rounded-lg bg-slate-100 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 text-teal-600" />
+                    Upload Photo
+                  </button>
+                </div>
+                {gpsPendingPhoto && (
+                  <div className="relative rounded-lg overflow-hidden border border-slate-200">
+                    <img src={gpsPendingPhoto} alt="Attached preview" className="w-full h-24 object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => setGpsPendingPhoto(null)}
+                      className="absolute top-1 right-1 p-1 rounded-full bg-slate-900/75 text-white"
+                      title="Remove photo"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleDropFieldPin}
+                  className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-white text-xs font-bold shadow-xs"
+                >
+                  Drop Field Pin Here
+                </button>
+              </div>
+
+              {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={handleSaveGpsToMap}
+                    className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+                  >
+                    Save Track &amp; Pins to Map Layers (Free)
+                  </button>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(['kmz', 'gpx', 'csv'] as const).map((fmt) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() => handleExportGpsTrack(fmt)}
+                        className="py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 text-[11px] font-bold uppercase"
+                      >
+                        {fmt} ({MAP_EXPORT_COST.toFixed(2)})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Offline Field Cache Drawer */}
+          {offlineDrawerOpen && (
+            <div className="absolute top-3 left-3 right-3 sm:right-auto sm:w-84 z-[460] bg-white/96 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <WifiOff className="w-4 h-4 text-indigo-600" />
+                  Offline Field Cache
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setOfflineDrawerOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-snug">
+                Cache the current map area&apos;s tiles, active layers, pipelines &amp; Saved LSDs on your phone before heading out of cell service.
+              </p>
+
+              <button
+                type="button"
+                disabled={offlineBusy}
+                onClick={handleCacheAreaOffline}
+                className="w-full py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition"
+              >
+                {offlineBusy
+                  ? `Caching tiles (${offlineProgress?.done ?? 0}/${offlineProgress?.total ?? 0})...`
+                  : 'Download Current Area for Offline (Free)'}
+              </button>
+
+              {offlineBusy && offlineProgress && offlineProgress.total > 0 && (
+                <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-600 transition-all"
+                    style={{ width: `${Math.round((offlineProgress.done / offlineProgress.total) * 100)}%` }}
+                  />
+                </div>
+              )}
+
+              {offlinePack && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-2.5 space-y-2 text-[11px]">
+                  <div className="font-bold text-emerald-900">
+                    Offline Pack Ready · {offlinePack.tileCount} map tiles cached
+                  </div>
+                  <div className="text-emerald-800">
+                    {offlinePack.datasets.length} layers · {offlinePack.savedLocations.length} Saved LSDs · Saved{' '}
+                    {new Date(offlinePack.savedAt).toLocaleTimeString()}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleRestoreOfflinePack}
+                      className="flex-1 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold"
+                    >
+                      Restore Pack
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearOfflineCache}
+                      className="py-1.5 px-2.5 rounded-lg bg-white border border-rose-200 text-rose-600 font-bold hover:bg-rose-50"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Selected Well / Pipeline / Feature Export Card */}
           {selectedFeature && (
             <div className="absolute bottom-3 right-3 z-[400] w-80 bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl overflow-hidden">
@@ -3236,8 +4027,92 @@ export function MapViewer({
                   );
                 })()}
 
+                {/* Attached Photo Preview + Camera / Computer Upload + One-Tap Navigation */}
+                {(() => {
+                  const p = selectedFeature.feature.properties || {};
+                  const photoSrc =
+                    typeof p.Photo_Data === 'string' && p.Photo_Data.startsWith('data:image/')
+                      ? p.Photo_Data
+                      : '';
+                  const g = selectedFeature.feature.geometry;
+                  let navLat: number | null = null;
+                  let navLng: number | null = null;
+                  if (g?.type === 'Point' && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
+                    navLng = Number(g.coordinates[0]);
+                    navLat = Number(g.coordinates[1]);
+                  } else if (g?.type === 'LineString' && Array.isArray(g.coordinates) && g.coordinates[0]) {
+                    navLng = Number(g.coordinates[0][0]);
+                    navLat = Number(g.coordinates[0][1]);
+                  }
+                  const nav =
+                    navLat !== null && navLng !== null && Number.isFinite(navLat) && Number.isFinite(navLng)
+                      ? buildNavLinks(navLat, navLng)
+                      : null;
+
+                  return (
+                    <div className="space-y-2">
+                      {photoSrc && (
+                        <img
+                          src={photoSrc}
+                          alt="Attached point photo"
+                          className="w-full h-28 object-cover rounded-lg border border-slate-200"
+                        />
+                      )}
+                      {nav && (
+                        <div className="flex items-center gap-1 text-[11px]">
+                          <a
+                            href={nav.google}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="flex-1 py-1.5 px-2 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 font-bold flex items-center justify-center gap-1"
+                          >
+                            <Navigation className="w-3 h-3 text-sky-600" />
+                            Google
+                          </a>
+                          <a
+                            href={nav.apple}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="py-1.5 px-2.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold"
+                          >
+                            Apple
+                          </a>
+                          <a
+                            href={nav.waze}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="py-1.5 px-2.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold"
+                          >
+                            Waze
+                          </a>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => triggerPhotoAttach('selected', true)}
+                          className="flex-1 py-1.5 px-2 rounded-lg bg-slate-50 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
+                        >
+                          <Camera className="w-3.5 h-3.5 text-sky-600" />
+                          Take Photo
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => triggerPhotoAttach('selected', false)}
+                          className="flex-1 py-1.5 px-2 rounded-lg bg-slate-50 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
+                        >
+                          <ImagePlus className="w-3.5 h-3.5 text-teal-600" />
+                          Upload Photo
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 text-[11px]">
-                  {Object.entries(selectedFeature.feature.properties || {}).map(([k, v]) => (
+                  {Object.entries(selectedFeature.feature.properties || {})
+                    .filter(([k]) => k !== 'Photo_Data')
+                    .map(([k, v]) => (
                     <div key={k} className="py-1 flex items-start justify-between gap-2">
                       <span className="font-semibold text-slate-500 shrink-0">{k}</span>
                       <span className="text-slate-900 text-right break-all font-mono">
@@ -3480,6 +4355,68 @@ export function MapViewer({
                       </div>
                       {isSel && (
                         <div className="space-y-1.5 pt-1 border-t border-sky-200/80">
+                          {loc.photoData && (
+                            <img
+                              src={loc.photoData}
+                              alt={loc.normalized}
+                              className="w-full h-24 object-cover rounded-lg border border-slate-200"
+                            />
+                          )}
+                          {/* One-Tap Drive to LSD Navigation */}
+                          {(() => {
+                            const nav = buildNavLinks(loc.lat, loc.lng);
+                            return (
+                              <div
+                                className="flex items-center gap-1 text-[10px]"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <a
+                                  href={nav.google}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="flex-1 py-1 px-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-bold flex items-center justify-center gap-1"
+                                >
+                                  <Navigation className="w-3 h-3 text-emerald-700" />
+                                  Drive (Google)
+                                </a>
+                                <a
+                                  href={nav.apple}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
+                                >
+                                  Apple
+                                </a>
+                                <a
+                                  href={nav.waze}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
+                                >
+                                  Waze
+                                </a>
+                              </div>
+                            );
+                          })()}
+                          {/* Attach Photo from Phone Camera or Computer */}
+                          <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, true)}
+                              className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                            >
+                              <Camera className="w-3 h-3 text-sky-600" />
+                              Take Photo
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, false)}
+                              className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                            >
+                              <ImagePlus className="w-3 h-3 text-teal-600" />
+                              Upload Photo
+                            </button>
+                          </div>
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
@@ -4041,7 +4978,7 @@ export function MapViewer({
                     </div>
 
                     {weatherOn && (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 pt-1">
                         <button
                           type="button"
                           onClick={() => setWeatherWind((v) => !v)}
@@ -4117,6 +5054,42 @@ export function MapViewer({
                           </div>
                           <div className={`text-[10px] mt-0.5 leading-tight ${overlays.some((o) => o.id === 'preset-eccc-snow') ? 'text-indigo-100' : 'text-slate-400'}`}>
                             Hover or tap for cm &amp; in
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={wildfiresBusy}
+                          onClick={() => toggleWildfiresLayer(!weatherWildfires)}
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
+                            weatherWildfires
+                              ? 'bg-orange-600 border-orange-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <Flame className="w-3.5 h-3.5 shrink-0" />
+                            {wildfiresBusy ? 'Loading...' : 'Wildfires'}
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${weatherWildfires ? 'text-orange-100' : 'text-slate-400'}`}>
+                            NASA VIIRS &amp; active fires
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={roadsBusy}
+                          onClick={() => toggleRoadsLayer(!roadsOn)}
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
+                            roadsOn
+                              ? 'bg-amber-600 border-amber-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold flex items-center gap-1.5">
+                            <Camera className="w-3.5 h-3.5 shrink-0" />
+                            {roadsBusy ? 'Loading...' : '511 Roads & Cams'}
+                          </div>
+                          <div className={`text-[10px] mt-0.5 leading-tight ${roadsOn ? 'text-amber-100' : 'text-slate-400'}`}>
+                            AB 511, DriveBC &amp; SK cams
                           </div>
                         </button>
                       </div>
@@ -4286,6 +5259,46 @@ export function MapViewer({
                       <div className="min-w-0">
                         <div className="text-sm font-bold leading-tight">Share</div>
                         <div className="text-[11px] text-slate-500 mt-0.5">Copy map link</div>
+                      </div>
+                    </button>
+
+                    {/* GPS Breadcrumb & Field Note Recorder */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        setOfflineDrawerOpen(false);
+                        setGpsDrawerOpen((v) => !v);
+                      }}
+                      className="p-3.5 rounded-2xl bg-cyan-50/80 border border-cyan-200 hover:border-cyan-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-cyan-600 text-white flex items-center justify-center shrink-0">
+                        <CircleDot className={`w-5 h-5 ${gpsRecording ? 'animate-pulse' : ''}`} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">GPS Recorder</div>
+                        <div className="text-[11px] text-cyan-800 mt-0.5">Track, Pins &amp; Photos</div>
+                      </div>
+                    </button>
+
+                    {/* Offline Field Cache */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        setGpsDrawerOpen(false);
+                        setOfflineDrawerOpen((v) => !v);
+                      }}
+                      className="p-3.5 rounded-2xl bg-indigo-50/80 border border-indigo-200 hover:border-indigo-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                        <WifiOff className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Offline Cache</div>
+                        <div className="text-[11px] text-indigo-800 mt-0.5">
+                          {offlinePack ? `${offlinePack.tileCount} tiles saved` : 'Save area for field'}
+                        </div>
                       </div>
                     </button>
 
