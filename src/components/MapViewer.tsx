@@ -170,13 +170,7 @@ function buildOverlayTintMatrix(hex: string, isHillshade = false): string {
   return `${row(r)} ${row(g)} ${row(b)} 0 0 0 1 0`;
 }
 
-function getNasaSnowDate(): string {
-  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  return d.toISOString().slice(0, 10);
-}
-
 function getQuickMapOverlays(): MapOverlayLayer[] {
-  const snowDate = getNasaSnowDate();
   return [
     {
       id: 'preset-elevation-relief',
@@ -187,10 +181,19 @@ function getQuickMapOverlays(): MapOverlayLayer[] {
       visible: true,
     },
     {
+      id: 'preset-noaa-snow',
+      name: 'Live Snow Depth (NOAA Cloud-Free · N. America)',
+      kind: 'wms',
+      url: 'https://mapservices.weather.noaa.gov/raster/services/snow/NOHRSC_Snow_Analysis/MapServer/WMSServer',
+      wmsLayers: '3',
+      opacity: 0.65,
+      visible: true,
+    },
+    {
       id: 'preset-nasa-snow',
-      name: `Live Snow Cover (NASA ${snowDate})`,
+      name: 'Live Snow Cover (NASA Satellite · Global)',
       kind: 'xyz',
-      url: `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/MODIS_Terra_NDSI_Snow_Cover/default/${snowDate}/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png`,
+      url: 'https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/MODIS_Terra_NDSI_Snow_Cover/default/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png',
       opacity: 0.65,
       visible: true,
     },
@@ -983,6 +986,11 @@ export function MapViewer({
     for (const ov of overlays) {
       let lyr = overlayLayersRef.current.get(ov.id);
       if (!lyr) {
+        const nativeZoom = ov.url.includes('GoogleMapsCompatible_Level8')
+          ? 8
+          : ov.url.includes('World_Hillshade')
+          ? 16
+          : undefined;
         lyr =
           ov.kind === 'wms'
             ? L.tileLayer.wms(ov.url, {
@@ -991,7 +999,10 @@ export function MapViewer({
                 transparent: true,
                 opacity: ov.opacity,
               })
-            : L.tileLayer(ov.url, { opacity: ov.opacity });
+            : L.tileLayer(ov.url, {
+                opacity: ov.opacity,
+                ...(nativeZoom ? { maxNativeZoom: nativeZoom, maxZoom: 19 } : {}),
+              });
         overlayLayersRef.current.set(ov.id, lyr);
       }
       lyr.setOpacity(ov.opacity);
