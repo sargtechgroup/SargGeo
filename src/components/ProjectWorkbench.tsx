@@ -116,6 +116,9 @@ export function ProjectWorkbench({
   const [inspectedFeatureIdx, setInspectedFeatureIdx] = useState(0);
   const [liveElevations, setLiveElevations] = useState<Record<string, number>>({});
   const [copiedGeodata, setCopiedGeodata] = useState(false);
+  const [newProjectTitle, setNewProjectTitle] = useState('');
+  const [newProjectDesc, setNewProjectDesc] = useState('');
+  const [savingProject, setSavingProject] = useState(false);
 
   const inspectedDataset = datasets.find((d) => d.id === inspectedDatasetId) || null;
   const inspectedFeatures = inspectedDataset?.geojson?.features || [];
@@ -273,6 +276,69 @@ export function ProjectWorkbench({
     }
   };
 
+  const handleSaveWorkspaceAsProject = async () => {
+    const targetLayers =
+      selectedForCombine.size > 0
+        ? datasets.filter((d) => selectedForCombine.has(d.id))
+        : datasets;
+    if (targetLayers.length === 0) {
+      notify('Add at least one layer to your workspace first.');
+      return;
+    }
+    const title = newProjectTitle.trim() || `GeoCenter Project (${new Date().toLocaleDateString()})`;
+    const ok = await spendCredits(CLOUD_SAVE_COST, `Save Map Project: ${title}`);
+    if (!ok) return;
+
+    setSavingProject(true);
+    try {
+      const firstBbox = targetLayers.find((d) => d.bbox)?.bbox;
+      const view = firstBbox
+        ? {
+            lat: (firstBbox[1] + firstBbox[3]) / 2,
+            lng: (firstBbox[0] + firstBbox[2]) / 2,
+            zoom: 11,
+          }
+        : { lat: 53.5461, lng: -113.4938, zoom: 7 };
+
+      const project: SavedMapProject = {
+        id: `proj-${Date.now()}`,
+        title,
+        description: newProjectDesc.trim(),
+        tags: [],
+        savedAt: new Date().toISOString(),
+        basemap: 'osm',
+        view,
+        datasets: targetLayers,
+        overlays: [],
+        drawnFeatures: [],
+      };
+
+      const next = [project, ...projects];
+      setProjects(next);
+      try {
+        localStorage.setItem(PROJECT_LIBRARY_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota
+      }
+
+      if (user) {
+        await fetch('/api/v1/maps', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(project),
+        }).catch(() => {});
+      }
+
+      setNewProjectTitle('');
+      setNewProjectDesc('');
+      notify(
+        `Saved "${title}" (${targetLayers.length} ${targetLayers.length === 1 ? 'layer' : 'layers'}) to Saved Map Projects!`
+      );
+    } finally {
+      setSavingProject(false);
+    }
+  };
+
   const handleDeleteProject = async (id: string) => {
     const next = projects.filter((p) => p.id !== id);
     setProjects(next);
@@ -398,10 +464,54 @@ export function ProjectWorkbench({
             </span>
           </div>
 
+          {/* Quick Save Current Workspace Layers as a Project */}
+          {datasets.length > 0 && (
+            <div className="px-5 py-3.5 bg-sky-50/50 border-b border-sky-100 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-bold text-sky-900">
+                  Save {selectedForCombine.size > 0 ? `${selectedForCombine.size} selected` : `all ${datasets.length}`} workspace {datasets.length === 1 ? 'layer' : 'layers'} as a Project
+                </span>
+                <span className="font-mono text-sky-700 font-semibold">
+                  {CLOUD_SAVE_COST.toFixed(2)} cr
+                </span>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={newProjectTitle}
+                  onChange={(e) => setNewProjectTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveWorkspaceAsProject();
+                  }}
+                  placeholder="Project name (e.g. Alberta Pipeline Survey)..."
+                  className="flex-1 rounded-xl border border-sky-200 bg-white px-3 py-2 text-xs focus:outline-none focus:border-sky-400"
+                />
+                <input
+                  type="text"
+                  value={newProjectDesc}
+                  onChange={(e) => setNewProjectDesc(e.target.value)}
+                  placeholder="Notes (optional)..."
+                  className="sm:w-44 rounded-xl border border-sky-200 bg-white px-3 py-2 text-xs focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  disabled={savingProject}
+                  onClick={handleSaveWorkspaceAsProject}
+                  className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 shadow-2xs transition"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {savingProject ? 'Saving...' : 'Save Project'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {projects.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-500 space-y-2">
-              <p>No saved projects yet.</p>
-              <p>Open the <strong>Map Viewer</strong>, add layers or sketches, and click <strong>Save</strong> to store a project here.</p>
+              <p className="font-semibold text-slate-700">No saved projects yet.</p>
+              <p>
+                Use the <strong>Save Project</strong> bar above to save your current Workspace Layers into a project, or open the <strong>Map Viewer</strong> → middle menu → <strong>Save / Open</strong>.
+              </p>
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
