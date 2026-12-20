@@ -2103,6 +2103,294 @@ export function createApiApp() {
     }
   });
 
+  // ==================== Windy-Style Live Weather, Wind, Radar & Storm Alerts ====================
+
+  const weatherGridCache = new Map<string, { ts: number; data: unknown }>();
+  const weatherPointCache = new Map<string, { ts: number; data: unknown }>();
+  let radarMetaCache: { ts: number; data: unknown } | null = null;
+  let stormAlertsCache: { ts: number; data: unknown } | null = null;
+
+  function wmoWeatherLabel(code: number): string {
+    if (code === 0) return 'Clear';
+    if (code <= 3) return code === 1 ? 'Mainly Clear' : code === 2 ? 'Partly Cloudy' : 'Overcast';
+    if (code === 45 || code === 48) return 'Fog';
+    if (code >= 51 && code <= 57) return 'Drizzle';
+    if (code >= 61 && code <= 67) return code >= 66 ? 'Freezing Rain' : 'Rain';
+    if (code >= 71 && code <= 77) return 'Snow';
+    if (code >= 80 && code <= 82) return 'Rain Showers';
+    if (code === 85 || code === 86) return 'Snow Showers';
+    if (code === 95) return 'Thunderstorm';
+    if (code === 96 || code === 99) return 'Severe Thunderstorm / Hail';
+    return 'Fair';
+  }
+
+  function degToCompass(deg: number): string {
+    const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+    return dirs[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+  }
+
+  // Batch 5x4 live wind & weather grid across visible map bounds (Open-Meteo, free, global)
+  app.get('/api/v1/weather/wind-grid', async (req, res) => {
+    const south = Math.max(-80, Math.min(80, Number(req.query.south)));
+    const north = Math.max(-80, Math.min(80, Number(req.query.north)));
+    const west = Math.max(-180, Math.min(180, Number(req.query.west)));
+    const east = Math.max(-180, Math.min(180, Number(req.query.east)));
+    if (![south, north, west, east].every(Number.isFinite) || north <= south || east <= west) {
+      res.status(400).json({ error: 'Valid south, west, north, east bounds required.' });
+      return;
+    }
+
+    const cacheKey = `${south.toFixed(1)},${west.toFixed(1)},${north.toFixed(1)},${east.toFixed(1)}`;
+    const cached = weatherGridCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+
+    const rows = 4;
+    const cols = 5;
+    const lats: string[] = [];
+    const lngs: string[] = [];
+    for (let r = 0; r < rows; r++) {
+      const lat = south + ((north - south) * r) / (rows - 1);
+      for (let c = 0; c < cols; c++) {
+        const lng = west + ((east - west) * c) / (cols - 1);
+        lats.push(lat.toFixed(3));
+        lngs.push(lng.toFixed(3));
+      }
+    }
+
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${lats.join(',')}&longitude=${lngs.join(',')}` +
+      `&current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,weather_code,surface_pressure,cloud_cover` +
+      `&wind_speed_unit=kmh&timezone=UTC`;
+
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.status(502).json({ error: 'Weather wind grid temporarily unavailable.' });
+        return;
+      }
+      const raw = (await r.json()) as
+        | {
+            latitude: number;
+            longitude: number;
+            current?: {
+              temperature_2m?: number;
+              wind_speed_10m?: number;
+              wind_direction_10m?: number;
+              wind_gusts_10m?: number;
+              precipitation?: number;
+              weather_code?: number;
+              surface_pressure?: number;
+              cloud_cover?: number;
+              time?: string;
+            };
+          }[]
+        | { current?: Record<string, number> };
+
+      const list = Array.isArray(raw) ? raw : [];
+      const points = list.map((item, idx) => {
+        const cur = item.current || {};
+        const speedKmh = Number(cur.wind_speed_10m ?? 0);
+        const dirFromDeg = Number(cur.wind_direction_10m ?? 0);
+        // Meteorological wind_direction is where wind comes FROM; flow vector points TO (dir + 180)
+        const flowRad = ((dirFromDeg + 180) * Math.PI) / 180;
+        const u = speedKmh * Math.sin(flowRad); // east component (km/h)
+        const v = speedKmh * Math.cos(flowRad); // north component (km/h)
+        return {
+          lat: Number(lats[idx]),
+          lng: Number(lngs[idx]),
+          u: Number(u.toFixed(2)),
+          v: Number(v.toFixed(2)),
+          speedKmh: Number(speedKmh.toFixed(1)),
+          gustsKmh: Number((cur.wind_gusts_10m ?? speedKmh).toFixed(1)),
+          dirDeg: Math.round(dirFromDeg),
+          compass: degToCompass(dirFromDeg),
+          tempC: Number((cur.temperature_2m ?? 0).toFixed(1)),
+          precipMm: Number((cur.precipitation ?? 0).toFixed(2)),
+          pressureHpa: Math.round(cur.surface_pressure ?? 1013),
+          cloudPct: Math.round(cur.cloud_cover ?? 0),
+          condition: wmoWeatherLabel(Number(cur.weather_code ?? 0)),
+        };
+      });
+
+      const payload = {
+        rows,
+        cols,
+        bounds: { south, west, north, east },
+        points,
+        updatedAt: new Date().toISOString(),
+      };
+      if (weatherGridCache.size > 120) weatherGridCache.clear();
+      weatherGridCache.set(cacheKey, { ts: Date.now(), data: payload });
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Failed to load live wind grid.' });
+    }
+  });
+
+  // Live point weather inspector (hover / tap)
+  app.get('/api/v1/weather/point', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng required.' });
+      return;
+    }
+    const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const cached = weatherPointCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}` +
+      `&current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,weather_code,surface_pressure,cloud_cover` +
+      `&wind_speed_unit=kmh&timezone=UTC`;
+
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.json({ available: false });
+        return;
+      }
+      const json = (await r.json()) as {
+        current?: {
+          temperature_2m?: number;
+          wind_speed_10m?: number;
+          wind_direction_10m?: number;
+          wind_gusts_10m?: number;
+          precipitation?: number;
+          weather_code?: number;
+          surface_pressure?: number;
+          cloud_cover?: number;
+        };
+      };
+      const cur = json.current;
+      if (!cur) {
+        res.json({ available: false });
+        return;
+      }
+      const speedKmh = Number((cur.wind_speed_10m ?? 0).toFixed(1));
+      const speedKt = Number((speedKmh * 0.539957).toFixed(1));
+      const gustsKmh = Number((cur.wind_gusts_10m ?? speedKmh).toFixed(1));
+      const dirDeg = Math.round(cur.wind_direction_10m ?? 0);
+      const tempC = Number((cur.temperature_2m ?? 0).toFixed(1));
+      const tempF = Number(((tempC * 9) / 5 + 32).toFixed(1));
+      const payload = {
+        available: true,
+        lat,
+        lng,
+        tempC,
+        tempF,
+        speedKmh,
+        speedKt,
+        gustsKmh,
+        dirDeg,
+        compass: degToCompass(dirDeg),
+        precipMm: Number((cur.precipitation ?? 0).toFixed(2)),
+        pressureHpa: Math.round(cur.surface_pressure ?? 1013),
+        cloudPct: Math.round(cur.cloud_cover ?? 0),
+        condition: wmoWeatherLabel(Number(cur.weather_code ?? 0)),
+      };
+      if (weatherPointCache.size > 400) weatherPointCache.clear();
+      weatherPointCache.set(cacheKey, { ts: Date.now(), data: payload });
+      res.json(payload);
+    } catch {
+      res.json({ available: false });
+    }
+  });
+
+  // Global RainViewer Live Radar Metadata (returns latest live radar tile URL)
+  app.get('/api/v1/weather/radar-meta', async (_req, res) => {
+    if (radarMetaCache && Date.now() - radarMetaCache.ts < 5 * 60 * 1000) {
+      res.json(radarMetaCache.data);
+      return;
+    }
+    try {
+      const r = await fetch('https://api.rainviewer.com/public/weather-maps.json');
+      if (!r.ok) {
+        res.status(502).json({ error: 'Radar metadata unavailable.' });
+        return;
+      }
+      const json = (await r.json()) as {
+        host?: string;
+        radar?: { past?: { path: string; time: number }[] };
+      };
+      const past = json.radar?.past || [];
+      const latest = past[past.length - 1];
+      const host = json.host || 'https://tilecache.rainviewer.com';
+      const tileUrl = latest ? `${host}${latest.path}/256/{z}/{x}/{y}/6/1_1.png` : null;
+      const payload = {
+        tileUrl,
+        time: latest?.time ? new Date(latest.time * 1000).toISOString() : null,
+      };
+      radarMetaCache = { ts: Date.now(), data: payload };
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Failed to load radar metadata.' });
+    }
+  });
+
+  // Active Severe Storm & Weather Warnings GeoJSON (NOAA/NWS)
+  app.get('/api/v1/weather/alerts', async (_req, res) => {
+    if (stormAlertsCache && Date.now() - stormAlertsCache.ts < 5 * 60 * 1000) {
+      res.json(stormAlertsCache.data);
+      return;
+    }
+    try {
+      const r = await fetch(
+        'https://api.weather.gov/alerts/active?status=actual&message_type=alert',
+        { headers: { 'User-Agent': 'MyGeoCenter/1.0 (geospatial weather viewer)' } }
+      );
+      if (!r.ok) {
+        res.json({ type: 'FeatureCollection', features: [], count: 0 });
+        return;
+      }
+      const raw = (await r.json()) as {
+        features?: {
+          geometry?: { type: string; coordinates: unknown } | null;
+          properties?: {
+            event?: string;
+            severity?: string;
+            urgency?: string;
+            headline?: string;
+            areaDesc?: string;
+            expires?: string;
+            description?: string;
+          };
+        }[];
+      };
+      const features = (raw.features || [])
+        .filter((f) => f.geometry && (f.geometry.type === 'Polygon' || f.geometry.type === 'MultiPolygon'))
+        .slice(0, 120)
+        .map((f) => ({
+          type: 'Feature',
+          geometry: f.geometry,
+          properties: {
+            Event: f.properties?.event || 'Weather Alert',
+            Severity: f.properties?.severity || 'Moderate',
+            Urgency: f.properties?.urgency || '',
+            Headline: f.properties?.headline || '',
+            Area: f.properties?.areaDesc || '',
+            Expires: f.properties?.expires || '',
+          },
+        }));
+      const payload = {
+        type: 'FeatureCollection',
+        features,
+        count: features.length,
+        updatedAt: new Date().toISOString(),
+      };
+      stormAlertsCache = { ts: Date.now(), data: payload };
+      res.json(payload);
+    } catch {
+      res.json({ type: 'FeatureCollection', features: [], count: 0 });
+    }
+  });
+
   app.get('/api/v1/land/search', async (req, res) => {
     try {
       const lsdQuery = String(req.query.lsd || '').trim();

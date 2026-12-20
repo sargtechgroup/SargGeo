@@ -35,6 +35,9 @@ import {
   Waves,
   SlidersHorizontal,
   LayoutGrid,
+  Wind,
+  CloudRain,
+  CloudLightning,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -74,6 +77,7 @@ import {
   formatPipelineDistance,
 } from '../engine/elevation.ts';
 import { ElevationProfileModal } from './ElevationProfileModal.tsx';
+import { WindFlowCanvas } from './WindFlowCanvas.tsx';
 
 export interface ElevationFocusPoint {
   lat: number;
@@ -680,6 +684,25 @@ export function MapViewer({
   const [shipsAutoRefresh, setShipsAutoRefresh] = useState(false);
   const [shipsLastUpdated, setShipsLastUpdated] = useState<string | null>(null);
   const [landBusy, setLandBusy] = useState(false);
+  // Compressed Live Weather & Wind controls (Windy-style)
+  const [weatherOn, setWeatherOn] = useState(false);
+  const [weatherWind, setWeatherWind] = useState(true);
+  const [weatherRadar, setWeatherRadar] = useState(true);
+  const [weatherAlerts, setWeatherAlerts] = useState(false);
+  const [weatherAlertsBusy, setWeatherAlertsBusy] = useState(false);
+  const [weatherHover, setWeatherHover] = useState<{
+    available: boolean;
+    tempC?: number;
+    tempF?: number;
+    speedKmh?: number;
+    speedKt?: number;
+    gustsKmh?: number;
+    dirDeg?: number;
+    compass?: string;
+    precipMm?: number;
+    pressureHpa?: number;
+    condition?: string;
+  } | null>(null);
   const [snowHover, setSnowHover] = useState<{
     loading: boolean;
     available: boolean;
@@ -718,6 +741,95 @@ export function MapViewer({
     });
     if (hex && !overlays.some((o) => o.id === preset.id)) {
       setOverlays((prev) => [...prev, preset]);
+    }
+  };
+
+  // Compressed Live Weather & Wind handlers
+  const enableRadarOverlay = async () => {
+    try {
+      const resp = await fetch('/api/v1/weather/radar-meta');
+      const data = resp.ok ? ((await resp.json()) as { tileUrl?: string | null }) : {};
+      const radarUrl =
+        data.tileUrl ||
+        'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png';
+      const radarLayer: MapOverlayLayer = {
+        id: 'preset-weather-radar',
+        name: 'Live Storm & Rain Radar',
+        kind: 'xyz',
+        url: radarUrl,
+        opacity: 0.65,
+        visible: true,
+      };
+      setOverlays((prev) => [...prev.filter((o) => o.id !== 'preset-weather-radar'), radarLayer]);
+    } catch {
+      const fallback: MapOverlayLayer = {
+        id: 'preset-weather-radar',
+        name: 'Live Storm & Rain Radar',
+        kind: 'xyz',
+        url: 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png',
+        opacity: 0.65,
+        visible: true,
+      };
+      setOverlays((prev) => [...prev.filter((o) => o.id !== 'preset-weather-radar'), fallback]);
+    }
+  };
+
+  const toggleStormAlertsLayer = async (turnOn: boolean) => {
+    const alertId = 'live-storm-alerts';
+    if (!turnOn) {
+      setWeatherAlerts(false);
+      setDatasets((prev) => prev.filter((d) => d.id !== alertId));
+      return;
+    }
+    setWeatherAlerts(true);
+    setWeatherAlertsBusy(true);
+    try {
+      const resp = await fetch('/api/v1/weather/alerts');
+      const data = await resp.json();
+      if (!data.features?.length) {
+        notify('No active severe storm warning polygons right now.');
+        setWeatherAlerts(false);
+        return;
+      }
+      const ds: ParsedDataset = {
+        id: alertId,
+        name: `Active Storm Alerts (${data.count})`,
+        sourceFormat: 'NWS Storm Alerts',
+        dataType: 'vector',
+        detectedCrs: 'EPSG:4326',
+        geojson: { type: 'FeatureCollection', features: data.features },
+        featureCount: data.features.length,
+        geometryTypes: ['Polygon'],
+        columns: ['Event', 'Severity', 'Urgency', 'Headline', 'Area', 'Expires'],
+        bbox: computeBbox({ type: 'FeatureCollection', features: data.features }),
+        warnings: [],
+      };
+      skipNextAutoFitRef.current = true;
+      setDatasets((prev) => [...prev.filter((d) => d.id !== alertId), ds]);
+      setLayerStyles((prev) => ({
+        ...prev,
+        [alertId]: { color: '#ef4444', weight: 2.5, pointIcon: 'pin' },
+      }));
+      notify(`Loaded ${data.count} active severe storm warnings.`);
+    } catch {
+      notify('Could not load storm alerts right now.');
+      setWeatherAlerts(false);
+    } finally {
+      setWeatherAlertsBusy(false);
+    }
+  };
+
+  const handleToggleWeatherMaster = async (nextOn: boolean) => {
+    setWeatherOn(nextOn);
+    if (nextOn) {
+      if (weatherRadar) await enableRadarOverlay();
+      notify('Live Weather & Wind enabled — hover or tap anywhere for wind & temp.');
+    } else {
+      setOverlays((prev) => prev.filter((o) => o.id !== 'preset-weather-radar'));
+      setDatasets((prev) => prev.filter((d) => d.id !== 'live-storm-alerts'));
+      setWeatherAlerts(false);
+      setWeatherHover(null);
+      notify('Live Weather & Wind turned off.');
     }
   };
 
@@ -1127,6 +1239,56 @@ export function MapViewer({
       map.off('mouseout', onOut);
     };
   }, [hasSnowOverlay, mapReady]);
+
+  // Live Windy-style Weather Inspector on hover / tap when Weather is ON
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !weatherOn) {
+      setWeatherHover(null);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const queryPoint = (lat: number, lng: number, immediate = false) => {
+      if (timer) clearTimeout(timer);
+      const run = async () => {
+        if (controller) controller.abort();
+        controller = new AbortController();
+        try {
+          const resp = await fetch(
+            `/api/v1/weather/point?lat=${lat.toFixed(4)}&lng=${lng.toFixed(4)}`,
+            { signal: controller.signal }
+          );
+          if (!resp.ok) return;
+          const data = await resp.json();
+          if (data?.available) setWeatherHover(data);
+        } catch {
+          // aborted
+        }
+      };
+      if (immediate) run();
+      else timer = setTimeout(run, 260);
+    };
+
+    // Immediately populate for map center so user sees live wind/temp right away
+    const c = map.getCenter();
+    queryPoint(c.lat, c.lng, true);
+
+    const onMove = (e: L.LeafletMouseEvent) => queryPoint(e.latlng.lat, e.latlng.lng, false);
+    const onClick = (e: L.LeafletMouseEvent) => queryPoint(e.latlng.lat, e.latlng.lng, true);
+
+    map.on('mousemove', onMove);
+    map.on('click', onClick);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (controller) controller.abort();
+      map.off('mousemove', onMove);
+      map.off('click', onClick);
+    };
+  }, [weatherOn, mapReady]);
 
   // Map click handler for Measure & Draw tools
   useEffect(() => {
@@ -2400,6 +2562,7 @@ export function MapViewer({
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
         <div className="flex-1 min-h-0 relative">
           <div ref={mapElRef} className="w-full h-full" />
+          <WindFlowCanvas map={mapRef.current} enabled={weatherOn && weatherWind && mapReady} />
 
           {/* Floating Top-Center LSD / GPS Quick-Bar */}
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[400] flex flex-col items-center gap-1 w-[92%] max-w-md pointer-events-auto">
@@ -3105,11 +3268,32 @@ export function MapViewer({
             </div>
           )}
 
-          {/* Bottom-Left Live Coordinates & Snow Depth HUD */}
-          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none">
+          {/* Bottom-Left Live Coordinates, Weather & Snow Depth HUD */}
+          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-1.5rem)]">
             <div className="px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px]">
               {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
             </div>
+            {weatherOn && (
+              <div className="pointer-events-auto px-2.5 py-1 rounded-lg bg-slate-900/90 backdrop-blur-xs text-white text-[10px] sm:text-[11px] border border-cyan-400/50 flex items-center gap-2 shadow-md">
+                <Wind className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                {weatherHover?.available ? (
+                  <span className="font-mono">
+                    {weatherHover.speedKmh} km/h {weatherHover.compass}
+                    {weatherHover.gustsKmh ? ` (G ${weatherHover.gustsKmh})` : ''} · {weatherHover.tempC}°C · {weatherHover.condition}
+                  </span>
+                ) : (
+                  <span className="font-mono text-cyan-200">Loading live wind...</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleToggleWeatherMaster(false)}
+                  className="ml-0.5 px-1.5 py-0.5 rounded bg-white/15 hover:bg-rose-500 text-[10px] font-bold transition"
+                  title="Turn Weather Off"
+                >
+                  Off
+                </button>
+              </div>
+            )}
             {hasSnowOverlay && snowHover && (
               <div className="px-2.5 py-1 rounded-lg bg-sky-900/90 backdrop-blur-xs text-sky-100 font-mono text-[10px] sm:text-[11px] border border-sky-400/40 flex items-center gap-1.5">
                 <span>❄</span>
@@ -3777,6 +3961,110 @@ export function MapViewer({
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
               {menuSection === 'tools' && (
                 <>
+                  {/* Compressed Live Weather & Wind On/Off Strip */}
+                  <div
+                    className={`rounded-2xl border transition ${
+                      weatherOn
+                        ? 'bg-cyan-50/80 border-cyan-300 p-3 space-y-2.5'
+                        : 'bg-slate-50 border-slate-200 px-3.5 py-2.5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                            weatherOn ? 'bg-cyan-600 text-white' : 'bg-white border border-slate-200 text-cyan-700'
+                          }`}
+                        >
+                          <Wind className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-extrabold text-slate-900 leading-tight">
+                            Live Weather &amp; Wind (Windy Mode)
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {weatherOn
+                              ? 'Flowing wind, storm radar, alerts & hover temp active'
+                              : 'Wind streamlines, storm radar, warnings & snow · Free'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleWeatherMaster(!weatherOn)}
+                        className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold transition shrink-0 ${
+                          weatherOn
+                            ? 'bg-cyan-600 text-white shadow-xs'
+                            : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                        }`}
+                      >
+                        {weatherOn ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+
+                    {weatherOn && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setWeatherWind((v) => !v)}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                            weatherWind
+                              ? 'bg-cyan-600 border-cyan-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          <Wind className="w-3.5 h-3.5" />
+                          Wind Flow
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = !weatherRadar;
+                            setWeatherRadar(next);
+                            if (next) await enableRadarOverlay();
+                            else setOverlays((prev) => prev.filter((o) => o.id !== 'preset-weather-radar'));
+                          }}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                            weatherRadar
+                              ? 'bg-sky-600 border-sky-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          <CloudRain className="w-3.5 h-3.5" />
+                          Storm Radar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={weatherAlertsBusy}
+                          onClick={() => toggleStormAlertsLayer(!weatherAlerts)}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition disabled:opacity-50 ${
+                            weatherAlerts
+                              ? 'bg-rose-600 border-rose-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          <CloudLightning className="w-3.5 h-3.5" />
+                          {weatherAlertsBusy ? 'Loading...' : 'Storm Alerts'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const snowPreset = quickOverlays.find((o) => o.id === 'preset-eccc-snow');
+                            if (snowPreset) handleToggleQuickOverlay(snowPreset);
+                          }}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                            overlays.some((o) => o.id === 'preset-eccc-snow')
+                              ? 'bg-indigo-600 border-indigo-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          <span>❄</span>
+                          Snow Depth
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                     {/* Add Data */}
                     <button
