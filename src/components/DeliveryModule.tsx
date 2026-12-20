@@ -519,7 +519,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
       </div>
 
       {/* Active Plan Status Strip — always clearly shows what plan is currently active */}
-      {user && (
+      {user && !loading && (
         <div
           className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs ${
             subscription
@@ -587,7 +587,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
       )}
 
       {/* Pricing & Company Subscription Configurator (shown when not yet subscribed OR when user clicks Pricing) */}
-      {(!hasAccess || showPricingSetup) && (
+      {!loading && (!hasAccess || showPricingSetup) && (
         <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-sm space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>

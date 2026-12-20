@@ -4756,14 +4756,17 @@ export function createApiApp() {
 
       // Fetch online/team users eligible for live dispatch (module members + connected accounts + same company)
       const teamRes = await pool.query(
-        `SELECT DISTINCT
+        `SELECT
             u.id AS user_id,
             u.uuid,
             u.display_name,
             u.email,
             u.organization,
             u.last_seen_at,
-            COALESCE(m.role, CASE WHEN u.id = $1 THEN 'owner' ELSE 'driver' END) AS module_role,
+            COALESCE(
+              (SELECT m.role FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1),
+              CASE WHEN u.id = $1 THEN 'owner' ELSE 'driver' END
+            ) AS module_role,
             t.is_live,
             t.lat,
             t.lng,
@@ -4772,12 +4775,13 @@ export function createApiApp() {
             COALESCE(t.compass, '') AS compass,
             COALESCE(t.updated_at, u.last_seen_at, u.updated_at) AS updated_at
          FROM users u
-         LEFT JOIN company_module_members m ON m.user_id = u.id AND ($2::bigint IS NOT NULL AND m.subscription_id = $2::bigint)
          LEFT JOIN live_field_tracks t ON t.user_id = u.id
          WHERE u.is_active = TRUE
            AND (
              u.id = $1
-             OR m.user_id IS NOT NULL
+             OR ($2::bigint IS NOT NULL AND EXISTS (
+               SELECT 1 FROM company_module_members m WHERE m.user_id = u.id AND m.subscription_id = $2::bigint
+             ))
              OR ($3 <> '' AND LOWER(TRIM(COALESCE(u.organization, ''))) = LOWER($3))
              OR EXISTS (
                SELECT 1 FROM account_connections c
