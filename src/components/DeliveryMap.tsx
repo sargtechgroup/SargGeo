@@ -63,9 +63,18 @@ interface DeliveryJob {
   invoiceTotal: number;
 }
 
+export interface DeliveryMapFocusPoint {
+  lat: number;
+  lng: number;
+  label: string;
+  lsd?: string;
+  ts?: number;
+}
+
 interface DeliveryMapProps {
   user: GeoCenterUser | null;
   onOpenAuth: () => void;
+  focusPoint?: DeliveryMapFocusPoint | null;
 }
 
 interface ResolvedLocation {
@@ -75,11 +84,12 @@ interface ResolvedLocation {
   lsd: string;
 }
 
-export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
+export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layersRef = useRef<L.FeatureGroup | null>(null);
   const draftRef = useRef<L.FeatureGroup | null>(null);
+  const focusRef = useRef<L.FeatureGroup | null>(null);
 
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
@@ -229,6 +239,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
 
     layersRef.current = L.featureGroup().addTo(map);
     draftRef.current = L.featureGroup().addTo(map);
+    focusRef.current = L.featureGroup().addTo(map);
     mapRef.current = map;
 
     map.on('click', (e: L.LeafletMouseEvent) => {
@@ -260,6 +271,35 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Fly to focused driver or delivery location when clicked from Delivery Board / Portal
+  useEffect(() => {
+    const map = mapRef.current;
+    const fg = focusRef.current;
+    if (!map || !fg || !focusPoint) return;
+    fg.clearLayers();
+    L.circleMarker([focusPoint.lat, focusPoint.lng], {
+      radius: 20,
+      color: '#0284c7',
+      weight: 2,
+      fillColor: '#0ea5e9',
+      fillOpacity: 0.2,
+      interactive: false,
+    }).addTo(fg);
+    const marker = L.circleMarker([focusPoint.lat, focusPoint.lng], {
+      radius: 8,
+      color: '#ffffff',
+      weight: 3,
+      fillColor: '#0284c7',
+      fillOpacity: 1,
+    })
+      .bindPopup(
+        `<b>${focusPoint.label}</b>${focusPoint.lsd ? `<br/><span style="font-family:monospace">${focusPoint.lsd}</span>` : ''}<br/><span style="font-family:monospace;font-size:11px">${focusPoint.lat.toFixed(5)}, ${focusPoint.lng.toFixed(5)}</span>`
+      )
+      .addTo(fg);
+    map.setView([focusPoint.lat, focusPoint.lng], 14, { animate: true });
+    marker.openPopup();
+  }, [focusPoint?.lat, focusPoint?.lng, focusPoint?.label, focusPoint?.ts]);
 
   // Render Drivers & Active Deliveries onto Map
   useEffect(() => {
@@ -795,9 +835,29 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                 {m.lat !== null && m.lng !== null && (
                   <button
                     type="button"
-                    onClick={() => mapRef.current?.setView([m.lat!, m.lng!], 14, { animate: true })}
+                    onClick={() => {
+                      const map = mapRef.current;
+                      const fg = focusRef.current;
+                      if (map && fg) {
+                        fg.clearLayers();
+                        const mk = L.circleMarker([m.lat!, m.lng!], {
+                          radius: 16,
+                          color: '#10b981',
+                          weight: 2.5,
+                          fillColor: '#10b981',
+                          fillOpacity: 0.2,
+                        })
+                          .bindPopup(
+                            `<b>${m.displayName}</b> (${m.role})<br/>${m.isOnline ? `${m.speedKmh} km/h • ONLINE` : 'Offline'}${m.lsd ? `<br/><span style="font-family:monospace">${m.lsd}</span>` : ''}`
+                          )
+                          .addTo(fg);
+                        map.setView([m.lat!, m.lng!], 15, { animate: true });
+                        mk.openPopup();
+                      }
+                      flash(`Centered Delivery Map on ${m.displayName}`);
+                    }}
                     className="p-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-slate-700"
-                    title="Locate driver on map"
+                    title="Locate driver on Delivery Map"
                   >
                     <Crosshair className="w-3.5 h-3.5" />
                   </button>

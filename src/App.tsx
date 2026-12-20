@@ -57,7 +57,7 @@ import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
 import { ConnectHub } from './components/ConnectHub.tsx';
 import { DeliveryModule } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
-import { DeliveryMap } from './components/DeliveryMap.tsx';
+import { DeliveryMap, type DeliveryMapFocusPoint } from './components/DeliveryMap.tsx';
 import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
@@ -136,6 +136,7 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [pendingProject, setPendingProject] = useState<SavedMapProject | null>(null);
   const [pendingElevationFocus, setPendingElevationFocus] = useState<ElevationFocusPoint | null>(null);
+  const [deliveryMapFocus, setDeliveryMapFocus] = useState<DeliveryMapFocusPoint | null>(null);
   const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const [cookieSettingsOpen, setCookieSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -1668,6 +1669,7 @@ export default function App() {
           <DeliveryMap
             user={authUser}
             onOpenAuth={() => setAuthModalOpen(true)}
+            focusPoint={deliveryMapFocus}
           />
         )}
         {activeTab === 'delivery' && (
@@ -1676,15 +1678,8 @@ export default function App() {
             onOpenAuth={() => setAuthModalOpen(true)}
             onSubscriptionChange={(active) => setDeliveryActive(active)}
             onLocatePointOnMap={(lat, lng, label, lsd) => {
-              setPendingElevationFocus({
-                lat,
-                lng,
-                elevationM: 0,
-                distanceKm: 0,
-                label,
-                lsd,
-              });
-              setActiveTab('map');
+              setDeliveryMapFocus({ lat, lng, label, lsd, ts: Date.now() });
+              setActiveTab('delivery_map');
             }}
           />
         )}
@@ -1694,15 +1689,8 @@ export default function App() {
             initialSubView={activeTab === 'delivery_form' ? 'form' : 'history'}
             onOpenAuth={() => setAuthModalOpen(true)}
             onLocatePointOnMap={(lat, lng, label, lsd) => {
-              setPendingElevationFocus({
-                lat,
-                lng,
-                elevationM: 0,
-                distanceKm: 0,
-                label,
-                lsd,
-              });
-              setActiveTab('map');
+              setDeliveryMapFocus({ lat, lng, label, lsd, ts: Date.now() });
+              setActiveTab('delivery_map');
             }}
           />
         )}
@@ -2394,8 +2382,17 @@ export default function App() {
       {/* Global Phone / PWA Incoming Pickup Assignment Alert Popup */}
       <PickupAssignmentPopup
         user={authUser}
-        onAcceptPickup={() => {
+        onAcceptPickup={(job) => {
           setDeliveryActive(true);
+          if (job.pickupLat !== null && job.pickupLng !== null) {
+            setDeliveryMapFocus({
+              lat: job.pickupLat,
+              lng: job.pickupLng,
+              label: `Pickup (${job.invoiceNumber}): ${job.customerName}`,
+              lsd: job.pickupLsd,
+              ts: Date.now(),
+            });
+          }
           selectTab('delivery_map');
         }}
       />
