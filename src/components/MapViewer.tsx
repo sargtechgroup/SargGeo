@@ -1208,9 +1208,16 @@ export function MapViewer({
     }
     if (features.length === 0) return null;
     const fc = { type: 'FeatureCollection' as const, features };
+    const firstPinName = gpsNotes[0]?.note?.trim();
+    const gpsLayerName =
+      gpsPoints.length < 2 && gpsNotes.length === 1 && firstPinName
+        ? firstPinName
+        : gpsPoints.length < 2 && gpsNotes.length > 1 && firstPinName
+        ? `${firstPinName} (+${gpsNotes.length - 1} more)`
+        : `Field Track & Pins (${features.length})`;
     return {
       id: `gps-track-${Date.now()}`,
-      name: `Field Track & Pins (${features.length})`,
+      name: gpsLayerName,
       sourceFormat: 'GPS Field Track',
       dataType: 'vector',
       detectedCrs: 'EPSG:4326',
@@ -2744,9 +2751,20 @@ export function MapViewer({
   const handleCommitDrawnToLayer = () => {
     if (drawnFeatures.length === 0) return;
     const fc = { type: 'FeatureCollection' as const, features: drawnFeatures };
+    const names = drawnFeatures
+      .map((f) => String(f.properties?.name || f.properties?.Name || '').trim())
+      .filter(Boolean);
+    const layerName =
+      names.length === 1
+        ? names[0]
+        : names.length === 2
+        ? `${names[0]}, ${names[1]}`
+        : names.length > 2
+        ? `${names[0]} (+${names.length - 1} more)`
+        : `Map Sketch (${drawnFeatures.length})`;
     const newLayer: ParsedDataset = {
       id: `drawn-${Date.now()}`,
-      name: `Map Sketch (${drawnFeatures.length})`,
+      name: layerName,
       sourceFormat: 'GeoJSON Sketch',
       dataType: 'vector',
       detectedCrs: 'EPSG:4326',
@@ -2762,7 +2780,7 @@ export function MapViewer({
     setDraftPts([]);
     setDrawTool('none');
     setSelectedTableId(newLayer.id);
-    notify('Saved sketch as an active map layer!');
+    notify(`Saved "${layerName}" as an active map layer!`);
   };
 
   const handleExportVisible = async (formatId: string) => {
