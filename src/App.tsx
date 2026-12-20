@@ -601,6 +601,18 @@ export default function App() {
             onExternalElevationFocused={() => setPendingElevationFocus(null)}
             externalMenuOpen={mapMenuOpen}
             onExternalMenuOpenChange={setMapMenuOpen}
+            defaultMapCenter={
+              authUser?.defaultMapLat !== null &&
+              authUser?.defaultMapLat !== undefined &&
+              authUser?.defaultMapLng !== null &&
+              authUser?.defaultMapLng !== undefined
+                ? {
+                    lat: authUser.defaultMapLat,
+                    lng: authUser.defaultMapLng,
+                    zoom: authUser.defaultMapZoom || 10,
+                  }
+                : null
+            }
             onOpenAppMenu={() => {
               setMapMenuOpen(false);
               setMobileMenuOpen(true);

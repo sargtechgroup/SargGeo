@@ -10,6 +10,8 @@ import {
   CheckCircle2,
   AlertCircle,
   KeyRound,
+  MapPin,
+  Crosshair,
 } from 'lucide-react';
 import type { GeoCenterUser } from './AuthModal.tsx';
 import { CrsPicker } from './CrsPicker.tsx';
@@ -33,6 +35,20 @@ const ROLE_OPTIONS = [
   'Other',
 ];
 
+const MAP_CENTER_PRESETS = [
+  { label: 'Edmonton, AB', lat: 53.5461, lng: -113.4938, zoom: 10 },
+  { label: 'Calgary, AB', lat: 51.0447, lng: -114.0719, zoom: 10 },
+  { label: 'Red Deer, AB', lat: 52.2681, lng: -113.8112, zoom: 11 },
+  { label: 'Fort McMurray, AB', lat: 56.7267, lng: -111.379, zoom: 10 },
+  { label: 'Regina, SK', lat: 50.4452, lng: -104.6189, zoom: 10 },
+  { label: 'Vancouver, BC', lat: 49.2827, lng: -123.1207, zoom: 10 },
+  { label: 'Winnipeg, MB', lat: 49.8951, lng: -97.1384, zoom: 10 },
+  { label: 'Toronto, ON', lat: 43.6532, lng: -79.3832, zoom: 10 },
+  { label: 'Houston, TX', lat: 29.7604, lng: -95.3698, zoom: 10 },
+];
+
+export const DEFAULT_MAP_CENTER_KEY = 'my_geocenter_default_map_center_v1';
+
 export function ProfileModal({
   user,
   isOnboarding = false,
@@ -49,6 +65,22 @@ export function ProfileModal({
   const [phone, setPhone] = useState(user.phone || '');
   const [defaultCrs, setDefaultCrs] = useState(user.defaultCrs || 'EPSG:4326');
   const [bio, setBio] = useState(user.bio || '');
+  const [defaultMapLat, setDefaultMapLat] = useState<string>(
+    user.defaultMapLat !== null && user.defaultMapLat !== undefined
+      ? String(user.defaultMapLat)
+      : ''
+  );
+  const [defaultMapLng, setDefaultMapLng] = useState<string>(
+    user.defaultMapLng !== null && user.defaultMapLng !== undefined
+      ? String(user.defaultMapLng)
+      : ''
+  );
+  const [defaultMapZoom, setDefaultMapZoom] = useState<number>(
+    user.defaultMapZoom !== null && user.defaultMapZoom !== undefined
+      ? user.defaultMapZoom
+      : 10
+  );
+  const [locatingGps, setLocatingGps] = useState(false);
 
   // Password change fields
   const [currentPassword, setCurrentPassword] = useState('');
@@ -76,12 +108,36 @@ export function ProfileModal({
           phone,
           defaultCrs,
           bio,
+          defaultMapLat: defaultMapLat.trim() === '' ? null : Number(defaultMapLat),
+          defaultMapLng: defaultMapLng.trim() === '' ? null : Number(defaultMapLng),
+          defaultMapZoom: defaultMapLat.trim() === '' || defaultMapLng.trim() === '' ? null : defaultMapZoom,
         }),
       });
       const data = await resp.json();
       if (!resp.ok) {
         setError(data.error || 'Could not save profile.');
         return;
+      }
+      try {
+        if (
+          data.user?.defaultMapLat !== null &&
+          data.user?.defaultMapLat !== undefined &&
+          data.user?.defaultMapLng !== null &&
+          data.user?.defaultMapLng !== undefined
+        ) {
+          localStorage.setItem(
+            DEFAULT_MAP_CENTER_KEY,
+            JSON.stringify({
+              lat: data.user.defaultMapLat,
+              lng: data.user.defaultMapLng,
+              zoom: data.user.defaultMapZoom || 10,
+            })
+          );
+        } else {
+          localStorage.removeItem(DEFAULT_MAP_CENTER_KEY);
+        }
+      } catch {
+        // ignore
       }
       onUpdated(data.user);
       setMessage('Profile saved!');
@@ -303,6 +359,104 @@ export function ProfileModal({
                 value={defaultCrs}
                 onChange={setDefaultCrs}
               />
+
+              {/* Default Home Map Center & Zoom */}
+              <div className="rounded-2xl border border-sky-200 bg-sky-50/50 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-sky-600" />
+                    Default Map Center &amp; Zoom
+                  </div>
+                  <button
+                    type="button"
+                    disabled={locatingGps}
+                    onClick={() => {
+                      if (!('geolocation' in navigator)) {
+                        setError('GPS is not supported in this browser.');
+                        return;
+                      }
+                      setLocatingGps(true);
+                      navigator.geolocation.getCurrentPosition(
+                        (pos) => {
+                          setDefaultMapLat(pos.coords.latitude.toFixed(5));
+                          setDefaultMapLng(pos.coords.longitude.toFixed(5));
+                          setDefaultMapZoom(11);
+                          setLocatingGps(false);
+                        },
+                        (err) => {
+                          setError(`Could not read GPS: ${err.message}`);
+                          setLocatingGps(false);
+                        },
+                        { enableHighAccuracy: true, timeout: 10000 }
+                      );
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center gap-1 transition disabled:opacity-50"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    {locatingGps ? 'Locating...' : 'Use My GPS'}
+                  </button>
+                </div>
+
+                {/* Quick City Presets */}
+                <div className="flex flex-wrap gap-1.5">
+                  {MAP_CENTER_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setDefaultMapLat(String(p.lat));
+                        setDefaultMapLng(String(p.lng));
+                        setDefaultMapZoom(p.zoom);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-white hover:bg-sky-100 border border-sky-200/80 text-[10px] font-semibold text-slate-700 transition"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Latitude
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={defaultMapLat}
+                      onChange={(e) => setDefaultMapLat(e.target.value)}
+                      placeholder="53.5461"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Longitude
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={defaultMapLng}
+                      onChange={(e) => setDefaultMapLng(e.target.value)}
+                      placeholder="-113.4938"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Zoom ({defaultMapZoom})
+                    </label>
+                    <input
+                      type="range"
+                      min={4}
+                      max={16}
+                      value={defaultMapZoom}
+                      onChange={(e) => setDefaultMapZoom(Number(e.target.value))}
+                      className="w-full mt-2"
+                    />
+                  </div>
+                </div>
+              </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">

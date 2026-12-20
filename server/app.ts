@@ -43,6 +43,9 @@ interface AuthUser {
   bio: string;
   profileCompleted: boolean;
   isAdmin: boolean;
+  defaultMapLat?: number | null;
+  defaultMapLng?: number | null;
+  defaultMapZoom?: number | null;
 }
 
 const ADMIN_EMAIL_ALLOWLIST = new Set(
@@ -109,6 +112,18 @@ function mapUserRow(r: any): AuthUser {
     bio: r.bio || '',
     profileCompleted: Boolean(r.profile_completed),
     isAdmin: Boolean(r.is_admin) || ADMIN_EMAIL_ALLOWLIST.has(String(r.email || '').toLowerCase()),
+    defaultMapLat:
+      r.default_map_lat !== null && r.default_map_lat !== undefined
+        ? Number(r.default_map_lat)
+        : null,
+    defaultMapLng:
+      r.default_map_lng !== null && r.default_map_lng !== undefined
+        ? Number(r.default_map_lng)
+        : null,
+    defaultMapZoom:
+      r.default_map_zoom !== null && r.default_map_zoom !== undefined
+        ? Number(r.default_map_zoom)
+        : null,
   };
 }
 
@@ -176,7 +191,8 @@ async function getAuthenticatedUser(req: express.Request): Promise<AuthUser | nu
     const res = await pool.query(
       `SELECT u.id, u.uuid, u.email, u.display_name, u.plan_id, u.credit_balance, u.credits_used_total,
               u.max_credits, u.storage_limit_bytes, u.storage_used_bytes,
-              u.organization, u.role_title, u.country, u.phone, u.default_crs, u.bio, u.profile_completed, u.is_admin
+              u.organization, u.role_title, u.country, u.phone, u.default_crs, u.bio, u.profile_completed, u.is_admin,
+              u.default_map_lat, u.default_map_lng, u.default_map_zoom
        FROM user_sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = $1 AND s.expires_at > NOW() AND u.is_active = TRUE`,
@@ -3145,6 +3161,21 @@ export function createApiApp() {
     const phone = String(req.body?.phone ?? '').trim().slice(0, 40);
     const defaultCrs = String(req.body?.defaultCrs ?? 'EPSG:4326').trim().slice(0, 32);
     const bio = String(req.body?.bio ?? '').trim().slice(0, 400);
+    const rawLat = req.body?.defaultMapLat;
+    const rawLng = req.body?.defaultMapLng;
+    const rawZoom = req.body?.defaultMapZoom;
+    const defaultMapLat =
+      rawLat !== null && rawLat !== undefined && rawLat !== '' && Number.isFinite(Number(rawLat))
+        ? Math.max(-85, Math.min(85, Number(rawLat)))
+        : null;
+    const defaultMapLng =
+      rawLng !== null && rawLng !== undefined && rawLng !== '' && Number.isFinite(Number(rawLng))
+        ? Math.max(-180, Math.min(180, Number(rawLng)))
+        : null;
+    const defaultMapZoom =
+      rawZoom !== null && rawZoom !== undefined && rawZoom !== '' && Number.isFinite(Number(rawZoom))
+        ? Math.max(2, Math.min(18, Math.round(Number(rawZoom))))
+        : null;
 
     if (!displayName) {
       res.status(400).json({ error: 'Display name is required.' });
@@ -3155,11 +3186,25 @@ export function createApiApp() {
       const r = await pool.query(
         `UPDATE users
          SET display_name = $1, organization = $2, role_title = $3, country = $4,
-             phone = $5, default_crs = $6, bio = $7, profile_completed = TRUE
-         WHERE id = $8
+             phone = $5, default_crs = $6, bio = $7, profile_completed = TRUE,
+             default_map_lat = $8, default_map_lng = $9, default_map_zoom = $10
+         WHERE id = $11
          RETURNING id, uuid, email, display_name, plan_id, credit_balance, credits_used_total, max_credits,
-                   storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin`,
-        [displayName, organization, roleTitle, country, phone, defaultCrs, bio, user.id]
+                   storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin,
+                   default_map_lat, default_map_lng, default_map_zoom`,
+        [
+          displayName,
+          organization,
+          roleTitle,
+          country,
+          phone,
+          defaultCrs,
+          bio,
+          defaultMapLat,
+          defaultMapLng,
+          defaultMapZoom,
+          user.id,
+        ]
       );
       res.json({ user: mapUserRow(r.rows[0]) });
     } catch {

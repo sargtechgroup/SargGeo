@@ -20,6 +20,9 @@ export interface GeoCenterUser {
   bio?: string;
   profileCompleted?: boolean;
   isAdmin?: boolean;
+  defaultMapLat?: number | null;
+  defaultMapLng?: number | null;
+  defaultMapZoom?: number | null;
 }
 
 interface AuthModalProps {

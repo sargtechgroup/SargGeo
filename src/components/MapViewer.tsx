@@ -119,6 +119,7 @@ interface MapViewerProps {
   externalMenuOpen?: boolean;
   onExternalMenuOpenChange?: (open: boolean) => void;
   onOpenAppMenu?: () => void;
+  defaultMapCenter?: { lat: number; lng: number; zoom: number } | null;
 }
 
 const BASEMAPS = {
@@ -496,6 +497,7 @@ export function MapViewer({
   externalMenuOpen,
   onExternalMenuOpenChange,
   onOpenAppMenu,
+  defaultMapCenter = null,
 }: MapViewerProps) {
   const { account, spendCredits, openPricing } = useCredits();
   const spendCreditsRef = useRef(spendCredits);
@@ -1584,7 +1586,7 @@ export function MapViewer({
   useEffect(() => {
     if (!mapElRef.current || mapRef.current) return;
 
-    // Check URL query for shared map position
+    // Check URL query for shared map position, then user's Profile Default Map Center
     const params = new URLSearchParams(window.location.search);
     const lat = Number(params.get('lat'));
     const lng = Number(params.get('lng'));
@@ -1592,9 +1594,30 @@ export function MapViewer({
     const bmParam = params.get('bm') as BasemapKey | null;
     if (bmParam && bmParam in BASEMAPS) setBasemap(bmParam);
 
+    let fallbackCenter: [number, number] = [53.5461, -113.4938];
+    let fallbackZoom = 6;
+    if (defaultMapCenter && Number.isFinite(defaultMapCenter.lat) && Number.isFinite(defaultMapCenter.lng)) {
+      fallbackCenter = [defaultMapCenter.lat, defaultMapCenter.lng];
+      fallbackZoom = defaultMapCenter.zoom || 10;
+    } else {
+      try {
+        const raw = localStorage.getItem('my_geocenter_default_map_center_v1');
+        if (raw) {
+          const saved = JSON.parse(raw) as { lat?: number; lng?: number; zoom?: number };
+          if (typeof saved.lat === 'number' && typeof saved.lng === 'number') {
+            fallbackCenter = [saved.lat, saved.lng];
+            fallbackZoom = saved.zoom || 10;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const hasUrlPos = Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0);
     const map = L.map(mapElRef.current, {
-      center: Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) ? [lat, lng] : [49.5, 11.5],
-      zoom: Number.isFinite(z) && z > 0 ? z : 5,
+      center: hasUrlPos ? [lat, lng] : fallbackCenter,
+      zoom: hasUrlPos && Number.isFinite(z) && z > 0 ? z : fallbackZoom,
     });
     const bm = BASEMAPS[bmParam && bmParam in BASEMAPS ? bmParam : basemap];
     tileRef.current = L.tileLayer(bm.url, { attribution: bm.attr }).addTo(map);
@@ -1687,6 +1710,17 @@ export function MapViewer({
     tileRef.current = L.tileLayer(bm.url, { attribution: bm.attr }).addTo(map);
     tileRef.current.bringToBack();
   }, [basemap]);
+
+  // Recenter map when user updates their Default Map Center in Profile
+  const lastProfileCenterRef = useRef<string>('');
+  useEffect(() => {
+    if (!mapRef.current || !defaultMapCenter) return;
+    const key = `${defaultMapCenter.lat},${defaultMapCenter.lng},${defaultMapCenter.zoom}`;
+    if (lastProfileCenterRef.current && lastProfileCenterRef.current !== key) {
+      mapRef.current.setView([defaultMapCenter.lat, defaultMapCenter.lng], defaultMapCenter.zoom || 10);
+    }
+    lastProfileCenterRef.current = key;
+  }, [defaultMapCenter]);
 
   // Sync WMS & XYZ overlays onto Leaflet map
   useEffect(() => {
