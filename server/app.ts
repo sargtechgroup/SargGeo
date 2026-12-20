@@ -2018,6 +2018,33 @@ export function createApiApp() {
     }
   });
 
+  app.get('/api/v1/tiles/noaa-snow/:z/:x/:y.png', async (req, res) => {
+    const z = Number(req.params.z);
+    const x = Number(req.params.x);
+    const y = Number(req.params.y);
+    if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      res.status(400).end();
+      return;
+    }
+    const bbox = tileToMercatorBbox(z, x, y);
+    const url =
+      `https://mapservices.weather.noaa.gov/raster/rest/services/snow/NOHRSC_Snow_Analysis/MapServer/export` +
+      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:0,3&transparent=true&format=png32&f=image`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.status(204).end();
+        return;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(buf);
+    } catch {
+      res.status(204).end();
+    }
+  });
+
   app.get('/api/v1/land/search', async (req, res) => {
     try {
       const lsdQuery = String(req.query.lsd || '').trim();

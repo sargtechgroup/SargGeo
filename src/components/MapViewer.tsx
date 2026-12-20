@@ -183,10 +183,9 @@ function getQuickMapOverlays(): MapOverlayLayer[] {
     {
       id: 'preset-noaa-snow',
       name: 'Live Snow Depth (NOAA Cloud-Free · N. America)',
-      kind: 'wms',
-      url: 'https://mapservices.weather.noaa.gov/raster/services/snow/NOHRSC_Snow_Analysis/MapServer/WMSServer',
-      wmsLayers: '3',
-      opacity: 0.65,
+      kind: 'xyz',
+      url: '/api/v1/tiles/noaa-snow/{z}/{x}/{y}.png',
+      opacity: 0.72,
       visible: true,
     },
     {
