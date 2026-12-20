@@ -549,7 +549,7 @@ export function MapViewer({
   const openProjectInputRef = useRef<HTMLInputElement>(null);
   const cameraPhotoInputRef = useRef<HTMLInputElement>(null);
   const uploadPhotoInputRef = useRef<HTMLInputElement>(null);
-  const photoTargetRef = useRef<'gps' | 'selected' | { savedLocId: string }>('gps');
+  const photoTargetRef = useRef<'gps' | 'gps-instant' | 'selected' | { savedLocId: string }>('gps');
   const gpsWatchIdRef = useRef<number | null>(null);
   const gpsHeartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const gpsWakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
@@ -806,8 +806,13 @@ export function MapViewer({
   const [roadsOn, setRoadsOn] = useState(false);
   const [roadsBusy, setRoadsBusy] = useState(false);
 
-  // Live GPS Breadcrumb & Field Note Recorder
+  // Live GPS Breadcrumb & Field Note Recorder (On-Map Floating Rail + Save/Update/Continue Project)
   const [gpsDrawerOpen, setGpsDrawerOpen] = useState(false);
+  const [gpsPinBarOpen, setGpsPinBarOpen] = useState(false);
+  const [gpsProjectPanelOpen, setGpsProjectPanelOpen] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [gpsNewProjectTitle, setGpsNewProjectTitle] = useState('');
+  const [gpsTargetProjectId, setGpsTargetProjectId] = useState<string>('');
   const [gpsRecording, setGpsRecording] = useState(false);
   const [gpsPoints, setGpsPoints] = useState<{ lat: number; lng: number; lsd?: string; time: string }[]>([]);
   const [gpsNotes, setGpsNotes] = useState<
@@ -1143,7 +1148,7 @@ export function MapViewer({
 
   // Photo attachment handler (phone camera capture OR computer file upload)
   const triggerPhotoAttach = (
-    target: 'gps' | 'selected' | { savedLocId: string },
+    target: 'gps' | 'gps-instant' | 'selected' | { savedLocId: string },
     useCamera: boolean
   ) => {
     photoTargetRef.current = target;
@@ -1160,6 +1165,32 @@ export function MapViewer({
       if (target === 'gps') {
         setGpsPendingPhoto(dataUrl);
         notify('Photo attached to next field pin!');
+      } else if (target === 'gps-instant') {
+        const lastGps = gpsPoints[gpsPoints.length - 1];
+        const center = mapRef.current?.getCenter();
+        const lat = lastGps ? lastGps.lat : center?.lat ?? 53.5461;
+        const lng = lastGps ? lastGps.lng : center?.lng ?? -113.4938;
+        let lsdStr = lastGps?.lsd || gpsLastLsd || '';
+        if (!lsdStr) {
+          try {
+            const local = gpsToLsd(lat, lng);
+            if (local?.parsed?.normalized) lsdStr = local.parsed.normalized;
+          } catch {
+            // ignore
+          }
+        }
+        const pin = {
+          id: `pin-${Date.now()}`,
+          lat,
+          lng,
+          lsd: lsdStr,
+          note: gpsNoteText.trim() || `Photo Pin #${gpsNotes.length + 1}`,
+          photoData: dataUrl,
+          time: new Date().toISOString(),
+        };
+        setGpsNotes((prev) => [...prev, pin]);
+        setGpsNoteText('');
+        notify(`Dropped geo-tagged photo pin${lsdStr ? ` (${lsdStr})` : ''}!`);
       } else if (target === 'selected' && selectedFeature) {
         const updatedFeature: GeoFeature = {
           ...selectedFeature.feature,
@@ -1516,6 +1547,150 @@ export function MapViewer({
     setGpsNotes([]);
     setGpsMaxSpeedKmh(0);
     notify(`Saved "${ds.name}" to Active Layers! Ready for next track.`);
+  };
+
+  // Save current GPS Track & Pins as a NEW Project (local + cloud PostgreSQL)
+  const handleSaveGpsToNewProject = async () => {
+    const ds = buildGpsTrackDataset();
+    const combinedDatasets = ds ? [...datasets, ds] : [...datasets];
+    if (combinedDatasets.length === 0) {
+      notify('Record GPS points, drop a pin, or add a layer first.');
+      return;
+    }
+    const title =
+      gpsNewProjectTitle.trim() ||
+      `Field Track Project (${new Date().toLocaleDateString()})`;
+    const ok = await spendCredits(CLOUD_SAVE_COST, `Save GPS Project: ${title}`);
+    if (!ok) return;
+
+    if (ds) {
+      skipNextAutoFitRef.current = true;
+      setDatasets(combinedDatasets);
+      setLayerStyles((prev) => ({
+        ...prev,
+        [ds.id]: { color: '#06b6d4', weight: 4, pointIcon: 'pin' },
+      }));
+    }
+
+    const map = mapRef.current;
+    const c = map ? map.getCenter() : { lat: 53.5461, lng: -113.4938 };
+    const project: SavedMapProject = {
+      id: `proj-${Date.now()}`,
+      title,
+      description: `Field GPS tracks & pins (${combinedDatasets.length} layers)`,
+      tags: ['gps-field'],
+      savedAt: new Date().toISOString(),
+      basemap,
+      view: { lat: c.lat, lng: c.lng, zoom: map ? map.getZoom() : 12 },
+      datasets: combinedDatasets,
+      overlays,
+      drawnFeatures,
+    };
+
+    persistProjectsLibrary([project, ...savedProjects].slice(0, 30));
+    setActiveProjectId(project.id);
+    setGpsTargetProjectId(project.id);
+    setProjectTitle(title);
+
+    if (isAuthenticated) {
+      fetch('/api/v1/maps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(project),
+      }).catch(() => {});
+    }
+
+    gpsTrackCountRef.current += 1;
+    setGpsPoints([]);
+    setGpsNotes([]);
+    setGpsMaxSpeedKmh(0);
+    setGpsNewProjectTitle('');
+    setGpsProjectPanelOpen(false);
+    notify(`Saved new project "${title}" (${CLOUD_SAVE_COST.toFixed(2)} cr).`);
+  };
+
+  // Update an EXISTING Project in place with new/continued GPS tracks, pins & layers
+  const handleUpdateExistingProject = async (targetProjId: string) => {
+    const existing = savedProjects.find((p) => p.id === targetProjId);
+    if (!existing) {
+      notify('Select an existing project to update.');
+      return;
+    }
+    const ds = buildGpsTrackDataset();
+    const mergedMap = new Map<string, ParsedDataset>();
+    for (const d of existing.datasets || []) mergedMap.set(d.id, d);
+    for (const d of datasets) mergedMap.set(d.id, d);
+    if (ds) mergedMap.set(ds.id, ds);
+    const mergedDatasets = Array.from(mergedMap.values());
+
+    if (ds) {
+      skipNextAutoFitRef.current = true;
+      setDatasets((prev) => [...prev, ds]);
+      setLayerStyles((prev) => ({
+        ...prev,
+        [ds.id]: { color: '#06b6d4', weight: 4, pointIcon: 'pin' },
+      }));
+    }
+
+    const map = mapRef.current;
+    const c = map ? map.getCenter() : existing.view;
+    const updated: SavedMapProject = {
+      ...existing,
+      savedAt: new Date().toISOString(),
+      basemap,
+      view: { lat: c.lat, lng: c.lng, zoom: map ? map.getZoom() : existing.view.zoom },
+      datasets: mergedDatasets,
+      overlays,
+      drawnFeatures,
+    };
+
+    persistProjectsLibrary(
+      [updated, ...savedProjects.filter((p) => p.id !== existing.id)].slice(0, 30)
+    );
+    setActiveProjectId(updated.id);
+
+    if (isAuthenticated) {
+      fetch('/api/v1/maps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      }).catch(() => {});
+    }
+
+    gpsTrackCountRef.current += 1;
+    setGpsPoints([]);
+    setGpsNotes([]);
+    setGpsMaxSpeedKmh(0);
+    setGpsProjectPanelOpen(false);
+    notify(`Updated project "${updated.title}" with your latest tracks & points!`);
+  };
+
+  // Continue recording tracks & points on an existing Saved Project
+  const handleContinueProjectTrack = (targetProjId: string) => {
+    const existing = savedProjects.find((p) => p.id === targetProjId);
+    if (!existing) return;
+    handleRestoreProject(existing);
+    setActiveProjectId(existing.id);
+    setGpsTargetProjectId(existing.id);
+
+    // Load last GPS LineString track from that project back into live recorder so user can continue it!
+    const lastTrackDs = [...(existing.datasets || [])]
+      .reverse()
+      .find((d) => d.sourceFormat === 'GPS Field Track' && d.geojson?.features?.length);
+    if (lastTrackDs?.geojson?.features) {
+      const lineFeat = lastTrackDs.geojson.features.find((f) => f.geometry?.type === 'LineString');
+      if (lineFeat && Array.isArray(lineFeat.geometry.coordinates)) {
+        const resumedPts = (lineFeat.geometry.coordinates as number[][]).map((c) => ({
+          lat: Number(c[1]),
+          lng: Number(c[0]),
+          time: existing.savedAt,
+        }));
+        if (resumedPts.length > 0) setGpsPoints(resumedPts);
+      }
+    }
+
+    setGpsProjectPanelOpen(false);
+    notify(`Continuing project "${existing.title}" — tap REC to extend tracks & add points!`);
   };
 
   const handleExportGpsTrack = async (fmt: 'kmz' | 'gpx' | 'csv') => {
@@ -4548,236 +4723,298 @@ export function MapViewer({
             </div>
           )}
 
-          {/* Live GPS Breadcrumb & Field Note Recorder Drawer */}
+          {/* On-Map Floating GPS Action Rail (Leaves 95% of Map Open — Never Covers the Phone Screen!) */}
           {gpsDrawerOpen && (
-            <div className="absolute top-3 left-3 right-3 sm:right-auto sm:w-84 z-[460] bg-white/96 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3 max-h-[calc(100%-6rem)] overflow-y-auto">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                  <CircleDot className={`w-4 h-4 ${gpsRecording ? 'text-rose-600 animate-pulse' : 'text-cyan-600'}`} />
-                  GPS Breadcrumb &amp; Field Notes
-                </span>
+            <>
+              <div className="absolute top-28 right-3 z-[450] flex flex-col items-center gap-2 pointer-events-auto">
+                {/* 1. REC / STOP Live GPS Button */}
                 <button
                   type="button"
-                  onClick={() => setGpsDrawerOpen(false)}
-                  className="text-slate-400 hover:text-slate-700"
+                  onClick={handleToggleGpsRecording}
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
+                    gpsRecording
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-cyan-600 text-white'
+                  }`}
+                  title={gpsRecording ? 'Stop GPS Recording' : 'Start Live GPS Recording'}
+                >
+                  {gpsRecording ? (
+                    <Square className="w-4.5 h-4.5 fill-current" />
+                  ) : (
+                    <CircleDot className="w-5 h-5" />
+                  )}
+                  <span>{gpsRecording ? 'STOP' : 'REC'}</span>
+                </button>
+
+                {/* 2. Quick Pin & Note Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGpsProjectPanelOpen(false);
+                    setGpsPinBarOpen((v) => !v);
+                  }}
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
+                    gpsPinBarOpen
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-white/95 text-amber-700'
+                  }`}
+                  title="Drop Pin & Note at live GPS"
+                >
+                  <MapPin className="w-5 h-5" />
+                  <span>Pin{gpsNotes.length > 0 ? ` (${gpsNotes.length})` : ''}</span>
+                </button>
+
+                {/* 3. Instant Camera Photo Pin Button */}
+                <button
+                  type="button"
+                  onClick={() => triggerPhotoAttach('gps-instant', true)}
+                  className="w-13 h-13 rounded-2xl bg-white/95 hover:bg-sky-50 text-sky-700 shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95"
+                  title="Take Photo & drop pin at live GPS"
+                >
+                  <Camera className="w-5 h-5" />
+                  <span>Photo</span>
+                </button>
+
+                {/* 4. Save / Update / Continue Project Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGpsPinBarOpen(false);
+                    if (!gpsTargetProjectId && (activeProjectId || savedProjects[0]?.id)) {
+                      setGpsTargetProjectId(activeProjectId || savedProjects[0].id);
+                    }
+                    setGpsProjectPanelOpen((v) => !v);
+                  }}
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
+                    gpsProjectPanelOpen
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-900 text-emerald-400'
+                  }`}
+                  title="Save to Project, Update Project, or Continue Track"
+                >
+                  <Save className="w-5 h-5" />
+                  <span>Project</span>
+                </button>
+
+                {/* 5. Hide GPS Rail */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGpsDrawerOpen(false);
+                    setGpsPinBarOpen(false);
+                    setGpsProjectPanelOpen(false);
+                  }}
+                  className="w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-900 text-white shadow-lg ring-1 ring-white/40 flex items-center justify-center"
+                  title="Hide GPS buttons"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleToggleGpsRecording}
-                  className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition ${
-                    gpsRecording
-                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                      : 'bg-cyan-600 hover:bg-cyan-500 text-white'
-                  }`}
-                >
-                  {gpsRecording ? <Square className="w-3.5 h-3.5" /> : <CircleDot className="w-3.5 h-3.5" />}
-                  {gpsRecording ? 'Stop Recording' : 'Start GPS Record'}
-                </button>
-                {isAuthenticated && (
-                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-950 cursor-pointer">
-                  <span>Share live trail, location &amp; lines with Web &amp; Approved Accounts</span>
-                  <input
-                    type="checkbox"
-                    checked={shareLiveWithApproved}
-                    onChange={(e) => {
-                      const v = e.target.checked;
-                      setShareLiveWithApproved(v);
-                      try {
-                        localStorage.setItem('my_geocenter_share_live_v1', String(v));
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="rounded border-emerald-400 text-emerald-600 shrink-0"
-                  />
-                </label>
-              )}
-
-              {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setGpsPoints([]);
-                      setGpsNotes([]);
-                      setGpsLastLsd('');
-                    }}
-                    className="py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 text-xs font-semibold"
-                    title="Clear current track"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5 text-center">
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
-                  <div className="text-[10px] text-slate-500 uppercase font-bold">Speed</div>
-                  <div
-                    className={`text-xs font-mono font-extrabold ${
-                      gpsSpeedLimit?.kmh && gpsSpeedKmh > gpsSpeedLimit.kmh + 5
-                        ? 'text-rose-600'
-                        : 'text-slate-900'
-                    }`}
-                  >
-                    {gpsSpeedKmh} km/h
-                  </div>
-                </div>
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
-                  <div className="text-[10px] text-slate-500 uppercase font-bold">Direction</div>
-                  <div className="text-xs font-mono font-extrabold text-sky-700">
-                    {gpsCompass ? `${gpsCompass} ${gpsHeadingDeg ?? 0}°` : '—'}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-white border-2 border-slate-900 p-1.5">
-                  <div className="text-[8px] text-slate-900 uppercase font-black leading-none">MAX</div>
-                  <div className="text-sm font-mono font-black text-slate-900 leading-tight">
-                    {gpsSpeedLimit?.kmh ?? '—'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5 text-center">
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
-                  <div className="text-[10px] text-slate-500 uppercase font-bold">Points</div>
-                  <div className="text-xs font-mono font-extrabold text-slate-900">{gpsPoints.length}</div>
-                </div>
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
-                  <div className="text-[10px] text-slate-500 uppercase font-bold">Distance</div>
-                  <div className="text-xs font-mono font-extrabold text-cyan-700">
-                    {gpsPoints.length >= 2
-                      ? formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[0] +
-                        ' ' +
-                        formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[1]
-                      : '0 m'}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
-                  <div className="text-[10px] text-slate-500 uppercase font-bold">Pins</div>
-                  <div className="text-xs font-mono font-extrabold text-amber-700">{gpsNotes.length}</div>
-                </div>
-              </div>
-
-              {(gpsLastLsd || gpsSpeedLimit?.roadName) && (
-                <div className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] font-mono font-bold text-sky-900 space-y-0.5">
-                  {gpsLastLsd && (
-                    <div className="flex items-center justify-between">
-                      <span>Current LSD:</span>
-                      <span>{gpsLastLsd}</span>
-                    </div>
-                  )}
-                  {gpsSpeedLimit?.roadName && (
-                    <div className="flex items-center justify-between text-[10px] text-slate-600 font-sans">
-                      <span>Road:</span>
-                      <span className="font-semibold truncate max-w-[160px]">
-                        {gpsSpeedLimit.roadName}
-                        {gpsSpeedLimit.estimated ? ' (est.)' : ''}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Drop Pin + Note + Camera / Upload Photo */}
-              <div className="space-y-2 pt-2 border-t border-slate-100">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  Drop Pin, Note &amp; Photo (at GPS or Map Center)
-                </div>
-                <input
-                  type="text"
-                  value={gpsNoteText}
-                  onChange={(e) => setGpsNoteText(e.target.value)}
-                  placeholder="Field note (e.g. Gate locked, Valve #4, Washout)..."
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:border-cyan-400"
-                />
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => triggerPhotoAttach('gps', true)}
-                    className="flex-1 py-1.5 px-2 rounded-lg bg-slate-100 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
-                  >
-                    <Camera className="w-3.5 h-3.5 text-sky-600" />
-                    Take Photo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => triggerPhotoAttach('gps', false)}
-                    className="flex-1 py-1.5 px-2 rounded-lg bg-slate-100 hover:bg-sky-50 border border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-center gap-1"
-                  >
-                    <ImagePlus className="w-3.5 h-3.5 text-teal-600" />
-                    Upload Photo
-                  </button>
-                </div>
-                {gpsPendingPhoto && (
-                  <div className="relative rounded-lg overflow-hidden border border-slate-200">
-                    <img src={gpsPendingPhoto} alt="Attached preview" className="w-full h-24 object-cover" />
+              {/* Compact Non-Blocking Quick Pin & Note Bar (Top-Left, 1 compact row) */}
+              {gpsPinBarOpen && (
+                <div className="absolute top-[8.2rem] left-3 right-18 sm:right-auto sm:w-80 z-[455] bg-white/96 backdrop-blur-md rounded-2xl border border-amber-300 shadow-xl p-2.5 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={gpsNoteText}
+                      onChange={(e) => setGpsNoteText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          handleDropFieldPin();
+                          setGpsPinBarOpen(false);
+                        }
+                      }}
+                      placeholder="Pin note (e.g. Gate, Valve, Culvert)..."
+                      className="flex-1 min-w-0 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:border-amber-400"
+                    />
                     <button
                       type="button"
-                      onClick={() => setGpsPendingPhoto(null)}
-                      className="absolute top-1 right-1 p-1 rounded-full bg-slate-900/75 text-white"
-                      title="Remove photo"
+                      onClick={() => triggerPhotoAttach('gps', false)}
+                      className="p-1.5 rounded-xl bg-slate-100 hover:bg-sky-50 text-teal-700 shrink-0"
+                      title="Attach photo from device"
                     >
-                      <X className="w-3 h-3" />
+                      <ImagePlus className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleDropFieldPin();
+                        setGpsPinBarOpen(false);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-white text-xs font-extrabold shrink-0"
+                    >
+                      Drop
                     </button>
                   </div>
-                )}
-                <button
-                  type="button"
-                  onClick={handleDropFieldPin}
-                  className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-white text-xs font-bold shadow-xs"
-                >
-                  Drop Field Pin Here
-                </button>
-              </div>
-
-              {isAuthenticated && (
-                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-950 cursor-pointer">
-                  <span>Share live trail, location &amp; lines with Web &amp; Approved Accounts</span>
-                  <input
-                    type="checkbox"
-                    checked={shareLiveWithApproved}
-                    onChange={(e) => {
-                      const v = e.target.checked;
-                      setShareLiveWithApproved(v);
-                      try {
-                        localStorage.setItem('my_geocenter_share_live_v1', String(v));
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="rounded border-emerald-400 text-emerald-600 shrink-0"
-                  />
-                </label>
+                  {gpsPendingPhoto && (
+                    <div className="relative rounded-lg overflow-hidden border border-slate-200">
+                      <img src={gpsPendingPhoto} alt="Attached" className="w-full h-16 object-cover" />
+                      <button
+                        type="button"
+                        onClick={() => setGpsPendingPhoto(null)}
+                        className="absolute top-1 right-1 p-0.5 rounded-full bg-slate-900/75 text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
 
-              {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
-                <div className="space-y-1.5 pt-2 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={handleSaveGpsToMap}
-                    className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
-                  >
-                    Save Track &amp; Pins to Map Layers (Free)
-                  </button>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['kmz', 'gpx', 'csv'] as const).map((fmt) => (
-                      <button
-                        key={fmt}
-                        type="button"
-                        onClick={() => handleExportGpsTrack(fmt)}
-                        className="py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 text-[11px] font-bold uppercase"
+              {/* Compact Save / Update / Continue Project Card (Bottom-Sheet on Phone, Left Card on Desktop) */}
+              {gpsProjectPanelOpen && (
+                <div className="absolute bottom-20 md:bottom-16 left-3 right-3 sm:right-auto sm:w-92 z-[465] bg-white/98 backdrop-blur-md rounded-2xl border border-slate-200 shadow-2xl p-3.5 space-y-3 max-h-[68dvh] overflow-y-auto">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <Save className="w-4 h-4 text-emerald-600" />
+                      Save, Update or Continue Project
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setGpsProjectPanelOpen(false)}
+                      className="text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Live Track Stats Strip */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-mono">
+                    <span><b>{gpsPoints.length}</b> pts</span>
+                    <span>
+                      <b>
+                        {gpsPoints.length >= 2
+                          ? formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[0] +
+                            ' ' +
+                            formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[1]
+                          : '0 m'}
+                      </b>
+                    </span>
+                    <span><b>{gpsNotes.length}</b> pins</span>
+                    {gpsLastLsd && <span className="text-sky-700 font-bold truncate">{gpsLastLsd}</span>}
+                  </div>
+
+                  {/* 1. Update or Continue an Existing Saved Project */}
+                  {savedProjects.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-sky-50/70 border border-sky-200 space-y-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">
+                        Update or Continue Existing Project
+                      </div>
+                      <select
+                        value={gpsTargetProjectId || activeProjectId || savedProjects[0]?.id || ''}
+                        onChange={(e) => setGpsTargetProjectId(e.target.value)}
+                        className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
                       >
-                        {fmt} ({MAP_EXPORT_COST.toFixed(2)})
+                        {savedProjects.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.title} ({p.datasets.length} layers)
+                          </option>
+                        ))}
+                      </select>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateExistingProject(
+                              gpsTargetProjectId || activeProjectId || savedProjects[0].id
+                            )
+                          }
+                          className="py-2 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold shadow-2xs"
+                        >
+                          Update Project
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleContinueProjectTrack(
+                              gpsTargetProjectId || activeProjectId || savedProjects[0].id
+                            )
+                          }
+                          className="py-2 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-extrabold shadow-2xs"
+                        >
+                          Continue Track
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 2. Save as a New Project */}
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                      Save as New Project ({CLOUD_SAVE_COST.toFixed(2)} cr)
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={gpsNewProjectTitle}
+                        onChange={(e) => setGpsNewProjectTitle(e.target.value)}
+                        placeholder="New project name..."
+                        className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:border-sky-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveGpsToNewProject}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shrink-0"
+                      >
+                        Save New
                       </button>
-                    ))}
+                    </div>
+                  </div>
+
+                  {/* 3. Quick Save to Map Layers + Export + Share Live Toggle */}
+                  <div className="space-y-2">
+                    {(gpsPoints.length > 0 || gpsNotes.length > 0) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSaveGpsToMap();
+                            setGpsProjectPanelOpen(false);
+                          }}
+                          className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+                        >
+                          Save Track &amp; Pins to Active Map Layers (Free)
+                        </button>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(['kmz', 'gpx', 'csv'] as const).map((fmt) => (
+                            <button
+                              key={fmt}
+                              type="button"
+                              onClick={() => handleExportGpsTrack(fmt)}
+                              className="py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 text-[11px] font-bold uppercase"
+                            >
+                              {fmt} ({MAP_EXPORT_COST.toFixed(2)})
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    {isAuthenticated && (
+                      <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-950 cursor-pointer">
+                        <span>Share live trail with Web &amp; Approved Accounts</span>
+                        <input
+                          type="checkbox"
+                          checked={shareLiveWithApproved}
+                          onChange={(e) => {
+                            const v = e.target.checked;
+                            setShareLiveWithApproved(v);
+                            try {
+                              localStorage.setItem('my_geocenter_share_live_v1', String(v));
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="rounded border-emerald-400 text-emerald-600 shrink-0"
+                        />
+                      </label>
+                    )}
                   </div>
                 </div>
               )}
-            </div>
+            </>
           )}
 
           {/* Live Sync & Approved Accounts Drawer (Phone -> Web Live Trails & Approved Saved Lines) */}
