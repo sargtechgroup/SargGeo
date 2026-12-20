@@ -24,6 +24,24 @@ import {
   parseSurferAsciiGrd,
   writeSurferAsciiGrd,
 } from './extraFormats.ts';
+import {
+  parseGarminFit,
+  parseGarminMapSourceTxt,
+  parseOsmXml,
+  parseGeoconceptGxt,
+  writeGeoconceptGxt,
+  parseWaspMap,
+  writeWaspMap,
+  parseSosi,
+  parseInterlisItf,
+  parseZmapGrid,
+  writeZmapGrid,
+  parseSurfer7BinaryGrd,
+  parseVtpBt,
+  writeVtpBt,
+  parseNetpbm,
+  writeNetpbmPgm,
+} from './extraFormatsWave2.ts';
 
 export interface GeoFeature {
   type: 'Feature';
@@ -1152,8 +1170,30 @@ export async function parseUploadedFiles(files: File[]): Promise<ParsedDataset[]
       }
     }
 
-    // Golden Software Surfer ASCII Grid (.grd DSAA)
+    // Golden Software Surfer ASCII Grid (.grd DSAA) OR Surfer 7 Binary Grid (.grd DSRB)
     if (ext === '.grd') {
+      const binGrid = parseSurfer7BinaryGrd(item.buffer);
+      if (binGrid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'Golden Software Surfer 7 Binary Grid',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: binGrid.ncols * binGrid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: binGrid.ncols,
+            height: binGrid.nrows,
+            asciiGrid: binGrid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
       const text = new TextDecoder().decode(item.buffer);
       const grid = parseSurferAsciiGrd(text);
       if (grid) {
@@ -1175,6 +1215,135 @@ export async function parseUploadedFiles(files: File[]): Promise<ParsedDataset[]
           },
           warnings: [],
         });
+        continue;
+      }
+    }
+
+    // Garmin FIT Binary (.fit)
+    if (ext === '.fit') {
+      datasets.push(summarizeVector(baseName, 'Garmin FIT', parseGarminFit(item.buffer), 'EPSG:4326'));
+      continue;
+    }
+
+    // OpenStreetMap XML (.osm)
+    if (ext === '.osm') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'OpenStreetMap XML', parseOsmXml(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // Geoconcept Export (.gxt)
+    if (ext === '.gxt') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'Geoconcept GXT', parseGeoconceptGxt(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // WAsP Terrain Contours (.map)
+    if (ext === '.map') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'WAsP .map', parseWaspMap(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // SOSI Norway (.sos)
+    if (ext === '.sos') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'SOSI (Norway)', parseSosi(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // INTERLIS 1 (.itf)
+    if (ext === '.itf') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'INTERLIS 1 (ITF)', parseInterlisItf(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // ZMap Plus Grid (.zmap, .dat)
+    if (ext === '.zmap' || ext === '.dat') {
+      const text = new TextDecoder().decode(item.buffer);
+      const grid = parseZmapGrid(text);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'ZMap Plus Grid',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'text/plain',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // VTP Binary Terrain (.bt)
+    if (ext === '.bt') {
+      const grid = parseVtpBt(item.buffer);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'VTP Binary Terrain (BT)',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Netpbm Portable Any Map (.pnm, .pgm, .ppm, .pbm)
+    if (['.pnm', '.pgm', '.ppm', '.pbm'].includes(ext)) {
+      const grid = parseNetpbm(item.buffer);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: `Netpbm (${ext.toUpperCase()})`,
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Garmin MapSource Text (.txt with Waypoint/Trackpoint tab-delimited)
+    if (ext === '.txt') {
+      const text = new TextDecoder().decode(item.buffer);
+      if (text.includes('Waypoint\t') || text.includes('Trackpoint\t')) {
+        datasets.push(summarizeVector(baseName, 'Garmin MapSource Text', parseGarminMapSourceTxt(text), 'EPSG:4326'));
         continue;
       }
     }
@@ -2068,6 +2237,30 @@ export async function convertDataset(
         warnings,
       };
     }
+    case 'gxt': {
+      const text = writeGeoconceptGxt(reprojected);
+      return {
+        fileName: `${dataset.name}.gxt`,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'wasp': {
+      const text = writeWaspMap(reprojected, dataset.name);
+      return {
+        fileName: `${dataset.name}.map`,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
     default: {
       const text = JSON.stringify(reprojected, null, 2);
       return {
@@ -2120,6 +2313,45 @@ async function convertRasterDataset(
       mimeType: 'text/plain',
       blob: new Blob([text], { type: 'text/plain' }),
       textPreview: text.slice(0, 4000),
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'zmap' && info.asciiGrid) {
+    const text = writeZmapGrid(info.asciiGrid, dataset.name);
+    return {
+      fileName: `${dataset.name}.zmap`,
+      mimeType: 'text/plain',
+      blob: new Blob([text], { type: 'text/plain' }),
+      textPreview: text.slice(0, 4000),
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'bt' && info.asciiGrid) {
+    const bytes = writeVtpBt(info.asciiGrid);
+    return {
+      fileName: `${dataset.name}.bt`,
+      mimeType: 'application/octet-stream',
+      blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+      textPreview: `VTP Binary Terrain (.bt)\nGrid: ${info.asciiGrid.ncols} × ${info.asciiGrid.nrows} • Size: ${bytes.byteLength} bytes`,
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'pnm' && info.asciiGrid) {
+    const text = writeNetpbmPgm(info.asciiGrid);
+    return {
+      fileName: `${dataset.name}.pgm`,
+      mimeType: 'image/x-portable-graymap',
+      blob: new Blob([text], { type: 'image/x-portable-graymap' }),
+      textPreview: text.slice(0, 2000),
       appliedCrs: options.targetCrs,
       featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
       warnings: [],
