@@ -1304,57 +1304,226 @@ export default function App() {
             </div>
 
             {heroPromoMode === 'delivery' ? (
-              /* Advertised Delivery & Hotshot Module Spotlight on Main Page */
-              <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-[#0a2f4d] to-sky-900 text-white p-6 sm:p-7 shadow-md border border-sky-400/20 space-y-5">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-                  <div className="max-w-2xl space-y-2.5">
-                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/20 border border-sky-400/30 text-sky-200 text-[11px] font-bold uppercase tracking-wider">
-                      <Truck className="w-3.5 h-3.5" />
-                      Paid Monthly Company Add-On • Live Dispatch &amp; Hotshot
+              /* Advertised Delivery & Hotshot Module Full Showcase on Main Page */
+              <div className="space-y-6">
+                <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-[#0a2f4d] to-sky-900 text-white p-6 sm:p-8 shadow-md border border-sky-400/20 space-y-6">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+                    <div className="max-w-2xl space-y-3">
+                      <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/20 border border-sky-400/30 text-sky-200 text-[11px] font-bold uppercase tracking-wider">
+                        <Truck className="w-3.5 h-3.5" />
+                        Paid Monthly Company Add-On • Live Dispatch, Hotshot &amp; Invoicing
+                      </div>
+                      <h2 className="text-2xl sm:text-4xl font-black tracking-tight leading-tight">
+                        Live Delivery &amp; Hotshot Dispatch —{' '}
+                        <span className="text-sky-300">Built Right Into Your Map</span>
+                      </h2>
+                      <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                        Switch your entire workspace into <strong>Delivery Mode</strong>. Dispatch street addresses, GPS coordinates, or Canadian LSDs with real highway routing, alert drivers on their phones with <strong>TDG Placards &amp; SDS Sheets</strong>, receive live <strong>Proof-of-Delivery photos</strong> at Main Office, bill with custom <strong>Per KM / Per Mile</strong> rate cards, and track <strong>Paid / Not Paid / Delinquent</strong> invoices.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold text-sky-200">
+                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Real Road KM &amp; Hours (OSRM)</span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Free Access for Linked Team Members</span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Full-Screen Mobile PWA App</span>
+                      </div>
                     </div>
-                    <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-                      Live Delivery &amp; Hotshot Dispatch — Built Right Into Your Map
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                      Switch your entire workspace into <strong>Delivery Mode</strong>. Dispatch street addresses, GPS coordinates, or Canadian LSDs directly to online drivers &amp; hotshot personnel, track live GPS kilometres and hours, save every job to your database, give clients their own Company Portal, and print instant invoices.
-                    </p>
-                  </div>
-                  <div className="rounded-2xl bg-white/10 backdrop-blur border border-white/15 p-4 min-w-[240px] space-y-2 shrink-0">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">Monthly Company Pricing</div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-3xl font-black font-mono">$49</span>
-                      <span className="text-xs text-slate-300">/mo Starter (2 users)</span>
+
+                    <div className="rounded-2xl bg-white/10 backdrop-blur border border-white/15 p-5 min-w-[260px] space-y-2.5 shrink-0">
+                      <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-300">Monthly Company Pricing</div>
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="text-3xl font-black font-mono">$49</span>
+                        <span className="text-xs text-slate-300">/mo Starter (2 users)</span>
+                      </div>
+                      <div className="text-[11px] text-slate-300">
+                        +$25/extra user • <strong>Fleet Pro $149/mo</strong> (6 users)
+                      </div>
+                      <div className="text-[10px] text-emerald-300 font-semibold">
+                        Unlimited deliveries, POD photos, SDS sheets &amp; invoices.
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => selectTab('delivery')}
+                        className="w-full mt-2 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 transition"
+                      >
+                        {deliveryActive ? 'Open Delivery Dispatch' : 'Activate Delivery Module'}
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => selectTab('faq')}
+                        className="w-full py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5 text-sky-300" />
+                        See How Delivery Mode Works
+                      </button>
                     </div>
-                    <div className="text-[11px] text-slate-300">
-                      +$25/extra user • Fleet Pro $149/mo (6 users)
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => selectTab('delivery')}
-                      className="w-full mt-2 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 transition"
-                    >
-                      {deliveryActive ? 'Open Delivery Dispatch' : 'Activate Delivery Module'}
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-white/10 text-xs">
-                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
-                    <div className="font-extrabold text-sky-300">Address, GPS &amp; LSD Map</div>
-                    <p className="text-[11px] text-slate-300 mt-1">Pin any street address, GPS, or oilfield LSD and assign it to an online driver in 1 click.</p>
+                {/* 8-Card Delivery Feature Showcase Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  {[
+                    {
+                      badge: 'Real Road Routing',
+                      title: 'Address, GPS & LSD Map',
+                      desc: 'Pin any street address, GPS pair, or Canadian LSD on the Delivery Map with real highway driving km & hours (not crow-flies).',
+                      icon: MapIcon,
+                      accent: 'border-sky-200 bg-gradient-to-br from-sky-50/90 to-white',
+                      iconBg: 'bg-sky-600',
+                      badgeCls: 'bg-sky-100 text-sky-800',
+                      tab: 'delivery_map' as TabId,
+                    },
+                    {
+                      badge: 'Live Phone Popup',
+                      title: 'Instant Driver Alerts & Accept',
+                      desc: 'Assigned drivers get a chime, vibration & pickup popup on their phone — dispatchers see "Driver Accepted" with timestamp live.',
+                      icon: Smartphone,
+                      accent: 'border-emerald-200 bg-gradient-to-br from-emerald-50/90 to-white',
+                      iconBg: 'bg-emerald-600',
+                      badgeCls: 'bg-emerald-100 text-emerald-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'TDG / Hazmat Ready',
+                      title: 'Placards Required & SDS Sheets',
+                      desc: 'Flag required TDG placard classes/UN# and attach PDF or link SDS sheets that open in 1 tap on the driver’s phone & invoice.',
+                      icon: Flame,
+                      accent: 'border-amber-200 bg-gradient-to-br from-amber-50/90 to-white',
+                      iconBg: 'bg-amber-600',
+                      badgeCls: 'bg-amber-100 text-amber-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'Proof of Delivery',
+                      title: 'Driver Photos → Main Office',
+                      desc: 'Drivers snap delivery photos from their phone camera straight to Main Office Dispatch and choose which photos appear on the PDF invoice.',
+                      icon: Camera,
+                      accent: 'border-indigo-200 bg-gradient-to-br from-indigo-50/90 to-white',
+                      iconBg: 'bg-indigo-600',
+                      badgeCls: 'bg-indigo-100 text-indigo-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'Per KM or Per Mile',
+                      title: 'Custom Company Rate Card',
+                      desc: 'Set Per KM or Per Mile rates, Hourly, Base Fee, Tax, Fuel/Rush/After-Hours surcharges & custom items — each with an Active/Off toggle.',
+                      icon: Coins,
+                      accent: 'border-teal-200 bg-gradient-to-br from-teal-50/90 to-white',
+                      iconBg: 'bg-teal-600',
+                      badgeCls: 'bg-teal-100 text-teal-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'Paid · Unpaid · Delinquent',
+                      title: 'Daily Slideouts & Invoicing',
+                      desc: 'Organize Active & Archived deliveries in daily slideouts, send detailed PDF invoices with POD photos, and track Paid / Delinquent balances.',
+                      icon: FileSpreadsheet,
+                      accent: 'border-rose-200 bg-gradient-to-br from-rose-50/90 to-white',
+                      iconBg: 'bg-rose-600',
+                      badgeCls: 'bg-rose-100 text-rose-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: '4-Step Team Wizard',
+                      title: 'Delivery & Hotshot Crew',
+                      desc: 'Onboard Drivers, Hotshot Personnel & Dispatchers in seconds — team members access the Delivery Dashboard automatically without activating.',
+                      icon: Users,
+                      accent: 'border-cyan-200 bg-gradient-to-br from-cyan-50/90 to-white',
+                      iconBg: 'bg-cyan-600',
+                      badgeCls: 'bg-cyan-100 text-cyan-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'Client Self-Serve',
+                      title: 'Company Client Portal',
+                      desc: 'Let requesting companies submit delivery orders with live company-rate quotes, view past cost history, print statements & 1-click re-order.',
+                      icon: Building2,
+                      accent: 'border-violet-200 bg-gradient-to-br from-violet-50/90 to-white',
+                      iconBg: 'bg-violet-600',
+                      badgeCls: 'bg-violet-100 text-violet-800',
+                      tab: 'company_portal' as TabId,
+                    },
+                  ].map((card) => {
+                    const Icon = card.icon;
+                    return (
+                      <button
+                        key={card.title}
+                        type="button"
+                        onClick={() => selectTab(deliveryActive ? card.tab : 'delivery')}
+                        className={`group text-left rounded-2xl border p-4 hover:shadow-md transition ${card.accent}`}
+                      >
+                        <div className="flex items-center justify-between mb-2">
+                          <span className={`w-8 h-8 rounded-lg text-white flex items-center justify-center ${card.iconBg}`}>
+                            <Icon className="w-4 h-4" />
+                          </span>
+                          <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${card.badgeCls}`}>
+                            {card.badge}
+                          </span>
+                        </div>
+                        <div className="font-bold text-sm text-slate-900 flex items-center justify-between gap-1">
+                          <span>{card.title}</span>
+                          <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-sky-600 group-hover:translate-x-0.5 transition shrink-0" />
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">{card.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Delivery Plan Comparison Strip */}
+                <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-2xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-sky-600">
+                        Transparent Monthly Company Plans
+                      </div>
+                      <h3 className="text-base font-black text-slate-900">
+                        Save 60–75% compared to Onfleet, Routific &amp; Detrack — with Canadian LSD &amp; TDG built in
+                      </h3>
+                    </div>
+                    <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                      Cancel Anytime • Live Cloud DB
+                    </span>
                   </div>
-                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
-                    <div className="font-extrabold text-sky-300">Delivery &amp; Hotshot Crew</div>
-                    <p className="text-[11px] text-slate-300 mt-1">Add drivers, hotshot personnel &amp; dispatchers with live speed, heading &amp; online tracking.</p>
-                  </div>
-                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
-                    <div className="font-extrabold text-sky-300">Live KM, Hours &amp; Invoices</div>
-                    <p className="text-[11px] text-slate-300 mt-1">Auto-track billable kilometres &amp; hours from phone GPS and print instant PDF invoices.</p>
-                  </div>
-                  <div className="rounded-xl bg-white/5 border border-white/10 p-3">
-                    <div className="font-extrabold text-sky-300">Company Client Portal</div>
-                    <p className="text-[11px] text-slate-300 mt-1">Let client companies request deliveries, view past cost history &amp; 1-click re-order routes.</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4">
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-baseline justify-between">
+                          <div className="text-sm font-extrabold text-slate-900">Starter Company Dispatch</div>
+                          <div className="text-xl font-black font-mono text-sky-700">$49<span className="text-xs font-semibold text-slate-500">/mo</span></div>
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1">
+                          Includes <strong>2 users</strong> (1 Dispatcher + 1 Driver). Extra drivers or dispatchers only <strong>$25/user/mo</strong>.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => selectTab('delivery')}
+                        className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold transition"
+                      >
+                        {deliveryActive ? 'Manage Starter Plan' : 'Start with Starter ($49/mo)'}
+                      </button>
+                    </div>
+                    <div className="rounded-2xl border-2 border-sky-500 bg-sky-50/40 p-4 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-baseline justify-between">
+                          <div className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+                            Fleet Pro Bundle
+                            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-sky-600 text-white">Best Value</span>
+                          </div>
+                          <div className="text-xl font-black font-mono text-sky-700">$149<span className="text-xs font-semibold text-slate-500">/mo</span></div>
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1">
+                          Includes <strong>6 users</strong> (Dispatchers, Drivers &amp; Hotshot). Extra seats only <strong>$20/user/mo</strong>. Unlimited jobs, POD photos &amp; client portal.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => selectTab('delivery')}
+                        className="w-full py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold shadow-xs transition"
+                      >
+                        {deliveryActive ? 'Open Fleet Pro Dashboard' : 'Get Fleet Pro ($149/mo)'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
