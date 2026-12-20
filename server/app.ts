@@ -1,0 +1,2948 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import { ALL_CRS, FEATURED_CRS, searchCrs } from '../src/data/crsCatalog.ts';
+import { FORMATS_CATALOG, FORMAT_CATEGORIES } from '../src/data/formatsCatalog.ts';
+import { transformCoord, reprojectGeoJSON } from '../src/engine/crsTransform.ts';
+import { geometryToWkt } from '../src/engine/wkt.ts';
+import { parseLsdString, lsdToGps, gpsToLsd, boxToPolygonCoords } from '../src/engine/lsdConverter.ts';
+import {
+  GUEST_MAX_CREDITS,
+  type CreditAccountState,
+} from '../src/engine/credits.ts';
+import { getPool, getDbStatus, initDatabase } from './db.ts';
+
+interface OsmSession {
+  accessToken: string;
+  scope: string;
+  user: {
+    id: number;
+    displayName: string;
+    avatarUrl?: string;
+  };
+}
+
+interface AuthUser {
+  id: number;
+  uuid: string;
+  email: string;
+  displayName: string;
+  planId: 'free' | 'payg' | 'basic' | 'standard' | 'premium';
+  creditBalance: number;
+  creditsUsedTotal: number;
+  maxCredits: number;
+  storageLimitBytes: number;
+  storageUsedBytes: number;
+  organization: string;
+  roleTitle: string;
+  country: string;
+  phone: string;
+  defaultCrs: string;
+  bio: string;
+  profileCompleted: boolean;
+  isAdmin: boolean;
+}
+
+const ADMIN_EMAIL_ALLOWLIST = new Set(
+  (process.env.ADMIN_EMAILS || 'asargeant8484@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+const pendingStates = new Map<string, number>();
+const osmSessions = new Map<string, OsmSession>();
+const guestCreditAccounts = new Map<string, CreditAccountState>();
+const authRateLimiter = new Map<string, { count: number; resetAt: number }>();
+
+function checkAuthRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const maxAttempts = 12;
+  const entry = authRateLimiter.get(ip);
+  if (!entry || now > entry.resetAt) {
+    authRateLimiter.set(ip, { count: 1, resetAt: now + windowMs });
+    return { allowed: true };
+  }
+  if (entry.count >= maxAttempts) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  entry.count += 1;
+  return { allowed: true };
+}
+
+function hashSessionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function validateStrongPassword(password: string): string | null {
+  if (password.length < 8) return 'Password must be at least 8 characters long.';
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password)) {
+    return 'Password must include both uppercase and lowercase letters.';
+  }
+  if (!/[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(password)) {
+    return 'Password must include at least one number or symbol.';
+  }
+  return null;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapUserRow(r: any): AuthUser {
+  return {
+    id: Number(r.id),
+    uuid: String(r.uuid || ''),
+    email: r.email,
+    displayName: r.display_name,
+    planId: r.plan_id,
+    creditBalance: Number(r.credit_balance),
+    creditsUsedTotal: Number(r.credits_used_total),
+    maxCredits: Number(r.max_credits),
+    storageLimitBytes: Number(r.storage_limit_bytes),
+    storageUsedBytes: Number(r.storage_used_bytes),
+    organization: r.organization || '',
+    roleTitle: r.role_title || '',
+    country: r.country || '',
+    phone: r.phone || '',
+    defaultCrs: r.default_crs || 'EPSG:4326',
+    bio: r.bio || '',
+    profileCompleted: Boolean(r.profile_completed),
+    isAdmin: Boolean(r.is_admin) || ADMIN_EMAIL_ALLOWLIST.has(String(r.email || '').toLowerCase()),
+  };
+}
+
+function parseCookie(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(rest.join('='));
+  }
+  return undefined;
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt, hashHex] = stored.split(':');
+  if (!salt || !hashHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const storedBuf = Buffer.from(hashHex, 'hex');
+  return derived.length === storedBuf.length && crypto.timingSafeEqual(derived, storedBuf);
+}
+
+function getGuestKey(req: express.Request): string {
+  const ip =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.socket.remoteAddress) || 'local';
+  return `guest:${ip}`;
+}
+
+function getOrCreateMemoryGuest(req: express.Request): CreditAccountState {
+  const key = getGuestKey(req);
+  let acct = guestCreditAccounts.get(key);
+  if (!acct) {
+    acct = {
+      planId: 'guest',
+      planName: 'Guest (Unregistered)',
+      isGuest: true,
+      balance: GUEST_MAX_CREDITS,
+      maxCredits: GUEST_MAX_CREDITS,
+      usedTotal: 0,
+      history: [],
+    };
+    guestCreditAccounts.set(key, acct);
+  }
+  return acct;
+}
+
+function getOsmSession(req: express.Request): OsmSession | undefined {
+  const sid = parseCookie(req.headers.cookie, 'geocenter_osm_sid');
+  return sid ? osmSessions.get(sid) : undefined;
+}
+
+async function getAuthenticatedUser(req: express.Request): Promise<AuthUser | null> {
+  const rawToken = parseCookie(req.headers.cookie, 'geocenter_auth_token');
+  if (!rawToken) return null;
+  const pool = getPool();
+  if (!pool) return null;
+  try {
+    const tokenHash = hashSessionToken(rawToken);
+    const res = await pool.query(
+      `SELECT u.id, u.uuid, u.email, u.display_name, u.plan_id, u.credit_balance, u.credits_used_total,
+              u.max_credits, u.storage_limit_bytes, u.storage_used_bytes,
+              u.organization, u.role_title, u.country, u.phone, u.default_crs, u.bio, u.profile_completed, u.is_admin
+       FROM user_sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = $1 AND s.expires_at > NOW() AND u.is_active = TRUE`,
+      [tokenHash]
+    );
+    const r = res.rows[0];
+    return r ? mapUserRow(r) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createApiApp() {
+  if (fs.existsSync('.env') && typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile('.env');
+  }
+
+  // Attempt auto-init of Postgres schema in background (non-blocking)
+  initDatabase().catch(() => {});
+
+  const OSM_CLIENT_ID = process.env.OSM_CLIENT_ID || '';
+  const OSM_CLIENT_SECRET = process.env.OSM_CLIENT_SECRET || '';
+  const OSM_REDIRECT_URI =
+    process.env.OSM_REDIRECT_URI || 'http://localhost:5173/api/v1/osm/callback';
+  const OSM_SCOPES = process.env.OSM_SCOPES || 'read_prefs write_gpx write_notes';
+  const OSM_AUTH_URL = 'https://www.openstreetmap.org/oauth2/authorize';
+  const OSM_TOKEN_URL = 'https://www.openstreetmap.org/oauth2/token';
+  const OSM_API_BASE = 'https://api.openstreetmap.org/api/0.6';
+
+  const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+    next();
+  });
+  app.use(cors({ origin: true, credentials: true }));
+  app.use(express.json({ limit: '25mb' }));
+
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 25 * 1024 * 1024 },
+  });
+
+  // ==================== Health & Core GIS API ====================
+
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      service: 'My GeoCenter API',
+      version: '1.0.0',
+      status: 'ok',
+      formatsCount: FORMATS_CATALOG.length,
+      crsCatalogCount: '7,000+',
+      builtInProjCount: ALL_CRS.length,
+      osmConfigured: Boolean(OSM_CLIENT_ID && OSM_CLIENT_SECRET),
+      database: getDbStatus(),
+    });
+  });
+
+  app.get('/api/v1/formats', (req, res) => {
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.toLowerCase() : '';
+    let items = FORMATS_CATALOG;
+    if (category) items = items.filter((f) => f.category === category);
+    if (q) {
+      items = items.filter(
+        (f) =>
+          f.name.toLowerCase().includes(q) ||
+          f.extensions.some((e) => e.toLowerCase().includes(q)) ||
+          (f.notes && f.notes.toLowerCase().includes(q))
+      );
+    }
+    res.json({
+      total: items.length,
+      categories: FORMAT_CATEGORIES,
+      formats: items,
+    });
+  });
+
+  app.get('/api/v1/crs', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const limit = Math.min(Number(req.query.limit) || 50, 250);
+    const results = q ? searchCrs(q, limit) : FEATURED_CRS.slice(0, limit);
+    res.json({
+      totalSupported: '7,000+',
+      builtInCount: ALL_CRS.length,
+      results,
+    });
+  });
+
+  app.post('/api/v1/transform', (req, res) => {
+    try {
+      const { from = 'EPSG:4326', to = 'EPSG:3857', coordinates } = req.body || {};
+      if (!Array.isArray(coordinates) || coordinates.length < 2) {
+        res.status(400).json({ error: 'Provide coordinates as [x, y] or [[x, y], ...].' });
+        return;
+      }
+      const isBatch = Array.isArray(coordinates[0]);
+      const transformed = isBatch
+        ? coordinates.map((c: number[]) => transformCoord(c, from, to))
+        : transformCoord(coordinates, from, to);
+
+      res.json({ from, to, input: coordinates, output: transformed });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Coordinate transformation failed.',
+      });
+    }
+  });
+
+  app.post('/api/v1/convert', upload.single('file'), (req, res) => {
+    try {
+      const targetFormat = String(req.body?.targetFormat || req.query.targetFormat || 'csv').toLowerCase();
+      const sourceCrs = String(req.body?.sourceCrs || req.query.sourceCrs || 'EPSG:4326');
+      const targetCrs = String(req.body?.targetCrs || req.query.targetCrs || 'EPSG:4326');
+      const delimiter = String(req.body?.delimiter || ',');
+
+      let geojson = req.body?.geojson;
+      if (!geojson && req.file) {
+        geojson = JSON.parse(req.file.buffer.toString('utf-8'));
+      }
+      if (!geojson || geojson.type !== 'FeatureCollection') {
+        res.status(400).json({
+          error: 'Provide a GeoJSON FeatureCollection in JSON body (`geojson`) or multipart `file`.',
+        });
+        return;
+      }
+
+      const fixedWgs84 = ['geojson', 'kml', 'gpx', 'geojsonseq'].includes(targetFormat);
+      const appliedCrs = fixedWgs84 ? 'EPSG:4326' : targetCrs;
+      const projected = reprojectGeoJSON(geojson, sourceCrs, appliedCrs);
+
+      if (targetFormat === 'geojson') {
+        res.setHeader('Content-Type', 'application/geo+json');
+        res.json(projected);
+        return;
+      }
+
+      if (targetFormat === 'csv' || targetFormat === 'wkt') {
+        const features = projected.features || [];
+        const propKeys: string[] = Array.from(
+          new Set(features.flatMap((f: { properties?: Record<string, unknown> }) => Object.keys(f.properties || {})))
+        );
+        const headers = targetFormat === 'wkt' ? ['WKT', ...propKeys] : ['X', 'Y', 'WKT', ...propKeys];
+        const esc = (v: unknown) => {
+          const s = v === null || v === undefined ? '' : String(v);
+          return s.includes(delimiter) || s.includes('"') || s.includes('\n')
+            ? `"${s.replace(/"/g, '""')}"`
+            : s;
+        };
+        const rows = [headers.map(esc).join(delimiter)];
+        for (const f of features) {
+          const c = f.geometry?.type === 'Point' ? f.geometry.coordinates : ['', ''];
+          const wkt = geometryToWkt(f.geometry);
+          const vals =
+            targetFormat === 'wkt'
+              ? [wkt, ...propKeys.map((k) => f.properties?.[k] ?? '')]
+              : [c[0] ?? '', c[1] ?? '', wkt, ...propKeys.map((k) => f.properties?.[k] ?? '')];
+          rows.push(vals.map(esc).join(delimiter));
+        }
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.send('\uFEFF' + rows.join('\r\n'));
+        return;
+      }
+
+      res.json({
+        appliedCrs,
+        featureCount: (projected.features || []).length,
+        data: projected,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Conversion failed.',
+      });
+    }
+  });
+
+  // ==================== Official Alberta ATS v4.1 LSD <-> GPS Service ====================
+
+  const ATS_BASE =
+    'https://geospatial.alberta.ca/titan/rest/services/base/alberta_township_system/MapServer';
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function geojsonCenterAndBox(geom: any) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const visit = (c: any) => {
+      if (!Array.isArray(c)) return;
+      if (typeof c[0] === 'number' && typeof c[1] === 'number') {
+        if (c[0] < minX) minX = c[0];
+        if (c[1] < minY) minY = c[1];
+        if (c[0] > maxX) maxX = c[0];
+        if (c[1] > maxY) maxY = c[1];
+        return;
+      }
+      for (const item of c) visit(item);
+    };
+    visit(geom?.coordinates);
+    return {
+      south: minY,
+      north: maxY,
+      west: minX,
+      east: maxX,
+      centerLat: (minY + maxY) / 2,
+      centerLng: (minX + maxX) / 2,
+    };
+  }
+
+  async function queryAtsLayer(layerId: number, params: Record<string, string>) {
+    const qs = new URLSearchParams({
+      outFields: 'M,RGE,TWP,SEC,QS,LS,RA,DESCRIPTOR',
+      outSR: '4326',
+      f: 'geojson',
+      ...params,
+    });
+    const resp = await fetch(`${ATS_BASE}/${layerId}/query?${qs.toString()}`);
+    if (!resp.ok) return null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const fc = (await resp.json()) as { features?: any[] };
+    if (!fc?.features?.length) return null;
+    // Prefer non-road-allowance polygon (RA === ' ' or '')
+    return (
+      fc.features.find((f) => String(f.properties?.RA ?? '').trim() === '') ??
+      fc.features[0]
+    );
+  }
+
+  app.get('/api/v1/lsd/lookup', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const parsed = parseLsdString(q);
+    if (!parsed) {
+      res.status(400).json({ error: 'Invalid LSD format. Example: 13-19-38-27-W4' });
+      return;
+    }
+
+    const fallback = lsdToGps(parsed);
+
+    // Query official Government of Alberta ATS v4.1 for W4, W5, W6
+    if (parsed.direction === 'W' && [4, 5, 6].includes(parsed.meridian)) {
+      try {
+        const baseWhere = `M=${parsed.meridian} AND RGE=${parsed.range} AND TWP=${parsed.township} AND SEC=${parsed.section}`;
+        const qCode = parsed.quarter || fallback.quarterCode;
+
+        const [secFeat, qsFeat, lsdFeat] = await Promise.all([
+          queryAtsLayer(18, { where: baseWhere }),
+          queryAtsLayer(19, { where: `${baseWhere} AND QS='${qCode}'` }),
+          parsed.lsd !== undefined
+            ? queryAtsLayer(20, { where: `${baseWhere} AND LS=${parsed.lsd}` })
+            : Promise.resolve(null),
+        ]);
+
+        const primaryFeat = lsdFeat || (parsed.quarter ? qsFeat : secFeat) || secFeat;
+        if (primaryFeat?.geometry) {
+          const secBox = secFeat?.geometry ? geojsonCenterAndBox(secFeat.geometry) : fallback.sectionBox;
+          const qsBox = qsFeat?.geometry ? geojsonCenterAndBox(qsFeat.geometry) : fallback.quarterBox;
+          const lsdBox = lsdFeat?.geometry ? geojsonCenterAndBox(lsdFeat.geometry) : fallback.lsdBox;
+          const targetBox = geojsonCenterAndBox(primaryFeat.geometry);
+
+          res.json({
+            ...fallback,
+            source: 'Alberta ATS v4.1 Official',
+            center: { lat: targetBox.centerLat, lng: targetBox.centerLng },
+            sectionBox: secBox,
+            quarterBox: parsed.quarter || parsed.lsd ? qsBox : undefined,
+            lsdBox: parsed.lsd ? lsdBox : undefined,
+            sectionGeometry: secFeat?.geometry ?? { type: 'Polygon', coordinates: boxToPolygonCoords(secBox) },
+            quarterGeometry: qsFeat?.geometry ?? (qsBox ? { type: 'Polygon', coordinates: boxToPolygonCoords(qsBox) } : undefined),
+            lsdGeometry: lsdFeat?.geometry ?? (lsdBox ? { type: 'Polygon', coordinates: boxToPolygonCoords(lsdBox) } : undefined),
+          });
+          return;
+        }
+      } catch {
+        // fall through to geodetic fallback
+      }
+    }
+
+    res.json({
+      ...fallback,
+      source: 'DLS Geodetic Model',
+      sectionGeometry: { type: 'Polygon', coordinates: boxToPolygonCoords(fallback.sectionBox) },
+      quarterGeometry: fallback.quarterBox
+        ? { type: 'Polygon', coordinates: boxToPolygonCoords(fallback.quarterBox) }
+        : undefined,
+      lsdGeometry: fallback.lsdBox
+        ? { type: 'Polygon', coordinates: boxToPolygonCoords(fallback.lsdBox) }
+        : undefined,
+    });
+  });
+
+  app.get('/api/v1/lsd/reverse', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Provide numeric lat and lng query parameters.' });
+      return;
+    }
+
+    // Try official Alberta ATS v4.1 point-in-polygon first (covers Alberta ~49..60N, -120..-110W)
+    if (lat >= 48.9 && lat <= 60.1 && lng >= -120.1 && lng <= -109.9) {
+      try {
+        const ptParams = {
+          geometry: `${lng},${lat}`,
+          geometryType: 'esriGeometryPoint',
+          inSR: '4326',
+          spatialRel: 'esriSpatialRelIntersects',
+        };
+        const [lsdFeat, qsFeat, secFeat] = await Promise.all([
+          queryAtsLayer(20, ptParams),
+          queryAtsLayer(19, ptParams),
+          queryAtsLayer(18, ptParams),
+        ]);
+
+        const props = lsdFeat?.properties || qsFeat?.properties || secFeat?.properties;
+        if (props && props.SEC && props.TWP && props.RGE && props.M) {
+          const lsdNum = props.LS ? Number(props.LS) : undefined;
+          const qCode = (String(props.QS || 'NE').trim() || 'NE') as 'NE' | 'NW' | 'SE' | 'SW';
+          const normalized = `${lsdNum ? `${lsdNum}-` : ''}${props.SEC}-${props.TWP}-${props.RGE}-W${props.M}`;
+          const parsed = {
+            raw: normalized,
+            normalized,
+            lsd: lsdNum,
+            quarter: qCode,
+            section: Number(props.SEC),
+            township: Number(props.TWP),
+            range: Number(props.RGE),
+            meridian: Number(props.M),
+            direction: 'W' as const,
+          };
+          const secBox = secFeat?.geometry ? geojsonCenterAndBox(secFeat.geometry) : lsdToGps(parsed).sectionBox;
+          const qsBox = qsFeat?.geometry ? geojsonCenterAndBox(qsFeat.geometry) : undefined;
+          const lsdBox = lsdFeat?.geometry ? geojsonCenterAndBox(lsdFeat.geometry) : undefined;
+          const primaryBox = lsdBox || qsBox || secBox;
+
+          res.json({
+            parsed,
+            source: 'Alberta ATS v4.1 Official',
+            center: { lat: primaryBox.centerLat, lng: primaryBox.centerLng },
+            townshipBox: secBox,
+            sectionBox: secBox,
+            quarterBox: qsBox,
+            lsdBox,
+            quarterCode: qCode,
+            sectionGeometry: secFeat?.geometry,
+            quarterGeometry: qsFeat?.geometry,
+            lsdGeometry: lsdFeat?.geometry,
+          });
+          return;
+        }
+      } catch {
+        // fall through to geodetic fallback
+      }
+    }
+
+    const rev = gpsToLsd(lat, lng);
+    if (!rev) {
+      res.status(404).json({ error: 'Coordinates are outside the Western Canadian DLS/ATS grid.' });
+      return;
+    }
+    res.json({
+      ...rev,
+      source: 'DLS Geodetic Model',
+      sectionGeometry: { type: 'Polygon', coordinates: boxToPolygonCoords(rev.sectionBox) },
+      quarterGeometry: rev.quarterBox
+        ? { type: 'Polygon', coordinates: boxToPolygonCoords(rev.quarterBox) }
+        : undefined,
+      lsdGeometry: rev.lsdBox
+        ? { type: 'Polygon', coordinates: boxToPolygonCoords(rev.lsdBox) }
+        : undefined,
+    });
+  });
+
+  // ==================== Filter-Only Multi-Province (AB / BC / SK / MB / ON) Wells & Pipelines ====================
+
+  const AER_WELLS_URL =
+    'https://services2.arcgis.com/jQV6VMr2Loovu7GU/arcgis/rest/services/AB_Well_Licence_WebM/FeatureServer/0/query';
+  const AER_PIPELINES_URL =
+    'https://services2.arcgis.com/jQV6VMr2Loovu7GU/arcgis/rest/services/AB_Pipeline_Segment_WebM/FeatureServer/0/query';
+  const AER_FACILITIES_URL =
+    'https://services2.arcgis.com/jQV6VMr2Loovu7GU/arcgis/rest/services/Facilities/FeatureServer/0/query';
+
+  const BC_WELLS_URL =
+    'https://services7.arcgis.com/iEMmryaM5E3wkdnU/arcgis/rest/services/British_Columbia_Oil_Gas_Wells/FeatureServer/0/query';
+  const BC_PIPELINES_URL =
+    'https://maps.gov.bc.ca/arcgis/rest/services/whse/bcgw_pub_whse_mineral_tenure/MapServer/28/query';
+
+  const SK_WELLS_URL =
+    'https://services3.arcgis.com/x1TkFfsiumPGDEXQ/arcgis/rest/services/Saskatchewan_Oil_and_Gas_IHS/FeatureServer/1/query';
+  const SK_PIPELINES_URL =
+    'https://services3.arcgis.com/x1TkFfsiumPGDEXQ/arcgis/rest/services/Saskatchewan_Oil_and_Gas_IHS/FeatureServer/3/query';
+
+  const MB_WELLS_URL =
+    'https://services3.arcgis.com/x1TkFfsiumPGDEXQ/arcgis/rest/services/Manitoba_Oil_and_Gas_IHS/FeatureServer/5/query';
+  const MB_PIPELINES_URL =
+    'https://services3.arcgis.com/x1TkFfsiumPGDEXQ/arcgis/rest/services/Manitoba_Oil_and_Gas_IHS/FeatureServer/7/query';
+
+  const ON_WELLS_URL =
+    'https://ws.lioservices.lrc.gov.on.ca/arcgis2/rest/services/LIO_OPEN_DATA/LIO_Open08/MapServer/22/query';
+  const ON_PIPELINES_URL =
+    'https://ws.lioservices.lrc.gov.on.ca/arcgis2/rest/services/LIO_OPEN_DATA/LIO_Open05/MapServer/11/query';
+
+  // ---- International Official Government Open GIS Feeds ----
+  const US_WELLS_URL =
+    'https://services1.arcgis.com/ZIL9uO234SBBPGL7/arcgis/rest/services/Oil_and_Natural_Gas_Wells__7360377717415718798_(1)/FeatureServer/0/query';
+  const US_GAS_PIPELINES_URL =
+    'https://services2.arcgis.com/vHeD2bHG1G3sW5YZ/arcgis/rest/services/NaturalGas_InterIntrastate_Pipelines_US_EIA_ExportFeatures/FeatureServer/0/query';
+  const US_CRUDE_PIPELINES_URL =
+    'https://services2.arcgis.com/wx8u046p68e0iGuj/arcgis/rest/services/CrudeOil_Pipelines_US_EIA/FeatureServer/0/query';
+
+  const UK_OFFSHORE_WELLS_URL =
+    'https://services-eu1.arcgis.com/OZMfUznmLTnWccBc/arcgis/rest/services/UKCS_offshore_wellbore_top_holes_(WGS84)/FeatureServer/0/query';
+  const UK_ONSHORE_WELLS_URL =
+    'https://services-eu1.arcgis.com/OZMfUznmLTnWccBc/arcgis/rest/services/UKCS%20onshore%20petroleum%20wells%20top%20holes%20WGS84/FeatureServer/0/query';
+  const UK_OFFSHORE_PIPELINES_URL =
+    'https://services-eu1.arcgis.com/OZMfUznmLTnWccBc/arcgis/rest/services/UKCS_offshore_infrastructure_pipeline_linear_(WGS84)/FeatureServer/1/query';
+
+  const NO_WELLS_URL =
+    'https://factmaps.sodir.no/api/rest/services/Factmaps/FactMapsWGS84/MapServer/201/query';
+  const NO_PIPELINES_URL =
+    'https://factmaps.sodir.no/api/rest/services/Factmaps/FactMapsWGS84/MapServer/311/query';
+
+  const AU_OIL_PIPELINES_URL =
+    'https://services.ga.gov.au/gis/rest/services/Oil_Gas_Pipelines/MapServer/0/query';
+  const AU_GAS_PIPELINES_URL =
+    'https://services.ga.gov.au/gis/rest/services/Oil_Gas_Pipelines/MapServer/1/query';
+  const BOEM_GULF_PIPELINES_URL =
+    'https://services2.arcgis.com/FiaPA4ga0iQKduv3/arcgis/rest/services/Oil_And_Natural_Gas_Pipelines_Gulf_2024Q4/FeatureServer/0/query';
+  const HIFLD_CELL_TOWERS_URL =
+    'https://services1.arcgis.com/Hp6G80Pky0om7QvQ/arcgis/rest/services/Cellular_Towers/FeatureServer/0/query';
+
+  type EnergyRegion = 'AB' | 'BC' | 'SK' | 'MB' | 'ON' | 'US' | 'UK' | 'NO' | 'AU' | 'OCEAN' | 'GLOBAL';
+
+  function detectRegion(lat: number, lng: number, requested: string): EnergyRegion {
+    const up = requested.toUpperCase();
+    if (
+      up === 'AB' ||
+      up === 'BC' ||
+      up === 'SK' ||
+      up === 'MB' ||
+      up === 'ON' ||
+      up === 'US' ||
+      up === 'UK' ||
+      up === 'NO' ||
+      up === 'AU' ||
+      up === 'OCEAN' ||
+      up === 'GLOBAL'
+    ) {
+      return up;
+    }
+    // Canada (Western provinces + Ontario)
+    if (
+      (lat >= 48.95 && lat <= 60.5 && lng >= -139.0 && lng <= -74.0) ||
+      (lat >= 41.6 && lat <= 49.0 && lng >= -84.0 && lng <= -74.0)
+    ) {
+      if (lng < -120.0) return 'BC';
+      if (lng < -110.0) return 'AB';
+      if (lng < -101.4) return 'SK';
+      if (lng < -95.15) return 'MB';
+      return 'ON';
+    }
+    // United States (Lower 48 + Alaska)
+    if (
+      (lat >= 24.0 && lat < 49.0 && lng >= -125.0 && lng <= -66.0) ||
+      (lat >= 51.0 && lat <= 72.0 && lng >= -170.0 && lng <= -130.0)
+    ) {
+      return 'US';
+    }
+    // UK & UK Continental Shelf
+    if (lat >= 49.5 && lat <= 62.0 && lng >= -10.5 && lng <= 3.0) {
+      return 'UK';
+    }
+    // Norway & Norwegian Continental Shelf
+    if (lat >= 56.0 && lat <= 74.5 && lng > 3.0 && lng <= 32.0) {
+      return 'NO';
+    }
+    // Australia
+    if (lat >= -44.5 && lat <= -9.0 && lng >= 111.0 && lng <= 156.0) {
+      return 'AU';
+    }
+    return 'GLOBAL';
+  }
+
+  async function fetchOverpassEnergy(
+    south: number,
+    west: number,
+    north: number,
+    east: number,
+    includeWells: boolean,
+    includePipelines: boolean,
+    regionLabel: string
+  ): Promise<{ wells: unknown[]; pipelines: unknown[] }> {
+    const bbox = `${south.toFixed(5)},${west.toFixed(5)},${north.toFixed(5)},${east.toFixed(5)}`;
+    const clauses: string[] = [];
+    if (includePipelines) {
+      clauses.push(`way["man_made"="pipeline"](${bbox});`);
+    }
+    if (includeWells) {
+      clauses.push(`nwr["man_made"~"petroleum_well|pumpjack"](${bbox});`);
+      clauses.push(`nwr["industrial"="wellsite"](${bbox});`);
+    }
+    if (clauses.length === 0) return { wells: [], pipelines: [] };
+
+    const ql = `[out:json][timeout:18];(${clauses.join('')});out geom 300;`;
+    const endpoints = [
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+      'https://overpass-api.de/api/interpreter',
+    ];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let elements: any[] = [];
+    for (const ep of endpoints) {
+      try {
+        const resp = await fetch(ep, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'MyGeoCenter/1.0',
+          },
+          body: `data=${encodeURIComponent(ql)}`,
+        });
+        const ct = resp.headers.get('content-type') || '';
+        if (!resp.ok || !ct.includes('json')) continue;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const data = (await resp.json()) as { elements?: any[] };
+        if (Array.isArray(data.elements)) {
+          elements = data.elements;
+          break;
+        }
+      } catch {
+        // try next mirror
+      }
+    }
+
+    const wells: unknown[] = [];
+    const pipelines: unknown[] = [];
+
+    for (const el of elements) {
+      const t = el.tags || {};
+      if (t.man_made === 'pipeline' && el.type === 'way' && Array.isArray(el.geometry) && el.geometry.length >= 2) {
+        const coords = el.geometry.map((g: { lon: number; lat: number }) => [g.lon, g.lat]);
+        pipelines.push({
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: coords },
+          properties: {
+            Company: t.operator || t.owner || 'OpenStreetMap Mapped',
+            Region: regionLabel,
+            licence_no: t.ref || t.name || `OSM-${el.id}`,
+            substance: t.substance || t.type || 'Pipeline',
+            status: t.status || t.location || 'Active',
+            ...(t.diameter ? { diameter: String(t.diameter) } : {}),
+            Source: 'OpenStreetMap Global',
+          },
+        });
+      } else if (
+        t.man_made === 'petroleum_well' ||
+        t.man_made === 'pumpjack' ||
+        t.industrial === 'wellsite'
+      ) {
+        let pLat = typeof el.lat === 'number' ? el.lat : el.center?.lat;
+        let pLon = typeof el.lon === 'number' ? el.lon : el.center?.lon;
+        if ((typeof pLat !== 'number' || typeof pLon !== 'number') && Array.isArray(el.geometry) && el.geometry.length > 0) {
+          pLat = el.geometry.reduce((s: number, g: { lat: number }) => s + g.lat, 0) / el.geometry.length;
+          pLon = el.geometry.reduce((s: number, g: { lon: number }) => s + g.lon, 0) / el.geometry.length;
+        }
+        if (typeof pLat === 'number' && typeof pLon === 'number') {
+          wells.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [pLon, pLat] },
+            properties: {
+              Company: t.operator || t.owner || 'OpenStreetMap Mapped',
+              Region: regionLabel,
+              Well_Name: t.name || t.ref || `Well #${el.id}`,
+              Well_Type: t.substance || t.man_made || 'Petroleum Well',
+              Status: t.status || 'Mapped',
+              Source: 'OpenStreetMap Global',
+            },
+          });
+        }
+      }
+    }
+
+    return { wells, pipelines };
+  }
+
+  function sanitizeSqlText(s: string): string {
+    return s.replace(/'/g, "''").replace(/[;\\]/g, '').trim().slice(0, 80);
+  }
+
+  app.get('/api/v1/energy/search', async (req, res) => {
+    try {
+      const lsdQuery = String(req.query.lsd || '').trim();
+      let lat = Number(req.query.lat);
+      let lng = Number(req.query.lng);
+      let anchorLabel = '';
+
+      if (lsdQuery) {
+        const parsed = parseLsdString(lsdQuery);
+        if (!parsed) {
+          res.status(400).json({ error: 'Invalid LSD format. Example: 13-19-38-27-W4' });
+          return;
+        }
+        anchorLabel = parsed.normalized;
+        // Prefer official ATS center if Alberta
+        let resolvedCenter = lsdToGps(parsed).center;
+        if (parsed.direction === 'W' && [4, 5, 6].includes(parsed.meridian)) {
+          const baseWhere = `M=${parsed.meridian} AND RGE=${parsed.range} AND TWP=${parsed.township} AND SEC=${parsed.section}`;
+          const feat =
+            (parsed.lsd !== undefined
+              ? await queryAtsLayer(20, { where: `${baseWhere} AND LS=${parsed.lsd}` })
+              : null) || (await queryAtsLayer(18, { where: baseWhere }));
+          if (feat?.geometry) {
+            const b = geojsonCenterAndBox(feat.geometry);
+            resolvedCenter = { lat: b.centerLat, lng: b.centerLng };
+          }
+        }
+        lat = resolvedCenter.lat;
+        lng = resolvedCenter.lng;
+      }
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        res.status(400).json({ error: 'Provide an LSD or valid lat/lng coordinates to filter around.' });
+        return;
+      }
+
+      const radiusKm = Math.min(20, Math.max(0.5, Number(req.query.radiusKm || 3)));
+      const province = detectRegion(lat, lng, String(req.query.province || 'AUTO'));
+      const includeWells = req.query.includeWells !== 'false';
+      const includePipelines = req.query.includePipelines !== 'false';
+      const company = sanitizeSqlText(String(req.query.company || ''));
+      const substance = sanitizeSqlText(String(req.query.substance || ''));
+      const status = sanitizeSqlText(String(req.query.status || ''));
+      const wellType = sanitizeSqlText(String(req.query.wellType || ''));
+
+      // Compute tight bounding box in WGS 84 around anchor
+      const dLat = radiusKm / 111.32;
+      const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
+      const south = lat - dLat;
+      const north = lat + dLat;
+      const west = lng - dLng;
+      const east = lng + dLng;
+      const envelope = `${west},${south},${east},${north}`;
+
+      const fetchGeoJson = async (
+        url: string,
+        where: string,
+        outFields: string
+      ): Promise<{ type: 'FeatureCollection'; features: unknown[] }> => {
+        const qs = new URLSearchParams({
+          where,
+          geometry: envelope,
+          geometryType: 'esriGeometryEnvelope',
+          inSR: '4326',
+          spatialRel: 'esriSpatialRelIntersects',
+          outFields,
+          outSR: '4326',
+          resultRecordCount: '400',
+          f: 'geojson',
+        });
+        try {
+          const resp = await fetch(`${url}?${qs.toString()}`);
+          if (!resp.ok) return { type: 'FeatureCollection', features: [] };
+          const json = (await resp.json()) as { type?: string; features?: unknown[] };
+          return json?.type === 'FeatureCollection' && Array.isArray(json.features)
+            ? { type: 'FeatureCollection', features: json.features }
+            : { type: 'FeatureCollection', features: [] };
+        } catch {
+          return { type: 'FeatureCollection', features: [] };
+        }
+      };
+
+      // ---- Global, Ocean Offshore & International Official Feeds (US, UK, NO, AU, OCEAN, GLOBAL) ----
+      if (
+        province === 'US' ||
+        province === 'UK' ||
+        province === 'NO' ||
+        province === 'AU' ||
+        province === 'OCEAN' ||
+        province === 'GLOBAL'
+      ) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let normWells: any[] = [];
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let normPipes: any[] = [];
+
+        if (province === 'OCEAN') {
+          // Query official offshore ocean pipeline feeds (BOEM Gulf, UK NSTA, Norway NOD, Australia Offshore) + Global Subsea OSM
+          const [boemRaw, ukRaw, noRaw, auOilRaw, auGasRaw, osmSub] = await Promise.all([
+            includePipelines && lat >= 18 && lat <= 32 && lng >= -99 && lng <= -80
+              ? fetchGeoJson(BOEM_GULF_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines && lat >= 49 && lat <= 63 && lng >= -11 && lng <= 4
+              ? fetchGeoJson(UK_OFFSHORE_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines && lat >= 55 && lat <= 75 && lng >= 1 && lng <= 32
+              ? fetchGeoJson(NO_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines && lat >= -45 && lat <= -9 && lng >= 110 && lng <= 158
+              ? fetchGeoJson(AU_OIL_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines && lat >= -45 && lat <= -9 && lng >= 110 && lng <= 158
+              ? fetchGeoJson(AU_GAS_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            fetchOverpassEnergy(south, west, north, east, includeWells, includePipelines, 'Ocean / Offshore'),
+          ]);
+
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const boemPipes = (boemRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.SDE_COMPANY_DESG || 'BOEM Offshore Operator').trim(),
+                Region: 'Ocean · Gulf of Mexico',
+                licence_no: String(p.SEGMENT_NUM || p.ROW_NUMBER || '').trim(),
+                substance: String(p.PROD_CODE || 'Offshore Oil/Gas').trim(),
+                diameter: p.PPL_SIZE_CODE ? `${p.PPL_SIZE_CODE}"` : '',
+                status: String(p.STATUS_CODE || 'Active').trim(),
+                Source: 'US BOEM Offshore',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const ukPipes = (ukRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.REP_GROUP || p.PIPE_SYS || 'UK NSTA Offshore').trim(),
+                Region: 'Ocean · UK North Sea',
+                licence_no: String(p.NSTAPIPNO || p.PIPE_NAME || '').trim(),
+                substance: String(p.FLUID || 'Offshore Pipeline').trim(),
+                status: String(p.STATUS || '').trim(),
+                Source: 'UK NSTA Offshore',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const noPipes = (noRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.cmpLongName || 'Norway NOD Offshore').trim(),
+                Region: 'Ocean · Norwegian Sea',
+                licence_no: String(p.pplName || '').trim(),
+                substance: String(p.pplMedium || 'Offshore Pipeline').trim(),
+                status: String(p.pplCurrentPhase || '').trim(),
+                Source: 'Norway NOD Offshore',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const auPipes = [...(auOilRaw.features as any[]), ...(auGasRaw.features as any[])].map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.operator || 'Geoscience Australia Offshore').trim(),
+                Region: 'Ocean · Australia',
+                licence_no: String(p.licence || p.feature_name || '').trim(),
+                substance: String(p.feature_type || 'Offshore Pipeline').trim(),
+                status: String(p.status || '').trim(),
+                Source: 'Geoscience Australia',
+              },
+            };
+          });
+          normWells = osmSub.wells;
+          normPipes = [...boemPipes, ...ukPipes, ...noPipes, ...auPipes, ...osmSub.pipelines];
+        } else if (province === 'GLOBAL') {
+          const osm = await fetchOverpassEnergy(
+            south,
+            west,
+            north,
+            east,
+            includeWells,
+            includePipelines,
+            'Global'
+          );
+          normWells = osm.wells;
+          normPipes = osm.pipelines;
+        } else if (province === 'US') {
+          const [wRaw, gasRaw, crudeRaw, boemRaw] = await Promise.all([
+            includeWells
+              ? fetchGeoJson(US_WELLS_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchGeoJson(US_GAS_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchGeoJson(US_CRUDE_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines && lat >= 18 && lat <= 32 && lng >= -99 && lng <= -80
+              ? fetchGeoJson(BOEM_GULF_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+          ]);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          normWells = (wRaw.features as any[]).map((w) => {
+            const p = w.properties || {};
+            return {
+              ...w,
+              properties: {
+                Company: String(p.OPERATOR || p.OWNER || p.NAME || 'US Well (HIFLD)').trim(),
+                Region: `US · ${p.STATE || ''}`.trim(),
+                Well_Name: String(p.NAME || p.ID || '').trim(),
+                Well_Type: String(p.TYPE || 'Oil & Gas Well').trim(),
+                Status: String(p.STATUS || '').trim(),
+                County: String(p.COUNTY || '').trim(),
+                Source: 'US HIFLD',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const gasPipes = (gasRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.Operator || 'US Natural Gas Operator').trim(),
+                Region: 'US',
+                licence_no: String(p.OBJECTID || '').trim(),
+                substance: `Natural Gas (${p.TYPEPIPE || 'Transmission'})`,
+                status: String(p.Status || 'Active').trim(),
+                Source: 'US EIA',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const crudePipes = (crudeRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.Opername || 'US Crude Oil Operator').trim(),
+                Region: 'US',
+                licence_no: String(p.Pipename || p.FID || '').trim(),
+                substance: 'Crude Oil',
+                status: 'Active',
+                Source: 'US EIA',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const boemPipes = (boemRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.SDE_COMPANY_DESG || 'US BOEM Offshore').trim(),
+                Region: 'US · Gulf Ocean',
+                licence_no: String(p.SEGMENT_NUM || p.ROW_NUMBER || '').trim(),
+                substance: String(p.PROD_CODE || 'Offshore Oil/Gas').trim(),
+                diameter: p.PPL_SIZE_CODE ? `${p.PPL_SIZE_CODE}"` : '',
+                status: String(p.STATUS_CODE || 'Active').trim(),
+                Source: 'US BOEM Offshore',
+              },
+            };
+          });
+          normPipes = [...gasPipes, ...crudePipes, ...boemPipes];
+          if (includeWells && normWells.length === 0) {
+            const osmUs = await fetchOverpassEnergy(south, west, north, east, true, false, 'US');
+            normWells = osmUs.wells;
+          }
+        } else if (province === 'UK') {
+          const [wOff, wOn, pOff, osmOn] = await Promise.all([
+            includeWells
+              ? fetchGeoJson(UK_OFFSHORE_WELLS_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includeWells
+              ? fetchGeoJson(UK_ONSHORE_WELLS_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchGeoJson(UK_OFFSHORE_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchOverpassEnergy(south, west, north, east, false, true, 'UK')
+              : Promise.resolve({ wells: [], pipelines: [] }),
+          ]);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          normWells = [...(wOff.features as any[]), ...(wOn.features as any[])].map((w) => {
+            const p = w.properties || {};
+            return {
+              ...w,
+              properties: {
+                Company: String(p.OPERATOR || p.WELLORIGIN || 'UK NSTA').trim(),
+                Region: 'UK',
+                Well_Name: String(p.WELLREGNO || p.PARENTWELL || '').trim(),
+                Well_Type: String(p.DEVTYPE || p.ORIGINTENT || 'Wellbore').trim(),
+                Status: String(p.WELLOPSTAT || p.COMPLESTAT || p.ORIGINSTAT || '').trim(),
+                Source: 'UK NSTA',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const nstaPipes = (pOff.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.REP_GROUP || p.PIPE_SYS || 'UK NSTA Operator').trim(),
+                Region: 'UK',
+                licence_no: String(p.NSTAPIPNO || p.PIPE_NAME || '').trim(),
+                substance: String(p.FLUID || p.INF_TYPE || 'Pipeline').trim(),
+                status: String(p.STATUS || '').trim(),
+                Source: 'UK NSTA',
+              },
+            };
+          });
+          normPipes = [...nstaPipes, ...osmOn.pipelines];
+        } else if (province === 'NO') {
+          const [wRaw, pRaw] = await Promise.all([
+            includeWells
+              ? fetchGeoJson(NO_WELLS_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchGeoJson(NO_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+          ]);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          normWells = (wRaw.features as any[]).map((w) => {
+            const p = w.properties || {};
+            return {
+              ...w,
+              properties: {
+                Company: String(p.wlbDrillingOperator || 'Norwegian Offshore Directorate').trim(),
+                Region: 'Norway',
+                Well_Name: String(p.wlbWellboreName || p.wlbWell || '').trim(),
+                Licence: String(p.wlbProductionLicence || '').trim(),
+                Well_Type: String(p.wlbPurpose || 'Wellbore').trim(),
+                Status: String(p.wlbStatus || '').trim(),
+                Source: 'Norway NOD',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          normPipes = (pRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.cmpLongName || p.pplBelongsToName || 'Norway NOD').trim(),
+                Region: 'Norway',
+                licence_no: String(p.pplName || p.pplMapLabel || '').trim(),
+                substance: String(p.pplMedium || p.pplMapLabel || 'Offshore Pipeline').trim(),
+                status: String(p.pplCurrentPhase || '').trim(),
+                Source: 'Norway NOD',
+              },
+            };
+          });
+        } else if (province === 'AU') {
+          const [oilRaw, gasRaw, osmWells] = await Promise.all([
+            includePipelines
+              ? fetchGeoJson(AU_OIL_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includePipelines
+              ? fetchGeoJson(AU_GAS_PIPELINES_URL, '1=1', '*')
+              : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+            includeWells
+              ? fetchOverpassEnergy(south, west, north, east, true, false, 'Australia')
+              : Promise.resolve({ wells: [], pipelines: [] }),
+          ]);
+          normWells = osmWells.wells;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const auOil = (oilRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.operator || 'Geoscience Australia').trim(),
+                Region: 'Australia',
+                licence_no: String(p.licence || p.feature_name || '').trim(),
+                substance: 'Oil Pipeline',
+                status: String(p.status || '').trim(),
+                Source: 'Geoscience Australia',
+              },
+            };
+          });
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const auGas = (gasRaw.features as any[]).map((pl) => {
+            const p = pl.properties || {};
+            return {
+              ...pl,
+              properties: {
+                Company: String(p.operator || 'Geoscience Australia').trim(),
+                Region: 'Australia',
+                licence_no: String(p.licence || p.feature_name || '').trim(),
+                substance: 'Gas Pipeline',
+                status: String(p.status || '').trim(),
+                Source: 'Geoscience Australia',
+              },
+            };
+          });
+          normPipes = [...auOil, ...auGas];
+        }
+
+        if (company) {
+          const q = company.toLowerCase();
+          normWells = normWells.filter((x) => String(x.properties?.Company || '').toLowerCase().includes(q));
+          normPipes = normPipes.filter((x) => String(x.properties?.Company || '').toLowerCase().includes(q));
+        }
+        if (substance) {
+          const q = substance.toLowerCase();
+          normPipes = normPipes.filter((x) => String(x.properties?.substance || '').toLowerCase().includes(q));
+        }
+        if (status) {
+          const q = status.toLowerCase();
+          normPipes = normPipes.filter((x) => String(x.properties?.status || '').toLowerCase().includes(q));
+        }
+
+        res.json({
+          province,
+          anchor: { label: anchorLabel || `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, radiusKm },
+          wellsCount: normWells.length,
+          pipelinesCount: normPipes.length,
+          wells: { type: 'FeatureCollection', features: normWells },
+          pipelines: { type: 'FeatureCollection', features: normPipes },
+        });
+        return;
+      }
+
+      // ---- Non-Alberta Canadian Provinces (BC, SK, MB, ON) ----
+      if (province !== 'AB') {
+        const wellUrl =
+          province === 'BC'
+            ? BC_WELLS_URL
+            : province === 'SK'
+            ? SK_WELLS_URL
+            : province === 'MB'
+            ? MB_WELLS_URL
+            : ON_WELLS_URL;
+        const pipeUrl =
+          province === 'BC'
+            ? BC_PIPELINES_URL
+            : province === 'SK'
+            ? SK_PIPELINES_URL
+            : province === 'MB'
+            ? MB_PIPELINES_URL
+            : ON_PIPELINES_URL;
+
+        const [wRaw, pRaw] = await Promise.all([
+          includeWells
+            ? fetchGeoJson(wellUrl, '1=1', '*')
+            : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+          includePipelines && pipeUrl
+            ? fetchGeoJson(pipeUrl, '1=1', '*')
+            : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+        ]);
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let normWells = (wRaw.features as any[]).map((w) => {
+          const p = w.properties || {};
+          const comp =
+            p.OPER || p.LICNSEE || p.OPERATOR || p.OPER_ABBRE || p.OPER_ABBR2 || 'Unknown';
+          const wellName = p.WELLNAME || p.WELL_NAME || '';
+          const loc = p.UWI || p.SH_LOC || p.LOCATION || p.WELL_ID || '';
+          const lic = p.LICENSE_NO || p.LICENCE_NUMBER || p.WA_NUM || '';
+          const wType = p.WELL_TYPE || p.FLUID_TYPE || p.OPS_TYPE || '';
+          const wStat = p.WELL_MODE || p.MODE_CODE || '';
+          return {
+            ...w,
+            properties: {
+              Company: String(comp).trim(),
+              Province: province,
+              ...(wellName ? { Well_Name: String(wellName).trim() } : {}),
+              ...(loc ? { Surface_Location: String(loc).trim() } : {}),
+              ...(lic ? { Licence: String(lic).trim() } : {}),
+              ...(wType ? { Well_Type: String(wType).trim() } : {}),
+              ...(wStat ? { Status: String(wStat).trim() } : {}),
+            },
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let normPipes = (pRaw.features as any[]).map((pl) => {
+          const p = pl.properties || {};
+          const comp = p.PROPONENT || p.Operator || p.OPERATOR || 'Ontario Utility / LIO';
+          const lic = p.LicenseNumber || p.PROJECT_NUMBER || p.OG_PIPELINE_SEGMENT_PERMIT_ID || p.OGF_ID || '';
+          const sub = p.LINE_TYPE_DESC || p.Substance || p.LineName || p.LINE_TYPE || p.CLASS_SUBTYPE || '';
+          const stat = p.STATUS || p.Status || p.OPERATING_STATUS_IND || '';
+          return {
+            ...pl,
+            properties: {
+              Company: String(comp).trim(),
+              Province: province,
+              licence_no: String(lic).trim(),
+              substance: String(sub).trim(),
+              status: String(stat).trim(),
+            },
+          };
+        });
+
+        if (company) {
+          const q = company.toLowerCase();
+          normWells = normWells.filter((x) => String(x.properties.Company).toLowerCase().includes(q));
+          normPipes = normPipes.filter((x) => String(x.properties.Company).toLowerCase().includes(q));
+        }
+        if (substance) {
+          const q = substance.toLowerCase();
+          normPipes = normPipes.filter((x) => String(x.properties.substance).toLowerCase().includes(q));
+        }
+        if (status) {
+          const q = status.toLowerCase();
+          normPipes = normPipes.filter((x) => String(x.properties.status).toLowerCase().includes(q));
+        }
+
+        res.json({
+          province,
+          anchor: { label: anchorLabel || `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, radiusKm },
+          wellsCount: normWells.length,
+          pipelinesCount: normPipes.length,
+          wells: { type: 'FeatureCollection', features: normWells },
+          pipelines: { type: 'FeatureCollection', features: normPipes },
+        });
+        return;
+      }
+
+      // ---- Alberta (Official AER Wells + Facilities + Pipelines) ----
+      const wellWhereParts = ['1=1'];
+      if (wellType) {
+        wellWhereParts.push(
+          `(UPPER(Well_Type) LIKE UPPER('%${wellType}%') OR UPPER(Well_Category) LIKE UPPER('%${wellType}%'))`
+        );
+      }
+
+      const pipeWhereParts = ['1=1'];
+      if (company) pipeWhereParts.push(`UPPER(company_name) LIKE UPPER('%${company}%')`);
+      if (substance) pipeWhereParts.push(`UPPER(substance) LIKE UPPER('%${substance}%')`);
+      if (status) pipeWhereParts.push(`UPPER(status) LIKE UPPER('%${status}%')`);
+
+      const [wellsRaw, pipelinesRaw, facilitiesRaw] = await Promise.all([
+        includeWells
+          ? fetchGeoJson(
+              AER_WELLS_URL,
+              wellWhereParts.join(' AND '),
+              'Well_Type,Well_Category,Surface_Location,Well_Symbol'
+            )
+          : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+        includePipelines || includeWells
+          ? fetchGeoJson(
+              AER_PIPELINES_URL,
+              includePipelines ? pipeWhereParts.join(' AND ') : '1=1',
+              'licence_no,company_name,status,substance'
+            )
+          : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+        includeWells
+          ? fetchGeoJson(
+              AER_FACILITIES_URL,
+              '1=1',
+              'FAC_ID,FAC_NAME,OPERATOR,FAC_SUB_TY,FAC_STATUS,ats_label'
+            )
+          : Promise.resolve({ type: 'FeatureCollection' as const, features: [] }),
+      ]);
+
+      // Build fast lookup for facility operators (by normalized LSD & spatial proximity)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const facList = (facilitiesRaw.features as any[]).filter((f) => f.geometry?.coordinates);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const pipeList = (pipelinesRaw.features as any[]).filter((f) => f.geometry?.coordinates);
+
+      const sqDistDeg = (lng1: number, lat1: number, lng2: number, lat2: number) => {
+        const dx = (lng1 - lng2) * Math.cos((lat1 * Math.PI) / 180);
+        const dy = lat1 - lat2;
+        return dx * dx + dy * dy;
+      };
+
+      const minPipeDistSq = (lng: number, lat: number, geom: { type: string; coordinates: unknown }): number => {
+        let best = Infinity;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const scan = (c: any) => {
+          if (!Array.isArray(c)) return;
+          if (typeof c[0] === 'number' && typeof c[1] === 'number') {
+            const d = sqDistDeg(lng, lat, c[0], c[1]);
+            if (d < best) best = d;
+            return;
+          }
+          for (const item of c) scan(item);
+        };
+        scan(geom.coordinates);
+        return best;
+      };
+
+      // Enrich every well with associated Company (from matching AER Facility or nearest connected Pipeline)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let enrichedWells = (wellsRaw.features as any[]).map((w) => {
+        const props = w.properties || {};
+        const coords = w.geometry?.coordinates;
+        let associatedCompany = '';
+        let associatedFacility = '';
+        let companySource = '';
+
+        if (Array.isArray(coords) && coords.length >= 2) {
+          const [wLng, wLat] = coords;
+          const surfNorm = String(props.Surface_Location || '').replace(/[^0-9A-Z]/gi, '').toUpperCase();
+
+          // 1. Exact LSD match or nearest AER Facility (~350m => 0.0032 deg)
+          let bestFac = null;
+          let bestFacDist = 0.0032 * 0.0032;
+          for (const fac of facList) {
+            const fp = fac.properties || {};
+            if (!fp.OPERATOR) continue;
+            const facNorm = String(fp.ats_label || '').replace(/[^0-9A-Z]/gi, '').toUpperCase();
+            if (surfNorm && facNorm && surfNorm === facNorm) {
+              bestFac = fac;
+              bestFacDist = 0;
+              break;
+            }
+            const [fLng, fLat] = fac.geometry.coordinates;
+            const d = sqDistDeg(wLng, wLat, fLng, fLat);
+            if (d < bestFacDist) {
+              bestFacDist = d;
+              bestFac = fac;
+            }
+          }
+
+          if (bestFac?.properties?.OPERATOR) {
+            associatedCompany = String(bestFac.properties.OPERATOR).trim();
+            associatedFacility = String(bestFac.properties.FAC_NAME || '').trim();
+            companySource = 'AER Facility';
+          } else {
+            // 2. Nearest connected AER Pipeline (~500m => 0.0045 deg)
+            let bestPipe = null;
+            let bestPipeDist = 0.0045 * 0.0045;
+            for (const pipe of pipeList) {
+              const pp = pipe.properties || {};
+              if (!pp.company_name) continue;
+              const d = minPipeDistSq(wLng, wLat, pipe.geometry);
+              if (d < bestPipeDist) {
+                bestPipeDist = d;
+                bestPipe = pipe;
+              }
+            }
+            if (bestPipe?.properties?.company_name) {
+              associatedCompany = String(bestPipe.properties.company_name).trim();
+              companySource = 'Connected Pipeline';
+            }
+          }
+        }
+
+        return {
+          ...w,
+          properties: {
+            Company: associatedCompany || 'Unknown / Unlinked',
+            ...(associatedFacility ? { Facility: associatedFacility } : {}),
+            ...(companySource ? { Company_Source: companySource } : {}),
+            Surface_Location: props.Surface_Location ?? '',
+            Well_Type: props.Well_Type ?? '',
+            Well_Category: props.Well_Category ?? '',
+          },
+        };
+      });
+
+      if (company) {
+        const qComp = company.toLowerCase();
+        enrichedWells = enrichedWells.filter((w) =>
+          String(w.properties?.Company || '').toLowerCase().includes(qComp)
+        );
+      }
+
+      // Normalize pipeline properties so Company appears first
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const enrichedPipelines = includePipelines
+        ? (pipelinesRaw.features as any[]).map((p) => {
+            const pp = p.properties || {};
+            return {
+              ...p,
+              properties: {
+                Company: pp.company_name || 'Unknown',
+                licence_no: pp.licence_no ?? '',
+                substance: pp.substance ?? '',
+                status: pp.status ?? '',
+              },
+            };
+          })
+        : [];
+
+      const wells = { type: 'FeatureCollection' as const, features: enrichedWells };
+      const pipelines = { type: 'FeatureCollection' as const, features: enrichedPipelines };
+
+      res.json({
+        province: 'AB',
+        anchor: {
+          label: anchorLabel || `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+          lat,
+          lng,
+          radiusKm,
+        },
+        wellsCount: wells.features.length,
+        pipelinesCount: pipelines.features.length,
+        wells,
+        pipelines,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Wells & pipelines search failed.',
+      });
+    }
+  });
+
+  // ==================== Worldwide Cell Towers (Filter-Only Radius Search) ====================
+
+  app.get('/api/v1/infra/cell-towers', async (req, res) => {
+    try {
+      const lsdQuery = String(req.query.lsd || '').trim();
+      let lat = Number(req.query.lat);
+      let lng = Number(req.query.lng);
+      let anchorLabel = '';
+
+      if (lsdQuery) {
+        const parsed = parseLsdString(lsdQuery);
+        if (parsed) {
+          const c = lsdToGps(parsed).center;
+          lat = c.lat;
+          lng = c.lng;
+          anchorLabel = parsed.normalized;
+        }
+      }
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        res.status(400).json({ error: 'Provide valid lat/lng coordinates or an LSD.' });
+        return;
+      }
+
+      const radiusKm = Math.min(25, Math.max(0.5, Number(req.query.radiusKm || 5)));
+      const operatorFilter = String(req.query.operator || '').trim().toLowerCase();
+      const dLat = radiusKm / 111.32;
+      const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
+      const south = lat - dLat;
+      const north = lat + dLat;
+      const west = lng - dLng;
+      const east = lng + dLng;
+      const bbox = `${south.toFixed(5)},${west.toFixed(5)},${north.toFixed(5)},${east.toFixed(5)}`;
+
+      const ql = `[out:json][timeout:18];(nwr["man_made"~"mast|tower"]["tower:type"="communication"](${bbox});nwr["communication:mobile_phone"="yes"](${bbox});nwr["telecom"="antenna"](${bbox}););out geom 300;`;
+      const endpoints = [
+        'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+        'https://overpass-api.de/api/interpreter',
+      ];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let elements: any[] = [];
+      for (const ep of endpoints) {
+        try {
+          const r = await fetch(ep, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'User-Agent': 'MyGeoCenter/1.0',
+            },
+            body: `data=${encodeURIComponent(ql)}`,
+          });
+          const ct = r.headers.get('content-type') || '';
+          if (!r.ok || !ct.includes('json')) continue;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const d = (await r.json()) as { elements?: any[] };
+          if (Array.isArray(d.elements)) {
+            elements = d.elements;
+            break;
+          }
+        } catch {
+          // next mirror
+        }
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let features: any[] = [];
+      for (const el of elements) {
+        const t = el.tags || {};
+        let pLat = typeof el.lat === 'number' ? el.lat : el.center?.lat;
+        let pLon = typeof el.lon === 'number' ? el.lon : el.center?.lon;
+        if ((typeof pLat !== 'number' || typeof pLon !== 'number') && Array.isArray(el.geometry) && el.geometry.length > 0) {
+          pLat = el.geometry.reduce((s: number, g: { lat: number }) => s + g.lat, 0) / el.geometry.length;
+          pLon = el.geometry.reduce((s: number, g: { lon: number }) => s + g.lon, 0) / el.geometry.length;
+        }
+        if (typeof pLat !== 'number' || typeof pLon !== 'number') continue;
+        const techParts = [
+          t['communication:5g'] === 'yes' ? '5G' : '',
+          t['communication:lte'] === 'yes' ? 'LTE/4G' : '',
+          t['communication:umts'] === 'yes' ? '3G' : '',
+          t['communication:gsm'] === 'yes' ? 'GSM' : '',
+          t['communication:mobile_phone'] === 'yes' ? 'Mobile' : '',
+        ].filter(Boolean);
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [pLon, pLat] },
+          properties: {
+            Name: t.name || t.ref || `Cell Tower #${el.id}`,
+            Operator: t.operator || t.owner || 'Telecom Carrier',
+            Tower_Type: t['tower:type'] || t.man_made || 'Communication Tower',
+            Technology: techParts.join(', ') || 'Cellular / RF',
+            ...(t.height ? { Height: String(t.height) } : {}),
+            Latitude: Number(pLat.toFixed(6)),
+            Longitude: Number(pLon.toFixed(6)),
+            Source: 'OpenStreetMap Telecom',
+          },
+        });
+      }
+
+      // If in the US and OSM returned few towers, supplement with HIFLD Cellular Towers
+      if (features.length < 5 && lat >= 24 && lat <= 50 && lng >= -125 && lng <= -66) {
+        try {
+          const qs = new URLSearchParams({
+            where: '1=1',
+            geometry: `${west},${south},${east},${north}`,
+            geometryType: 'esriGeometryEnvelope',
+            inSR: '4326',
+            spatialRel: 'esriSpatialRelIntersects',
+            outFields: '*',
+            outSR: '4326',
+            resultRecordCount: '250',
+            f: 'geojson',
+          });
+          const hr = await fetch(`${HIFLD_CELL_TOWERS_URL}?${qs.toString()}`);
+          if (hr.ok) {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const hd = (await hr.json()) as { features?: any[] };
+            if (Array.isArray(hd.features)) {
+              for (const f of hd.features) {
+                const p = f.properties || {};
+                features.push({
+                  ...f,
+                  properties: {
+                    Name: String(p.CALLSIGN || p.LICENSEE || p.ID || 'US Cell Tower').trim(),
+                    Operator: String(p.LICENSEE || p.OWNER || 'US Carrier').trim(),
+                    Tower_Type: String(p.STRUC_TYPE || 'Cellular Tower').trim(),
+                    Technology: String(p.SERVICE || 'Cellular').trim(),
+                    Source: 'US HIFLD Cellular',
+                  },
+                });
+              }
+            }
+          }
+        } catch {
+          // ignore HIFLD error
+        }
+      }
+
+      if (operatorFilter) {
+        features = features.filter(
+          (f) =>
+            String(f.properties?.Operator || '').toLowerCase().includes(operatorFilter) ||
+            String(f.properties?.Name || '').toLowerCase().includes(operatorFilter)
+        );
+      }
+
+      res.json({
+        anchor: { label: anchorLabel || `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, radiusKm },
+        count: features.length,
+        towers: { type: 'FeatureCollection', features: features.slice(0, 400) },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Cell tower lookup failed.',
+      });
+    }
+  });
+
+  // ==================== Real-Time Live AIS Ships (Global AISStream + Digitraffic) ====================
+
+  interface CachedAisShip {
+    mmsi: number;
+    lat: number;
+    lng: number;
+    name: string;
+    shipType?: number;
+    sog: number;
+    cog: number;
+    heading?: number;
+    navStat?: number;
+    destination?: string;
+    callSign?: string;
+    imo?: number;
+    draught?: number;
+    updatedMs: number;
+  }
+
+  const globalAisCache = new Map<number, CachedAisShip>();
+  let aisStreamStarted = false;
+
+  function ensureGlobalAisStream() {
+    const apiKey = (process.env.AISSTREAM_API_KEY || '').trim();
+    if (!apiKey || aisStreamStarted || typeof WebSocket === 'undefined') return;
+    aisStreamStarted = true;
+
+    const connect = () => {
+      try {
+        const ws = new WebSocket('wss://stream.aisstream.io/v0/stream');
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              APIKey: apiKey,
+              BoundingBoxes: [[[-90, -180], [90, 180]]],
+              FilterMessageTypes: ['PositionReport', 'ShipStaticData'],
+            })
+          );
+        };
+        ws.onmessage = (ev) => {
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const msg = JSON.parse(String(ev.data)) as any;
+            const meta = msg.MetaData || {};
+            const mmsi = Number(meta.MMSI || 0);
+            if (!mmsi) return;
+            const prev = globalAisCache.get(mmsi);
+            if (msg.MessageType === 'PositionReport' && msg.Message?.PositionReport) {
+              const pr = msg.Message.PositionReport;
+              const lat = Number(pr.Latitude ?? meta.latitude);
+              const lng = Number(pr.Longitude ?? meta.longitude);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
+              globalAisCache.set(mmsi, {
+                mmsi,
+                lat,
+                lng,
+                name: String(meta.ShipName || prev?.name || `MMSI ${mmsi}`).trim(),
+                shipType: prev?.shipType,
+                sog: Number(pr.Sog ?? 0),
+                cog: Number(pr.Cog ?? 0),
+                heading: typeof pr.TrueHeading === 'number' && pr.TrueHeading < 360 ? pr.TrueHeading : prev?.heading,
+                navStat: typeof pr.NavigationalStatus === 'number' ? pr.NavigationalStatus : prev?.navStat,
+                destination: prev?.destination,
+                callSign: prev?.callSign,
+                imo: prev?.imo,
+                draught: prev?.draught,
+                updatedMs: Date.now(),
+              });
+            } else if (msg.MessageType === 'ShipStaticData' && msg.Message?.ShipStaticData && prev) {
+              const sd = msg.Message.ShipStaticData;
+              prev.name = String(sd.Name || meta.ShipName || prev.name).trim();
+              if (sd.Type) prev.shipType = Number(sd.Type);
+              if (sd.Destination) prev.destination = String(sd.Destination).trim();
+              if (sd.CallSign) prev.callSign = String(sd.CallSign).trim();
+              if (sd.ImoNumber) prev.imo = Number(sd.ImoNumber);
+              if (sd.MaximumStaticDraught) prev.draught = Number(sd.MaximumStaticDraught);
+              prev.updatedMs = Date.now();
+            }
+            // Keep cache bounded & fresh
+            if (globalAisCache.size > 4000) {
+              const cutoff = Date.now() - 15 * 60 * 1000;
+              for (const [k, v] of globalAisCache.entries()) {
+                if (v.updatedMs < cutoff) globalAisCache.delete(k);
+              }
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        ws.onclose = () => {
+          setTimeout(connect, 10000);
+        };
+        ws.onerror = () => {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        setTimeout(connect, 15000);
+      }
+    };
+    connect();
+  }
+
+  function decodeAisShipType(code?: number): string {
+    if (!code) return 'Vessel';
+    if (code >= 70 && code <= 79) return 'Cargo';
+    if (code >= 80 && code <= 89) return 'Tanker';
+    if (code >= 60 && code <= 69) return 'Passenger / Ferry';
+    if (code === 30) return 'Fishing';
+    if (code === 31 || code === 32 || code === 52) return 'Tug / Towing';
+    if (code >= 40 && code <= 49) return 'High Speed Craft';
+    if (code === 36 || code === 37) return 'Sailing / Pleasure';
+    if (code === 50) return 'Pilot Vessel';
+    if (code === 51) return 'Search & Rescue';
+    if (code === 35) return 'Military';
+    return `Vessel (Type ${code})`;
+  }
+
+  function decodeAisNavStat(code?: number): string {
+    switch (code) {
+      case 0: return 'Under way (engine)';
+      case 1: return 'At anchor';
+      case 2: return 'Not under command';
+      case 3: return 'Restricted maneuverability';
+      case 5: return 'Moored';
+      case 7: return 'Engaged in fishing';
+      case 8: return 'Under way (sailing)';
+      default: return 'Active AIS';
+    }
+  }
+
+  app.get('/api/v1/marine/ships', async (req, res) => {
+    try {
+      ensureGlobalAisStream();
+      const lat = Number(req.query.lat);
+      const lng = Number(req.query.lng);
+      const radiusKm = Number(req.query.radiusKm || 0);
+      const searchFilter = String(req.query.q || '').trim().toLowerCase();
+      const shipTypeFilter = String(req.query.shipType || '').trim().toLowerCase();
+
+      const hasGlobalKey = Boolean((process.env.AISSTREAM_API_KEY || '').trim());
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let ships: any[] = [];
+      let totalLive = 0;
+
+      // 1. Worldwide live ships from AISStream.io (if AISSTREAM_API_KEY is set in .env)
+      if (globalAisCache.size > 0) {
+        const cutoff = Date.now() - 20 * 60 * 1000;
+        for (const v of globalAisCache.values()) {
+          if (v.updatedMs < cutoff) continue;
+          ships.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [v.lng, v.lat] },
+            properties: {
+              Name: v.name || `MMSI ${v.mmsi}`,
+              MMSI: String(v.mmsi),
+              Ship_Type: decodeAisShipType(v.shipType),
+              Speed_kn: Number(v.sog.toFixed(1)),
+              Course_deg: Number(v.cog.toFixed(1)),
+              Heading_deg: v.heading !== undefined ? v.heading : '—',
+              Nav_Status: decodeAisNavStat(v.navStat),
+              ...(v.destination ? { Destination: v.destination } : {}),
+              ...(v.callSign ? { Call_Sign: v.callSign } : {}),
+              ...(v.imo ? { IMO: String(v.imo) } : {}),
+              ...(v.draught ? { Draught_m: Number(v.draught.toFixed(1)) } : {}),
+              Updated: new Date(v.updatedMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+              Longitude: Number(v.lng.toFixed(5)),
+              Latitude: Number(v.lat.toFixed(5)),
+              Source: 'Global Live AIS',
+            },
+          });
+        }
+        totalLive += ships.length;
+      }
+
+      // 2. Free public Digitraffic Marine AIS (Baltic / Northern Europe — always available with zero key)
+      if (ships.length < 150) {
+        const fromMs = Date.now() - 15 * 60 * 1000;
+        const headers = {
+          'Accept-Encoding': 'gzip',
+          'Digitraffic-User': 'MyGeoCenter/1.0',
+        };
+        const [locResp, metaResp] = await Promise.all([
+          fetch(`https://meri.digitraffic.fi/api/ais/v1/locations?from=${fromMs}`, { headers }).catch(() => null),
+          fetch('https://meri.digitraffic.fi/api/ais/v1/vessels', { headers }).catch(() => null),
+        ]);
+
+        if (locResp && locResp.ok) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const locData = (await locResp.json()) as { features?: any[] };
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const metaList = metaResp && metaResp.ok ? ((await metaResp.json()) as any[]) : [];
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const metaByMmsi = new Map<number, any>();
+          if (Array.isArray(metaList)) {
+            for (const v of metaList) {
+              if (v?.mmsi) metaByMmsi.set(Number(v.mmsi), v);
+            }
+          }
+
+          const rawFeatures = Array.isArray(locData.features) ? locData.features : [];
+          totalLive += rawFeatures.length;
+          const seenMmsi = new Set(ships.map((s) => s.properties.MMSI));
+          for (const f of rawFeatures) {
+            const p = f.properties || {};
+            const mmsi = Number(f.mmsi || p.mmsi || 0);
+            if (!mmsi || seenMmsi.has(String(mmsi))) continue;
+            const meta = metaByMmsi.get(mmsi) || {};
+            const coords = f.geometry?.coordinates || [0, 0];
+            const shipType = decodeAisShipType(meta.shipType);
+            const updatedIso = p.timestampExternal
+              ? new Date(Number(p.timestampExternal)).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+              : 'Live';
+            ships.push({
+              type: 'Feature',
+              geometry: f.geometry,
+              properties: {
+                Name: String(meta.name || `MMSI ${mmsi}`).trim(),
+                MMSI: String(mmsi),
+                Ship_Type: shipType,
+                Speed_kn: typeof p.sog === 'number' ? Number(p.sog.toFixed(1)) : 0,
+                Course_deg: typeof p.cog === 'number' ? Number(p.cog.toFixed(1)) : 0,
+                Heading_deg: typeof p.heading === 'number' && p.heading < 360 ? p.heading : '—',
+                Nav_Status: decodeAisNavStat(p.navStat),
+                ...(meta.destination ? { Destination: String(meta.destination).trim() } : {}),
+                ...(meta.callSign ? { Call_Sign: String(meta.callSign).trim() } : {}),
+                ...(meta.imo ? { IMO: String(meta.imo) } : {}),
+                ...(meta.draught ? { Draught_m: Number((meta.draught / 10).toFixed(1)) } : {}),
+                Updated: updatedIso,
+                Longitude: Number(Number(coords[0]).toFixed(5)),
+                Latitude: Number(Number(coords[1]).toFixed(5)),
+                Source: 'Live Marine AIS (Baltic)',
+              },
+            });
+          }
+        }
+      }
+
+      // Optional spatial filter if radiusKm > 0 and lat/lng are provided
+      if (radiusKm > 0 && Number.isFinite(lat) && Number.isFinite(lng)) {
+        const dLat = radiusKm / 111.32;
+        const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
+        const inBox = ships.filter((s) => {
+          const [sLng, sLat] = s.geometry?.coordinates || [0, 0];
+          return sLat >= lat - dLat && sLat <= lat + dLat && sLng >= lng - dLng && sLng <= lng + dLng;
+        });
+        if (inBox.length > 0) ships = inBox;
+      }
+
+      if (searchFilter) {
+        ships = ships.filter(
+          (s) =>
+            String(s.properties?.Name || '').toLowerCase().includes(searchFilter) ||
+            String(s.properties?.MMSI || '').includes(searchFilter) ||
+            String(s.properties?.Destination || '').toLowerCase().includes(searchFilter)
+        );
+      }
+      if (shipTypeFilter) {
+        ships = ships.filter((s) =>
+          String(s.properties?.Ship_Type || '').toLowerCase().includes(shipTypeFilter)
+        );
+      }
+
+      const capped = ships.slice(0, 400);
+      res.json({
+        updatedAt: new Date().toISOString(),
+        coverage: hasGlobalKey && globalAisCache.size > 0 ? 'global' : 'baltic',
+        totalLive,
+        count: capped.length,
+        ships: { type: 'FeatureCollection', features: capped },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Live ship AIS lookup failed.',
+      });
+    }
+  });
+
+  // ==================== Pipeline / Line Elevation Profile (Open-Meteo DEM) ====================
+
+  app.post('/api/v1/elevation/profile', async (req, res) => {
+    try {
+      const samples = req.body?.samples as { lng: number; lat: number; distanceM: number }[];
+      if (!Array.isArray(samples) || samples.length < 2) {
+        res.status(400).json({ error: 'Provide at least 2 sampled line points.' });
+        return;
+      }
+      const trimmed = samples.slice(0, 80);
+      const lats = trimmed.map((p) => Number(p.lat).toFixed(5)).join(',');
+      const lngs = trimmed.map((p) => Number(p.lng).toFixed(5)).join(',');
+
+      const resp = await fetch(
+        `https://api.open-meteo.com/v1/elevation?latitude=${lats}&longitude=${lngs}`
+      );
+      if (!resp.ok) {
+        res.status(502).json({ error: 'Elevation service temporarily unavailable.' });
+        return;
+      }
+      const data = (await resp.json()) as { elevation?: number[] };
+      const elevs = Array.isArray(data.elevation) ? data.elevation : [];
+
+      const points = trimmed.map((p, idx) => ({
+        distanceKm: Number((p.distanceM / 1000).toFixed(3)),
+        lat: p.lat,
+        lng: p.lng,
+        elevationM: Number((elevs[idx] ?? 0).toFixed(1)),
+      }));
+
+      let minElevM = Infinity;
+      let maxElevM = -Infinity;
+      let gainM = 0;
+      let lossM = 0;
+      let maxGradePct = 0;
+
+      for (let i = 0; i < points.length; i++) {
+        const e = points[i].elevationM;
+        if (e < minElevM) minElevM = e;
+        if (e > maxElevM) maxElevM = e;
+        if (i > 0) {
+          const de = e - points[i - 1].elevationM;
+          if (de > 0) gainM += de;
+          else lossM += Math.abs(de);
+          const ddM = (points[i].distanceKm - points[i - 1].distanceKm) * 1000;
+          if (ddM > 5) {
+            const grade = Math.abs((de / ddM) * 100);
+            if (grade > maxGradePct) maxGradePct = grade;
+          }
+        }
+      }
+
+      const totalKm = points[points.length - 1]?.distanceKm ?? 0;
+      res.json({
+        points,
+        stats: {
+          totalKm: Number(totalKm.toFixed(3)),
+          totalMi: Number((totalKm * 0.621371).toFixed(3)),
+          minElevM: Number(minElevM.toFixed(1)),
+          maxElevM: Number(maxElevM.toFixed(1)),
+          gainM: Number(gainM.toFixed(1)),
+          lossM: Number(lossM.toFixed(1)),
+          maxGradePct: Number(maxGradePct.toFixed(1)),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Elevation profile failed.',
+      });
+    }
+  });
+
+  // ==================== Account Auth (PostgreSQL) ====================
+
+  app.get('/api/v1/auth/me', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    res.json({ authenticated: Boolean(user), user, database: getDbStatus() });
+  });
+
+  app.post('/api/v1/auth/register', async (req, res) => {
+    const ip = getGuestKey(req);
+    const rl = checkAuthRateLimit(`reg:${ip}`);
+    if (!rl.allowed) {
+      res.status(429).json({
+        error: `Too many signup attempts. Please try again in ${Math.ceil((rl.retryAfterSec || 60) / 60)} minutes.`,
+      });
+      return;
+    }
+
+    const pool = getPool();
+    if (!pool) {
+      res.status(503).json({ error: 'Account service is temporarily unavailable.' });
+      return;
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const displayName = String(req.body?.displayName || email.split('@')[0] || 'GeoCenter User').trim();
+    const clientUsed = Math.min(
+      GUEST_MAX_CREDITS,
+      Math.max(0, Number(req.body?.guestUsedCredits || 0))
+    );
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const pwErr = validateStrongPassword(password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+
+    try {
+      // Carry over guest credits already spent (prevent double-dipping 4 credits!)
+      const memGuest = guestCreditAccounts.get(ip);
+      let dbGuestUsed = 0;
+      const gRes = await pool.query('SELECT used_total FROM guest_credits WHERE guest_key = $1', [ip]);
+      if (gRes.rows[0]) {
+        dbGuestUsed = Number(gRes.rows[0].used_total || 0);
+      }
+      const carriedUsed = Math.min(
+        GUEST_MAX_CREDITS,
+        Math.round(Math.max(dbGuestUsed, memGuest?.usedTotal ?? 0, clientUsed) * 100) / 100
+      );
+      const startingBalance = Math.max(0, Math.round((GUEST_MAX_CREDITS - carriedUsed) * 100) / 100);
+
+      const pwHash = hashPassword(password);
+      const userUuid = crypto.randomUUID();
+      const isAdminAccount = ADMIN_EMAIL_ALLOWLIST.has(email);
+      const userRes = await pool.query(
+        `INSERT INTO users (uuid, email, password_hash, display_name, plan_id, credit_balance, credits_used_total, max_credits, storage_limit_bytes, is_admin, profile_completed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE)
+         RETURNING id, uuid, email, display_name, plan_id, credit_balance, credits_used_total, max_credits,
+                   storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin`,
+        [
+          userUuid,
+          email,
+          pwHash,
+          displayName,
+          isAdminAccount ? 'premium' : 'free',
+          isAdminAccount ? 99999 : startingBalance,
+          isAdminAccount ? 0 : carriedUsed,
+          isAdminAccount ? 99999 : GUEST_MAX_CREDITS,
+          isAdminAccount ? 107374182400 : 104857600,
+          isAdminAccount,
+        ]
+      );
+      const u = mapUserRow(userRes.rows[0]);
+
+      // Zero out guest allowance for this IP so logging out cannot claim another 4 credits
+      await pool.query(
+        `INSERT INTO guest_credits (guest_key, balance, used_total)
+         VALUES ($1, 0.00, 4.00)
+         ON CONFLICT (guest_key) DO UPDATE SET balance = 0.00, used_total = 4.00`,
+        [ip]
+      );
+      guestCreditAccounts.set(ip, {
+        planId: 'guest',
+        planName: 'Guest (Unregistered)',
+        isGuest: true,
+        balance: 0,
+        maxCredits: GUEST_MAX_CREDITS,
+        usedTotal: GUEST_MAX_CREDITS,
+        history: [],
+      });
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashSessionToken(rawToken);
+      await pool.query(
+        `INSERT INTO user_sessions (token, user_id, ip_address, user_agent, expires_at)
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')`,
+        [tokenHash, u.id, req.socket.remoteAddress || '', req.headers['user-agent'] || '']
+      );
+
+      res.setHeader(
+        'Set-Cookie',
+        `geocenter_auth_token=${rawToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.status(201).json({
+        authenticated: true,
+        user: u,
+        carriedOverUsedCredits: carriedUsed,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('duplicate key')) {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+      console.error('Register error:', msg);
+      res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/v1/auth/login', async (req, res) => {
+    const ip = getGuestKey(req);
+    const rl = checkAuthRateLimit(`login:${ip}`);
+    if (!rl.allowed) {
+      res.status(429).json({
+        error: `Too many login attempts. Please wait ${Math.ceil((rl.retryAfterSec || 60) / 60)} minutes.`,
+      });
+      return;
+    }
+
+    const pool = getPool();
+    if (!pool) {
+      res.status(503).json({ error: 'Account service is temporarily unavailable.' });
+      return;
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    try {
+      const userRes = await pool.query(
+        `SELECT id, uuid, email, password_hash, display_name, plan_id, credit_balance, credits_used_total, max_credits,
+                storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin
+         FROM users WHERE email = $1 AND is_active = TRUE`,
+        [email]
+      );
+      const row = userRes.rows[0];
+      if (!row || !verifyPassword(password, row.password_hash)) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+
+      // Reconcile any guest credits spent while signed out so users cannot double-dip
+      const memGuest = guestCreditAccounts.get(ip);
+      const clientUsed = Math.min(
+        GUEST_MAX_CREDITS,
+        Math.max(0, Number(req.body?.guestUsedCredits || 0))
+      );
+      let dbGuestUsed = 0;
+      let dbGuestBalance = GUEST_MAX_CREDITS;
+      const gRes = await pool.query('SELECT balance, used_total FROM guest_credits WHERE guest_key = $1', [ip]);
+      if (gRes.rows[0]) {
+        dbGuestBalance = Number(gRes.rows[0].balance ?? GUEST_MAX_CREDITS);
+        dbGuestUsed = Number(gRes.rows[0].used_total ?? 0);
+      }
+      // Only reconcile if guest still had an open allowance (balance > 0) or client/memory recorded usage
+      const unmergedGuestUsed =
+        dbGuestBalance > 0
+          ? Math.min(GUEST_MAX_CREDITS, Math.round(Math.max(dbGuestUsed, memGuest?.usedTotal ?? 0, clientUsed) * 100) / 100)
+          : Math.min(GUEST_MAX_CREDITS, Math.round(Math.max(memGuest?.usedTotal ?? 0, clientUsed) * 100) / 100);
+
+      let finalRow = row;
+      if (unmergedGuestUsed > 0 && Number(row.credit_balance) > 0) {
+        const toDeduct = Math.min(Number(row.credit_balance), unmergedGuestUsed);
+        if (toDeduct > 0) {
+          await pool.query(
+            `INSERT INTO credit_transactions (user_id, tx_type, amount, action)
+             VALUES ($1, 'spend', $2, 'Guest session credits applied on sign-in')`,
+            [row.id, -toDeduct]
+          );
+          const refreshed = await pool.query(
+            `SELECT id, uuid, email, display_name, plan_id, credit_balance, credits_used_total, max_credits,
+                    storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin
+             FROM users WHERE id = $1`,
+            [row.id]
+          );
+          if (refreshed.rows[0]) finalRow = refreshed.rows[0];
+        }
+      }
+
+      // Lock out guest allowance for this IP once signed in
+      await pool.query(
+        `INSERT INTO guest_credits (guest_key, balance, used_total)
+         VALUES ($1, 0.00, 4.00)
+         ON CONFLICT (guest_key) DO UPDATE SET balance = 0.00, used_total = 4.00`,
+        [ip]
+      );
+      guestCreditAccounts.set(ip, {
+        planId: 'guest',
+        planName: 'Guest (Unregistered)',
+        isGuest: true,
+        balance: 0,
+        maxCredits: GUEST_MAX_CREDITS,
+        usedTotal: GUEST_MAX_CREDITS,
+        history: [],
+      });
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashSessionToken(rawToken);
+      await pool.query(
+        `INSERT INTO user_sessions (token, user_id, ip_address, user_agent, expires_at)
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')`,
+        [tokenHash, row.id, req.socket.remoteAddress || '', req.headers['user-agent'] || '']
+      );
+
+      res.setHeader(
+        'Set-Cookie',
+        `geocenter_auth_token=${rawToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.json({ authenticated: true, user: mapUserRow(finalRow) });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/v1/auth/logout', async (req, res) => {
+    const rawToken = parseCookie(req.headers.cookie, 'geocenter_auth_token');
+    const pool = getPool();
+    if (rawToken && pool) {
+      await pool
+        .query('DELETE FROM user_sessions WHERE token = $1', [hashSessionToken(rawToken)])
+        .catch(() => {});
+    }
+    res.setHeader('Set-Cookie', 'geocenter_auth_token=; Path=/; HttpOnly; Max-Age=0');
+    res.json({ ok: true });
+  });
+
+  app.put('/api/v1/profile', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Please sign in to update your profile.' });
+      return;
+    }
+
+    const displayName = String(req.body?.displayName ?? user.displayName).trim().slice(0, 80);
+    const organization = String(req.body?.organization ?? '').trim().slice(0, 120);
+    const roleTitle = String(req.body?.roleTitle ?? '').trim().slice(0, 80);
+    const country = String(req.body?.country ?? '').trim().slice(0, 80);
+    const phone = String(req.body?.phone ?? '').trim().slice(0, 40);
+    const defaultCrs = String(req.body?.defaultCrs ?? 'EPSG:4326').trim().slice(0, 32);
+    const bio = String(req.body?.bio ?? '').trim().slice(0, 400);
+
+    if (!displayName) {
+      res.status(400).json({ error: 'Display name is required.' });
+      return;
+    }
+
+    try {
+      const r = await pool.query(
+        `UPDATE users
+         SET display_name = $1, organization = $2, role_title = $3, country = $4,
+             phone = $5, default_crs = $6, bio = $7, profile_completed = TRUE
+         WHERE id = $8
+         RETURNING id, uuid, email, display_name, plan_id, credit_balance, credits_used_total, max_credits,
+                   storage_limit_bytes, storage_used_bytes, organization, role_title, country, phone, default_crs, bio, profile_completed, is_admin`,
+        [displayName, organization, roleTitle, country, phone, defaultCrs, bio, user.id]
+      );
+      res.json({ user: mapUserRow(r.rows[0]) });
+    } catch {
+      res.status(500).json({ error: 'Could not save profile changes.' });
+    }
+  });
+
+  app.post('/api/v1/auth/change-password', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    const pwErr = validateStrongPassword(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+
+    try {
+      const r = await pool.query('SELECT password_hash FROM users WHERE id = $1', [user.id]);
+      if (!r.rows[0] || !verifyPassword(currentPassword, r.rows[0].password_hash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      const nextHash = hashPassword(newPassword);
+      await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [nextHash, user.id]);
+
+      // Invalidate all other sessions except the current one
+      const rawToken = parseCookie(req.headers.cookie, 'geocenter_auth_token');
+      const currentHash = rawToken ? hashSessionToken(rawToken) : '';
+      await pool.query('DELETE FROM user_sessions WHERE user_id = $1 AND token <> $2', [
+        user.id,
+        currentHash,
+      ]);
+
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Unable to update password right now.' });
+    }
+  });
+
+  // ==================== Credits System (Postgres + 4-Credit Hard Cap for Guests) ====================
+
+  app.get('/api/v1/credits', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+
+    if (user && pool) {
+      try {
+        const hist = await pool.query(
+          `SELECT id, action, ABS(amount) AS cost, balance_after, created_at
+           FROM credit_transactions
+           WHERE user_id = $1
+           ORDER BY created_at DESC LIMIT 50`,
+          [user.id]
+        );
+        const state: CreditAccountState = {
+          planId: user.planId === 'free' ? 'guest' : user.planId,
+          planName: user.planId.toUpperCase(),
+          isGuest: false,
+          balance: user.creditBalance,
+          maxCredits: user.maxCredits,
+          usedTotal: user.creditsUsedTotal,
+          history: hist.rows.map((r) => ({
+            id: String(r.id),
+            action: r.action,
+            cost: Number(r.cost),
+            remainingAfter: Number(r.balance_after),
+            timestamp: r.created_at,
+          })),
+        };
+        res.json(state);
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+
+    // Guest account (Postgres-backed if reachable, else in-memory)
+    if (pool && getDbStatus().connected) {
+      try {
+        const key = getGuestKey(req);
+        await pool.query(
+          `INSERT INTO guest_credits (guest_key, balance, used_total)
+           VALUES ($1, 4.00, 0.00) ON CONFLICT (guest_key) DO NOTHING`,
+          [key]
+        );
+        const r = (await pool.query('SELECT * FROM guest_credits WHERE guest_key = $1', [key])).rows[0];
+        res.json({
+          planId: 'guest',
+          planName: 'Guest (Unregistered)',
+          isGuest: true,
+          balance: Number(r.balance),
+          maxCredits: GUEST_MAX_CREDITS,
+          usedTotal: Number(r.used_total),
+          history: Array.isArray(r.history) ? r.history : [],
+        });
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+
+    res.json(getOrCreateMemoryGuest(req));
+  });
+
+  app.post('/api/v1/credits/spend', async (req, res) => {
+    const cost = Math.round(Number(req.body?.cost || 0) * 100) / 100;
+    const action = String(req.body?.action || 'GeoCenter Operation').slice(0, 120);
+
+    if (!Number.isFinite(cost) || cost < 0) {
+      res.status(400).json({ error: 'Invalid credit cost.' });
+      return;
+    }
+
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+
+    // Logged-in user: atomic deduction via PostgreSQL BEFORE INSERT trigger!
+    if (user && pool) {
+      try {
+        await pool.query(
+          `INSERT INTO credit_transactions (user_id, tx_type, amount, action)
+           VALUES ($1, 'spend', $2, $3)`,
+          [user.id, -cost, action]
+        );
+        const updated = await getAuthenticatedUser(req);
+        const hist = await pool.query(
+          `SELECT id, action, ABS(amount) AS cost, balance_after, created_at
+           FROM credit_transactions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+          [user.id]
+        );
+        res.json({
+          planId: updated!.planId === 'free' ? 'guest' : updated!.planId,
+          planName: updated!.planId.toUpperCase(),
+          isGuest: false,
+          balance: updated!.creditBalance,
+          maxCredits: updated!.maxCredits,
+          usedTotal: updated!.creditsUsedTotal,
+          history: hist.rows.map((r) => ({
+            id: String(r.id),
+            action: r.action,
+            cost: Number(r.cost),
+            remainingAfter: Number(r.balance_after),
+            timestamp: r.created_at,
+          })),
+        });
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('INSUFFICIENT_CREDITS')) {
+          res.status(402).json({
+            error: `Insufficient credits. This action requires ${cost.toFixed(2)} credits, and you have ${user.creditBalance.toFixed(2)} credits remaining.`,
+            required: cost,
+          });
+          return;
+        }
+        res.status(500).json({ error: msg });
+        return;
+      }
+    }
+
+    // Unregistered Guest (4-credit hard cap)
+    const acct = getOrCreateMemoryGuest(req);
+    if (cost > acct.balance + 0.0001) {
+      res.status(402).json({
+        error: `Insufficient credits. This action requires ${cost.toFixed(2)} credits, and you have ${acct.balance.toFixed(2)} of your ${acct.maxCredits} guest credits remaining.`,
+        required: cost,
+        account: acct,
+      });
+      return;
+    }
+
+    acct.balance = Math.max(0, Math.round((acct.balance - cost) * 100) / 100);
+    acct.usedTotal = Math.round((acct.usedTotal + cost) * 100) / 100;
+    if (cost > 0) {
+      acct.history.unshift({
+        id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        action,
+        cost,
+        remainingAfter: acct.balance,
+        timestamp: new Date().toISOString(),
+      });
+      acct.history = acct.history.slice(0, 50);
+    }
+
+    // Persist guest balance to Postgres if connected
+    if (pool && getDbStatus().connected) {
+      const key = getGuestKey(req);
+      pool
+        .query(
+          `INSERT INTO guest_credits (guest_key, balance, used_total, history)
+           VALUES ($1, $2, $3, $4::jsonb)
+           ON CONFLICT (guest_key) DO UPDATE
+           SET balance = LEAST(guest_credits.balance, $2),
+               used_total = GREATEST(guest_credits.used_total, $3),
+               history = $4::jsonb`,
+          [key, acct.balance, acct.usedTotal, JSON.stringify(acct.history)]
+        )
+        .catch(() => {});
+    }
+
+    res.json(acct);
+  });
+
+  // ==================== Payment Recording (Triggers Automatic Credit Grant!) ====================
+
+  app.get('/api/v1/payments', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to view payment history.' });
+      return;
+    }
+    const rows = (
+      await pool.query(
+        'SELECT id, provider, plan_id, amount_cents, currency, credits_granted, status, created_at FROM payments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50',
+        [user.id]
+      )
+    ).rows;
+    res.json({ payments: rows });
+  });
+
+  app.post('/api/v1/payments/record', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in before recording a payment.' });
+      return;
+    }
+    const { planId, amountCents, creditsGranted, provider = 'stripe', providerPaymentId, status = 'succeeded' } =
+      req.body || {};
+    try {
+      const pRes = await pool.query(
+        `INSERT INTO payments (user_id, provider, provider_payment_id, plan_id, amount_cents, credits_granted, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [user.id, provider, providerPaymentId || null, planId, Number(amountCents || 0), Number(creditsGranted || 0), status]
+      );
+      const updatedUser = await getAuthenticatedUser(req);
+      res.status(201).json({ payment: pRes.rows[0], user: updatedUser });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Payment recording failed' });
+    }
+  });
+
+  // ==================== Account Cloud Geo Data & Saved Maps ====================
+
+  app.get('/api/v1/datasets', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to access saved geo datasets.' });
+      return;
+    }
+    const r = await pool.query(
+      'SELECT * FROM geo_datasets WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 100',
+      [user.id]
+    );
+    res.json({ datasets: r.rows });
+  });
+
+  app.post('/api/v1/datasets', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to store geo datasets in your account.' });
+      return;
+    }
+    const ds = req.body || {};
+    try {
+      const id = String(ds.id || `ds-${Date.now()}`);
+      const r = await pool.query(
+        `INSERT INTO geo_datasets (id, user_id, name, source_format, data_type, detected_crs, feature_count, size_bytes, geometry_types, columns, bbox, geojson, raster_meta)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name, detected_crs = EXCLUDED.detected_crs,
+           feature_count = EXCLUDED.feature_count, size_bytes = EXCLUDED.size_bytes,
+           columns = EXCLUDED.columns, bbox = EXCLUDED.bbox, geojson = EXCLUDED.geojson
+         RETURNING id, name, size_bytes, updated_at`,
+        [
+          id,
+          user.id,
+          String(ds.name || 'Untitled'),
+          String(ds.sourceFormat || 'GeoJSON'),
+          String(ds.dataType || 'vector'),
+          String(ds.detectedCrs || 'EPSG:4326'),
+          Number(ds.featureCount || 0),
+          Number(ds.sizeBytes || 0),
+          ds.geometryTypes || [],
+          ds.columns || [],
+          ds.bbox || null,
+          ds.geojson ? JSON.stringify(ds.geojson) : null,
+          ds.rasterInfo ? JSON.stringify(ds.rasterInfo) : null,
+        ]
+      );
+      res.status(201).json({ dataset: r.rows[0] });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save dataset' });
+    }
+  });
+
+  app.delete('/api/v1/datasets/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    await pool.query('DELETE FROM geo_datasets WHERE id = $1 AND user_id = $2', [
+      req.params.id,
+      user.id,
+    ]);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/v1/maps', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to load your cloud-saved maps.' });
+      return;
+    }
+    const r = await pool.query(
+      'SELECT * FROM saved_maps WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 50',
+      [user.id]
+    );
+    res.json({ maps: r.rows });
+  });
+
+  app.post('/api/v1/maps', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in to save maps to your account.' });
+      return;
+    }
+    const m = req.body || {};
+    const id = String(m.id || `map-${Date.now()}`);
+    const r = await pool.query(
+      `INSERT INTO saved_maps (id, user_id, title, description, tags, basemap, view_state, datasets, overlays, drawn_features)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb)
+       ON CONFLICT (id) DO UPDATE SET
+         title = EXCLUDED.title, description = EXCLUDED.description, tags = EXCLUDED.tags,
+         basemap = EXCLUDED.basemap, view_state = EXCLUDED.view_state,
+         datasets = EXCLUDED.datasets, overlays = EXCLUDED.overlays, drawn_features = EXCLUDED.drawn_features
+       RETURNING id, title, updated_at`,
+      [
+        id,
+        user.id,
+        String(m.title || 'Untitled Map'),
+        String(m.description || ''),
+        m.tags || [],
+        String(m.basemap || 'osm'),
+        JSON.stringify(m.view || { lat: 49.5, lng: 11.5, zoom: 5 }),
+        JSON.stringify(m.datasets || []),
+        JSON.stringify(m.overlays || []),
+        JSON.stringify(m.drawnFeatures || []),
+      ]
+    );
+    res.status(201).json({ map: r.rows[0] });
+  });
+
+  app.delete('/api/v1/maps/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    await pool.query('DELETE FROM saved_maps WHERE id = $1 AND user_id = $2', [
+      req.params.id,
+      user.id,
+    ]);
+    res.json({ ok: true });
+  });
+
+  // ==================== Admin Dashboard API (Restricted to is_admin = TRUE) ====================
+
+  async function requireAdmin(req: express.Request, res: express.Response): Promise<AuthUser | null> {
+    const user = await getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    if (!user.isAdmin) {
+      res.status(403).json({ error: 'Admin privileges required.' });
+      return null;
+    }
+    return user;
+  }
+
+  app.get('/api/v1/admin/overview', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool();
+    if (!pool) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+    const [uCnt, mCnt, dCnt, gCnt, pSum] = await Promise.all([
+      pool.query('SELECT COUNT(*)::int AS c FROM users'),
+      pool.query('SELECT COUNT(*)::int AS c FROM saved_maps'),
+      pool.query('SELECT COUNT(*)::int AS c FROM geo_datasets'),
+      pool.query('SELECT COUNT(*)::int AS c FROM guest_credits'),
+      pool.query("SELECT COALESCE(SUM(amount_cents), 0)::bigint AS total_cents, COUNT(*)::int AS count FROM payments WHERE status = 'succeeded'"),
+    ]);
+    res.json({
+      totalUsers: uCnt.rows[0].c,
+      totalSavedMaps: mCnt.rows[0].c,
+      totalDatasets: dCnt.rows[0].c,
+      totalGuestIps: gCnt.rows[0].c,
+      revenueCents: Number(pSum.rows[0].total_cents || 0),
+      succeededPayments: pSum.rows[0].count,
+    });
+  });
+
+  app.get('/api/v1/admin/users', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const r = await pool.query(
+      `SELECT id, uuid, email, display_name, plan_id, credit_balance, credits_used_total,
+              max_credits, storage_used_bytes, storage_limit_bytes, organization, role_title,
+              country, is_admin, is_active, created_at
+       FROM users ORDER BY created_at DESC LIMIT 200`
+    );
+    res.json({ users: r.rows });
+  });
+
+  app.patch('/api/v1/admin/users/:id', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const targetId = Number(req.params.id);
+    const { planId, isActive, isAdmin } = req.body || {};
+
+    const updates: string[] = [];
+    const vals: unknown[] = [];
+    let idx = 1;
+    if (planId && ['free', 'payg', 'basic', 'standard', 'premium'].includes(planId)) {
+      updates.push(`plan_id = $${idx++}`);
+      vals.push(planId);
+    }
+    if (typeof isActive === 'boolean') {
+      updates.push(`is_active = $${idx++}`);
+      vals.push(isActive);
+    }
+    if (typeof isAdmin === 'boolean') {
+      updates.push(`is_admin = $${idx++}`);
+      vals.push(isAdmin);
+    }
+    if (updates.length === 0) {
+      res.status(400).json({ error: 'No valid fields to update.' });
+      return;
+    }
+    vals.push(targetId);
+    const r = await pool.query(
+      `UPDATE users SET ${updates.join(', ')} WHERE id = $${idx}
+       RETURNING id, email, display_name, plan_id, credit_balance, is_admin, is_active`,
+      vals
+    );
+    res.json({ user: r.rows[0] });
+  });
+
+  app.post('/api/v1/admin/users/:id/credits', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const targetId = Number(req.params.id);
+    const amount = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+    const note = String(req.body?.note || `Admin credit adjustment by ${admin.email}`).slice(0, 120);
+    if (!Number.isFinite(amount) || amount === 0) {
+      res.status(400).json({ error: 'Provide a non-zero credit amount.' });
+      return;
+    }
+    try {
+      const txType = amount > 0 ? 'bonus' : 'spend';
+      await pool.query(
+        `INSERT INTO credit_transactions (user_id, tx_type, amount, action)
+         VALUES ($1, $2, $3, $4)`,
+        [targetId, txType, amount, note]
+      );
+      const u = await pool.query('SELECT id, email, credit_balance, max_credits FROM users WHERE id = $1', [targetId]);
+      res.json({ user: u.rows[0] });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Credit adjustment failed.' });
+    }
+  });
+
+  app.get('/api/v1/admin/payments', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const r = await pool.query(
+      `SELECT p.id, p.provider, p.plan_id, p.amount_cents, p.currency, p.credits_granted, p.status, p.created_at,
+              u.email, u.display_name
+       FROM payments p JOIN users u ON u.id = p.user_id
+       ORDER BY p.created_at DESC LIMIT 100`
+    );
+    res.json({ payments: r.rows });
+  });
+
+  app.get('/api/v1/admin/guests', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const r = await pool.query(
+      'SELECT guest_key, balance, used_total, updated_at FROM guest_credits ORDER BY updated_at DESC LIMIT 100'
+    );
+    res.json({ guests: r.rows });
+  });
+
+  app.delete('/api/v1/admin/guests/:key', async (req, res) => {
+    const admin = await requireAdmin(req, res);
+    if (!admin) return;
+    const pool = getPool()!;
+    const key = decodeURIComponent(req.params.key);
+    await pool.query('DELETE FROM guest_credits WHERE guest_key = $1', [key]);
+    guestCreditAccounts.delete(key);
+    res.json({ ok: true });
+  });
+
+  // ==================== OpenStreetMap OAuth2 Integration ====================
+
+  app.get('/api/v1/osm/status', (req, res) => {
+    const session = getOsmSession(req);
+    res.json({
+      configured: Boolean(OSM_CLIENT_ID && OSM_CLIENT_SECRET),
+      redirectUri: OSM_REDIRECT_URI,
+      authenticated: Boolean(session),
+      user: session?.user ?? null,
+      scope: session?.scope ?? null,
+    });
+  });
+
+  app.get('/api/v1/osm/login', (_req, res) => {
+    if (!OSM_CLIENT_ID || !OSM_CLIENT_SECRET) {
+      res.status(500).json({ error: 'OSM_CLIENT_ID / OSM_CLIENT_SECRET not configured in .env' });
+      return;
+    }
+    const state = crypto.randomBytes(16).toString('hex');
+    pendingStates.set(state, Date.now());
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: OSM_CLIENT_ID,
+      redirect_uri: OSM_REDIRECT_URI,
+      scope: OSM_SCOPES,
+      state,
+    });
+    res.redirect(`${OSM_AUTH_URL}?${params.toString()}`);
+  });
+
+  app.get('/api/v1/osm/callback', async (req, res) => {
+    const code = String(req.query.code || '');
+    const state = String(req.query.state || '');
+    if (!code || !pendingStates.has(state)) {
+      res.redirect('/?osm=error&reason=invalid_state');
+      return;
+    }
+    pendingStates.delete(state);
+
+    try {
+      const tokenResp = await fetch(OSM_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: OSM_REDIRECT_URI,
+          client_id: OSM_CLIENT_ID,
+          client_secret: OSM_CLIENT_SECRET,
+        }),
+      });
+
+      if (!tokenResp.ok) {
+        res.redirect('/?osm=error&reason=token_exchange');
+        return;
+      }
+
+      const tokenData = (await tokenResp.json()) as { access_token: string; scope?: string };
+      const userResp = await fetch(`${OSM_API_BASE}/user/details.json`, {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const userJson = (await userResp.json()) as {
+        user?: { id: number; display_name: string; img?: { href?: string } };
+      };
+
+      const sid = crypto.randomBytes(24).toString('hex');
+      osmSessions.set(sid, {
+        accessToken: tokenData.access_token,
+        scope: tokenData.scope || OSM_SCOPES,
+        user: {
+          id: userJson.user?.id ?? 0,
+          displayName: userJson.user?.display_name ?? 'OSM Mapper',
+          avatarUrl: userJson.user?.img?.href,
+        },
+      });
+
+      res.setHeader(
+        'Set-Cookie',
+        `geocenter_osm_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`
+      );
+      res.redirect('/?osm=connected');
+    } catch {
+      res.redirect('/?osm=error&reason=network');
+    }
+  });
+
+  app.post('/api/v1/osm/logout', (req, res) => {
+    const sid = parseCookie(req.headers.cookie, 'geocenter_osm_sid');
+    if (sid) osmSessions.delete(sid);
+    res.setHeader('Set-Cookie', 'geocenter_osm_sid=; Path=/; HttpOnly; Max-Age=0');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/v1/osm/upload-gpx', async (req, res) => {
+    const session = getOsmSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Connect your OpenStreetMap account first.' });
+      return;
+    }
+    const {
+      gpxXml,
+      fileName = 'track.gpx',
+      description = 'Uploaded from My GeoCenter',
+      tags = 'mygeocenter',
+      visibility = 'identifiable',
+    } = req.body || {};
+    if (!gpxXml) {
+      res.status(400).json({ error: 'Missing gpxXml content.' });
+      return;
+    }
+
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([gpxXml], { type: 'application/gpx+xml' }), fileName);
+      form.append('description', description);
+      form.append('tags', tags);
+      form.append('visibility', visibility);
+
+      const osmResp = await fetch(`${OSM_API_BASE}/gpx/create`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.accessToken}` },
+        body: form,
+      });
+      const text = await osmResp.text();
+      if (!osmResp.ok) {
+        res.status(osmResp.status).json({ error: text || 'OSM GPX upload failed.' });
+        return;
+      }
+      res.json({ ok: true, traceId: text.trim() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'GPX upload error' });
+    }
+  });
+
+  app.post('/api/v1/osm/notes', async (req, res) => {
+    const session = getOsmSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Connect your OpenStreetMap account first.' });
+      return;
+    }
+    const { lat, lon, text } = req.body || {};
+    if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lon)) || !text) {
+      res.status(400).json({ error: 'Provide lat, lon, and note text.' });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({ lat: String(lat), lon: String(lon), text: String(text) });
+      const osmResp = await fetch(`${OSM_API_BASE}/notes.json?${params.toString()}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.accessToken}` },
+      });
+      const data = await osmResp.json();
+      if (!osmResp.ok) {
+        res.status(osmResp.status).json({ error: data });
+        return;
+      }
+      res.json({ ok: true, note: data });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'OSM Note creation failed' });
+    }
+  });
+
+  return app;
+}

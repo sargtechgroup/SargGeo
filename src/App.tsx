@@ -1,0 +1,562 @@
+import { useEffect, useState } from 'react';
+import {
+  Globe2,
+  ArrowLeftRight,
+  Map as MapIcon,
+  Camera,
+  FileStack,
+  Compass,
+  Code2,
+  CheckCircle2,
+  FileSpreadsheet,
+  Archive,
+  Layers,
+  LogOut,
+  Coins,
+  User,
+  FolderKanban,
+  Grid2x2,
+  Shield,
+  Flame,
+  Wand2,
+  ArrowRight,
+  Mountain,
+} from 'lucide-react';
+import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
+import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
+import { ConverterWorkspace } from './components/ConverterWorkspace.tsx';
+import { MapViewer, type ElevationFocusPoint } from './components/MapViewer.tsx';
+import { PhotosToMap } from './components/PhotosToMap.tsx';
+import { FormatsDirectory } from './components/FormatsDirectory.tsx';
+import { CrsDirectory } from './components/CrsDirectory.tsx';
+import { ApiDocsPlayground } from './components/ApiDocsPlayground.tsx';
+import { PricingModal } from './components/PricingModal.tsx';
+import { AuthModal, type GeoCenterUser } from './components/AuthModal.tsx';
+import { ProfileModal } from './components/ProfileModal.tsx';
+import { ProjectWorkbench } from './components/ProjectWorkbench.tsx';
+import { LsdConverter } from './components/LsdConverter.tsx';
+import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
+import { CookieConsentBanner } from './components/CookieConsentBanner.tsx';
+import type { SavedMapProject } from './components/SaveProjectModal.tsx';
+import { useCredits } from './context/CreditsContext.tsx';
+
+type TabId = 'converter' | 'map' | 'lsd' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+
+const NAV_TABS: { id: TabId; label: string; icon: typeof ArrowLeftRight }[] = [
+  { id: 'converter', label: 'Converter', icon: ArrowLeftRight },
+  { id: 'map', label: 'Map', icon: MapIcon },
+  { id: 'lsd', label: 'LSD', icon: Grid2x2 },
+  { id: 'workbench', label: 'Workbench', icon: FolderKanban },
+  { id: 'photos', label: 'Photos', icon: Camera },
+  { id: 'formats', label: 'Formats', icon: FileStack },
+  { id: 'crs', label: 'CRS', icon: Compass },
+  { id: 'api', label: 'API', icon: Code2 },
+];
+
+interface OsmAuthStatus {
+  configured: boolean;
+  authenticated: boolean;
+  user: { id: number; displayName: string; avatarUrl?: string } | null;
+}
+
+export default function App() {
+  const { account, openPricing, refreshCredits } = useCredits();
+  const [activeTab, setActiveTab] = useState<TabId>('converter');
+  const [datasets, setDatasets] = useState<ParsedDataset[]>([]);
+  const [mapFocusId, setMapFocusId] = useState<string | null>(null);
+  const [osmStatus, setOsmStatus] = useState<OsmAuthStatus | null>(null);
+  const [authUser, setAuthUser] = useState<GeoCenterUser | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pendingProject, setPendingProject] = useState<SavedMapProject | null>(null);
+  const [pendingElevationFocus, setPendingElevationFocus] = useState<ElevationFocusPoint | null>(null);
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
+  const [cookieSettingsOpen, setCookieSettingsOpen] = useState(false);
+  const [profileModal, setProfileModal] = useState<{ open: boolean; onboarding: boolean }>({
+    open: false,
+    onboarding: false,
+  });
+
+  // Sync user's UUID into the browser URL (/u/<uuid>) whenever signed in
+  useEffect(() => {
+    const query = window.location.search || '';
+    if (authUser?.uuid) {
+      const targetPath = `/u/${authUser.uuid}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState(null, '', `${targetPath}${query}`);
+      }
+    } else if (window.location.pathname.startsWith('/u/')) {
+      window.history.replaceState(null, '', `/${query}`);
+    }
+  }, [authUser?.uuid]);
+
+  useEffect(() => {
+    fetch('/api/v1/osm/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setOsmStatus(data);
+      })
+      .catch(() => {});
+
+    fetch('/api/v1/auth/me')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.authenticated && data.user) setAuthUser(data.user);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleAccountLogout = async () => {
+    await fetch('/api/v1/auth/logout', { method: 'POST' });
+    setAuthUser(null);
+    refreshCredits();
+  };
+
+  const handleOsmLogout = async () => {
+    await fetch('/api/v1/osm/logout', { method: 'POST' });
+    setOsmStatus((prev) => (prev ? { ...prev, authenticated: false, user: null } : null));
+  };
+
+  const handleOpenInMap = (datasetId: string) => {
+    setMapFocusId(datasetId);
+    setActiveTab('map');
+  };
+
+  const handleLoadSampleForMap = async () => {
+    const sample = SAMPLE_DATASETS[0];
+    const file = new File([sample.content], sample.fileName, { type: sample.mimeType });
+    const parsed = await parseUploadedFiles([file]);
+    setDatasets((prev) => [...prev, ...parsed]);
+    if (parsed[0]) setMapFocusId(parsed[0].id);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col topo-bg">
+      {/* Top Navbar */}
+      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('converter')}
+            className="flex items-center gap-2 text-left group shrink-0"
+          >
+            <img
+              src="/logo.jpg"
+              alt="My GeoCenter Logo"
+              className="w-9 h-9 rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition"
+            />
+            <div className="hidden xl:block">
+              <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm">
+                My GeoCenter
+              </div>
+              <div className="text-[10px] font-medium text-slate-500 mt-0.5">
+                GIS • CAD • Raster
+              </div>
+            </div>
+            <div className="xl:hidden font-extrabold text-slate-900 tracking-tight text-sm">
+              My GeoCenter
+            </div>
+          </button>
+
+          <nav className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+            {[
+              ...NAV_TABS,
+              ...(authUser?.isAdmin
+                ? [{ id: 'admin' as TabId, label: 'Admin', icon: Shield }]
+                : []),
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition ${
+                    isActive
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  {tab.label}
+                  {tab.id === 'map' && datasets.length > 0 && (
+                    <span
+                      className={`ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                        isActive ? 'bg-sky-500 text-white' : 'bg-sky-100 text-sky-700'
+                      }`}
+                    >
+                      {datasets.length}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Credits Balance Pill + Account + OSM */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => openPricing()}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition ${
+                account.balance <= 0.75
+                  ? 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100'
+                  : 'bg-amber-50 border-amber-200 text-amber-900 hover:border-amber-400'
+              }`}
+              title="View credits, usage history & pricing plans"
+            >
+              <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span className="font-mono">{account.balance.toFixed(2)}</span>
+              <span className="text-[11px] opacity-70 hidden lg:inline">/ {account.maxCredits} cr</span>
+            </button>
+
+            {authUser ? (
+              <div className="flex items-center gap-0.5 pl-1.5 pr-1 py-1 rounded-xl bg-sky-50 border border-sky-200">
+                <button
+                  type="button"
+                  onClick={() => setProfileModal({ open: true, onboarding: false })}
+                  className="flex items-center gap-1 px-1 py-0.5 rounded-lg hover:bg-sky-100/80 transition"
+                  title="Edit profile & security"
+                >
+                  <User className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+                  <span className="text-xs font-semibold text-sky-900 max-w-[90px] truncate">
+                    {authUser.displayName}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAccountLogout}
+                  className="p-1 rounded-lg hover:bg-sky-100 text-sky-700 transition"
+                  title="Sign out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition"
+              >
+                <User className="w-3.5 h-3.5" />
+                Sign In
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Hero Banner & New Features Showcase (on Converter Tab) */}
+      {activeTab === 'converter' && (
+        <section className="border-b border-slate-200/70 bg-white/70">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-7 space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+              <div className="max-w-2xl space-y-2.5">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-50 border border-sky-200/80 text-xs font-semibold text-sky-800">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  New: Official ATS/DLS LSD Lookup • 5-Province Wells &amp; Pipelines • Project Workbench
+                </div>
+                <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900">
+                  Convert, map &amp; inspect geodata{' '}
+                  <span className="bg-gradient-to-r from-sky-600 to-teal-600 bg-clip-text text-transparent">
+                    in seconds
+                  </span>
+                </h1>
+                <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
+                  126 GIS, CAD, GPS &amp; Raster formats and 7,000+ coordinate systems — now with survey-grade Canadian LSD ↔ GPS, filter-only Wells &amp; Pipelines across AB, BC, SK, MB &amp; ON, and Clean Excel/CSV exports.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
+                <div className="rounded-xl bg-white border border-slate-200/90 px-3.5 py-2.5 shadow-2xs">
+                  <FileSpreadsheet className="w-4 h-4 text-teal-600 mb-1" />
+                  <div className="text-xs font-bold text-slate-900">Clean CSV + LSD</div>
+                  <div className="text-[11px] text-slate-500">Excel, Tableau, SQL</div>
+                </div>
+                <div className="rounded-xl bg-white border border-slate-200/90 px-3.5 py-2.5 shadow-2xs">
+                  <Layers className="w-4 h-4 text-sky-600 mb-1" />
+                  <div className="text-xs font-bold text-slate-900">Vector + Raster</div>
+                  <div className="text-[11px] text-slate-500">126 GIS/CAD formats</div>
+                </div>
+                <div className="rounded-xl bg-white border border-slate-200/90 px-3.5 py-2.5 shadow-2xs">
+                  <Archive className="w-4 h-4 text-indigo-600 mb-1" />
+                  <div className="text-xs font-bold text-slate-900">Batch Archives</div>
+                  <div className="text-[11px] text-slate-500">ZIP, 7z, Multi-file</div>
+                </div>
+                <div className="rounded-xl bg-white border border-slate-200/90 px-3.5 py-2.5 shadow-2xs">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 mb-1" />
+                  <div className="text-xs font-bold text-slate-900">7,000+ CRS &amp; API</div>
+                  <div className="text-[11px] text-slate-500">REST + Proj4 engine</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Interactive New Feature Highlight Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('lsd')}
+                className="group text-left rounded-2xl border border-sky-200/80 bg-gradient-to-br from-sky-50/90 to-white p-4 hover:border-sky-400 hover:shadow-md transition"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center">
+                    <Grid2x2 className="w-4 h-4" />
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
+                    New · ATS v4.1
+                  </span>
+                </div>
+                <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
+                  LSD ↔ GPS Converter
+                  <ArrowRight className="w-3.5 h-3.5 text-sky-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Survey-grade Section, Quarter &amp; LSD boundaries, right-click map lookup, and auto-LSD on every import &amp; export.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('map')}
+                className="group text-left rounded-2xl border border-orange-200/80 bg-gradient-to-br from-orange-50/90 to-white p-4 hover:border-orange-400 hover:shadow-md transition"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="w-8 h-8 rounded-lg bg-orange-600 text-white flex items-center justify-center">
+                    <Flame className="w-4 h-4" />
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-orange-100 text-orange-800">
+                    Global · CA · US · UK · NO · AU
+                  </span>
+                </div>
+                <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
+                  Worldwide Wells &amp; Pipelines
+                  <ArrowRight className="w-3.5 h-3.5 text-orange-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Filter-only search worldwide — Canada, US, UK, Norway, Australia, Ocean/Offshore pipelines, Cell Towers &amp; Real-Time AIS Ships.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('map')}
+                className="group text-left rounded-2xl border border-emerald-200/80 bg-gradient-to-br from-emerald-50/90 to-white p-4 hover:border-emerald-400 hover:shadow-md transition"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+                    <Mountain className="w-4 h-4" />
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                    New · Terrain DEM
+                  </span>
+                </div>
+                <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
+                  Elevation Profiles &amp; Pins
+                  <ArrowRight className="w-3.5 h-3.5 text-emerald-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Interactive pipeline elevation profiles with distance, gain/loss &amp; grade — pin multiple elevations with LSD, show on map &amp; save to projects.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('workbench')}
+                className="group text-left rounded-2xl border border-teal-200/80 bg-gradient-to-br from-teal-50/90 to-white p-4 hover:border-teal-400 hover:shadow-md transition"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="w-8 h-8 rounded-lg bg-teal-600 text-white flex items-center justify-center">
+                    <FolderKanban className="w-4 h-4" />
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-teal-100 text-teal-800">
+                    Cloud Sync
+                  </span>
+                </div>
+                <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
+                  Workbench &amp; Combine
+                  <ArrowRight className="w-3.5 h-3.5 text-teal-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Save map projects to your account, combine multiple layers into expandable folders, and style with custom icons.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('photos')}
+                className="group text-left rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/90 to-white p-4 hover:border-indigo-400 hover:shadow-md transition"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+                    <Wand2 className="w-4 h-4" />
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
+                    Smart Tools
+                  </span>
+                </div>
+                <div className="font-bold text-sm text-slate-900 flex items-center justify-between">
+                  Wizard &amp; Photos to Map
+                  <ArrowRight className="w-3.5 h-3.5 text-indigo-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Pre-save spreadsheet organizer with live CRS mini-map, plus EXIF GPS photo plotting with automatic LSD tagging.
+                </p>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Main Content */}
+      <main
+        className={
+          activeTab === 'map'
+            ? 'flex-1 w-full flex flex-col'
+            : 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-7'
+        }
+      >
+        {activeTab === 'converter' && (
+          <ConverterWorkspace
+            datasets={datasets}
+            setDatasets={setDatasets}
+            onOpenInMap={handleOpenInMap}
+            osmAuthenticated={Boolean(osmStatus?.authenticated)}
+          />
+        )}
+        {activeTab === 'map' && (
+          <MapViewer
+            datasets={datasets}
+            setDatasets={setDatasets}
+            focusDatasetId={mapFocusId}
+            onLoadSample={handleLoadSampleForMap}
+            isAuthenticated={Boolean(authUser)}
+            externalProjectToOpen={pendingProject}
+            onExternalProjectOpened={() => setPendingProject(null)}
+            externalElevationFocus={pendingElevationFocus}
+            onExternalElevationFocused={() => setPendingElevationFocus(null)}
+          />
+        )}
+        {activeTab === 'lsd' && (
+          <LsdConverter
+            onSendToMap={(ds) => {
+              setDatasets((prev) => [...prev, ds]);
+              setMapFocusId(ds.id);
+              setActiveTab('map');
+            }}
+          />
+        )}
+        {activeTab === 'workbench' && (
+          <ProjectWorkbench
+            user={authUser}
+            datasets={datasets}
+            setDatasets={setDatasets}
+            onOpenProjectInMap={(proj) => {
+              setPendingProject(proj);
+              setActiveTab('map');
+            }}
+            onOpenDatasetInMap={handleOpenInMap}
+            onLocateElevationInMap={(pt) => {
+              setPendingElevationFocus(pt);
+              setActiveTab('map');
+            }}
+            onOpenConverter={() => setActiveTab('converter')}
+            onOpenAuth={() => setAuthModalOpen(true)}
+          />
+        )}
+        {activeTab === 'photos' && <PhotosToMap />}
+        {activeTab === 'formats' && (
+          <FormatsDirectory
+            onNavigateTab={(t) => setActiveTab(t)}
+          />
+        )}
+        {activeTab === 'crs' && <CrsDirectory />}
+        {activeTab === 'api' && <ApiDocsPlayground />}
+        {activeTab === 'admin' && authUser?.isAdmin && <AdminDashboard />}
+      </main>
+
+      {/* Footer (hidden on full-page Map Viewer) */}
+      {activeTab !== 'map' && (
+        <footer className="border-t border-slate-200 bg-white mt-12">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
+            <div className="flex items-center gap-2">
+              <img src="/logo.jpg" alt="My GeoCenter" className="w-5 h-5 rounded-md object-cover" />
+              <span className="font-semibold text-slate-800">My GeoCenter</span>
+              <span>— Geospatial Data Converter, Map Viewer, Photos to Map &amp; REST API</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <button type="button" onClick={() => setActiveTab('formats')} className="hover:text-sky-600">
+                126 Formats
+              </button>
+              <button type="button" onClick={() => setActiveTab('crs')} className="hover:text-sky-600">
+                7,000+ Coordinate Systems
+              </button>
+              <button type="button" onClick={() => setActiveTab('photos')} className="hover:text-sky-600">
+                Photos to Map
+              </button>
+              <button type="button" onClick={() => setActiveTab('api')} className="hover:text-sky-600">
+                API Docs
+              </button>
+              <span className="text-slate-300">|</span>
+              <button type="button" onClick={() => setLegalTab('privacy')} className="hover:text-sky-600">
+                Privacy Policy
+              </button>
+              <button type="button" onClick={() => setLegalTab('terms')} className="hover:text-sky-600">
+                Terms &amp; Conditions
+              </button>
+              <button type="button" onClick={() => setLegalTab('refund')} className="hover:text-sky-600">
+                Refund Terms
+              </button>
+              <button type="button" onClick={() => setCookieSettingsOpen(true)} className="hover:text-sky-600">
+                Cookie Settings
+              </button>
+            </div>
+          </div>
+        </footer>
+      )}
+
+      {/* Legal Policy Modal (Privacy Policy, Terms & Conditions, Refund Terms) */}
+      {legalTab && (
+        <LegalModal
+          initialTab={legalTab}
+          onClose={() => setLegalTab(null)}
+          onOpenCookieSettings={() => setCookieSettingsOpen(true)}
+        />
+      )}
+
+      {/* Cookie Consent Popup */}
+      <CookieConsentBanner
+        forceOpen={cookieSettingsOpen}
+        onCloseForceOpen={() => setCookieSettingsOpen(false)}
+        onOpenLegal={(tab) => setLegalTab(tab)}
+      />
+
+      {/* Global Credits & Pricing Modal */}
+      <PricingModal />
+
+      {/* Account Sign In / Register Modal */}
+      {authModalOpen && (
+        <AuthModal
+          onClose={() => setAuthModalOpen(false)}
+          onSuccess={(u, isNewAccount) => {
+            setAuthUser(u);
+            refreshCredits();
+            if (isNewAccount || !u.profileCompleted) {
+              setProfileModal({ open: true, onboarding: true });
+            }
+          }}
+        />
+      )}
+
+      {/* Complete Profile & Security Modal */}
+      {profileModal.open && authUser && (
+        <ProfileModal
+          user={authUser}
+          isOnboarding={profileModal.onboarding}
+          onClose={() => setProfileModal({ open: false, onboarding: false })}
+          onUpdated={(updated) => setAuthUser(updated)}
+        />
+      )}
+    </div>
+  );
+}

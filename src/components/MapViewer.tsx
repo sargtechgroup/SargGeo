@@ -1,0 +1,3542 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import L from 'leaflet';
+import {
+  Layers,
+  Table as TableIcon,
+  Sparkles,
+  FilePlus,
+  FolderOpen,
+  Plus,
+  Wrench,
+  Download,
+  Maximize2,
+  Minimize2,
+  Share2,
+  Save,
+  ChevronDown,
+  Eye,
+  MapPin,
+  Ruler,
+  Pentagon,
+  Trash2,
+  Check,
+  Crosshair,
+  Search,
+  X,
+  Palette,
+  GitMerge,
+  Folder,
+  ChevronRight,
+  Flame,
+  Mountain,
+  Radio,
+  Ship,
+  RefreshCw,
+  Waves,
+} from 'lucide-react';
+import {
+  parseUploadedFiles,
+  convertDataset,
+  computeBbox,
+  combineVectorDatasets,
+  type ParsedDataset,
+  type GeoFeature,
+} from '../engine/geoConverter.ts';
+import { reprojectGeoJSON } from '../engine/crsTransform.ts';
+import { useCredits } from '../context/CreditsContext.tsx';
+import {
+  MAP_EXPORT_COST,
+  CLOUD_SAVE_COST,
+  ENERGY_SEARCH_COST,
+  FEATURE_WORKSPACE_COST,
+  FEATURE_EXPORT_COST,
+  estimateCombineCost,
+} from '../engine/credits.ts';
+import { AddDataModal, type MapOverlayLayer } from './AddDataModal.tsx';
+import { SaveProjectModal, type SavedMapProject } from './SaveProjectModal.tsx';
+import {
+  COLOR_SWATCHES,
+  GOOGLE_POINT_ICONS,
+  createLeafletPointIcon,
+  renderMarkerSvg,
+  type LayerStyle,
+} from '../engine/mapIcons.ts';
+import {
+  lookupLsdExact,
+  reverseLsdExact,
+  boxToPolygonCoords,
+  type LsdResult,
+} from '../engine/lsdConverter.ts';
+import {
+  computeFeatureCollectionLengthMeters,
+  formatPipelineDistance,
+} from '../engine/elevation.ts';
+import { ElevationProfileModal } from './ElevationProfileModal.tsx';
+
+export interface ElevationFocusPoint {
+  lat: number;
+  lng: number;
+  elevationM: number;
+  distanceKm: number;
+  label: string;
+  lsd?: string;
+}
+
+interface MapViewerProps {
+  datasets: ParsedDataset[];
+  setDatasets: React.Dispatch<React.SetStateAction<ParsedDataset[]>>;
+  focusDatasetId: string | null;
+  onLoadSample: () => void;
+  isAuthenticated?: boolean;
+  externalProjectToOpen?: SavedMapProject | null;
+  onExternalProjectOpened?: () => void;
+  externalElevationFocus?: ElevationFocusPoint | null;
+  onExternalElevationFocused?: () => void;
+}
+
+const BASEMAPS = {
+  osm: {
+    label: 'OpenStreetMap',
+    desc: 'Standard street & road map',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attr: '&copy; OpenStreetMap contributors',
+  },
+  topo: {
+    label: 'OpenTopoMap',
+    desc: 'Topographic contours & elevation',
+    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    attr: 'Map data: &copy; OpenStreetMap contributors, SRTM | Map style: &copy; OpenTopoMap',
+  },
+  satellite: {
+    label: 'Satellite',
+    desc: 'Esri World Imagery',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attr: 'Tiles &copy; Esri',
+  },
+  hot: {
+    label: 'OSM Humanitarian',
+    desc: 'High-contrast humanitarian style',
+    url: 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png',
+    attr: '&copy; OpenStreetMap contributors, Humanitarian OSM Team',
+  },
+} as const;
+
+type BasemapKey = keyof typeof BASEMAPS;
+type DrawTool = 'none' | 'point' | 'line' | 'polygon';
+
+const LAYER_COLORS = ['#0284c7', '#0d9488', '#7c3aed', '#ea580c', '#db2777'];
+const PROJECT_LIBRARY_KEY = 'my_geocenter_saved_projects_v2';
+
+// Geodesic Haversine distance in meters
+function haversineMeters(a: L.LatLng, b: L.LatLng): number {
+  const R = 6371008.8;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lng - a.lng);
+  const s =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+
+function polylineLengthMeters(pts: L.LatLng[]): number {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) total += haversineMeters(pts[i - 1], pts[i]);
+  return total;
+}
+
+// Spherical excess polygon area in m^2
+function polygonAreaSqMeters(pts: L.LatLng[]): number {
+  if (pts.length < 3) return 0;
+  const R = 6371008.8;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  let total = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % pts.length];
+    total += (toRad(p2.lng) - toRad(p1.lng)) * (2 + Math.sin(toRad(p1.lat)) + Math.sin(toRad(p2.lat)));
+  }
+  return Math.abs((total * R * R) / 2);
+}
+
+function pointToSegmentDistSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  let t = 0;
+  if (lenSq > 0) {
+    t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  }
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+/**
+ * Provincial pipeline licences are often returned as MultiLineStrings containing
+ * several disconnected line segments miles apart. When a user clicks one line on
+ * the map, isolate ONLY the exact single segment they clicked.
+ */
+function extractClickedLineSegment(
+  feature: GeoFeature,
+  clickLatLng?: L.LatLng
+): GeoFeature {
+  if (feature.geometry?.type !== 'MultiLineString') return feature;
+  const segments = feature.geometry.coordinates as number[][][];
+  if (!Array.isArray(segments) || segments.length <= 1) {
+    if (segments?.length === 1) {
+      return {
+        ...feature,
+        geometry: { type: 'LineString', coordinates: segments[0] },
+      };
+    }
+    return feature;
+  }
+  if (!clickLatLng) return feature;
+
+  const px = clickLatLng.lng;
+  const py = clickLatLng.lat;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+
+  segments.forEach((seg, idx) => {
+    for (let i = 1; i < seg.length; i++) {
+      const d = pointToSegmentDistSq(
+        px,
+        py,
+        seg[i - 1][0],
+        seg[i - 1][1],
+        seg[i][0],
+        seg[i][1]
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = idx;
+      }
+    }
+  });
+
+  return {
+    ...feature,
+    geometry: {
+      type: 'LineString',
+      coordinates: segments[bestIdx],
+    },
+    properties: {
+      ...(feature.properties || {}),
+      segment: `${bestIdx + 1} of ${segments.length}`,
+    },
+  };
+}
+
+function shipTypeColor(shipType?: string): string {
+  const s = String(shipType || '').toLowerCase();
+  if (s.includes('tanker')) return '#dc2626';
+  if (s.includes('cargo')) return '#0284c7';
+  if (s.includes('passenger') || s.includes('ferry')) return '#059669';
+  if (s.includes('fishing')) return '#d97706';
+  if (s.includes('tug')) return '#7c3aed';
+  if (s.includes('high speed')) return '#db2777';
+  return '#0f766e';
+}
+
+function createShipHeadingIcon(headingDeg: number, color: string, isMoving: boolean): L.DivIcon {
+  const deg = Number.isFinite(headingDeg) ? headingDeg : 0;
+  const svg = isMoving
+    ? `<svg width="24" height="24" viewBox="0 0 24 24" style="transform:rotate(${deg}deg);filter:drop-shadow(0 1px 2px rgba(0,0,0,0.45));">
+        <path d="M12 2 L19 20 L12 16 L5 20 Z" fill="${color}" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+       </svg>`
+    : `<svg width="16" height="16" viewBox="0 0 16 16" style="filter:drop-shadow(0 1px 2px rgba(0,0,0,0.4));">
+        <circle cx="8" cy="8" r="5" fill="${color}" stroke="#ffffff" stroke-width="1.8"/>
+       </svg>`;
+  const size = isMoving ? 24 : 16;
+  return L.divIcon({
+    html: svg,
+    className: 'bg-transparent border-0',
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+    popupAnchor: [0, -size / 2],
+  });
+}
+
+function projectDestination(
+  lat: number,
+  lng: number,
+  bearingDeg: number,
+  distanceKm: number
+): [number, number] {
+  const R = 6371.0088;
+  const brng = (bearingDeg * Math.PI) / 180;
+  const lat1 = (lat * Math.PI) / 180;
+  const lng1 = (lng * Math.PI) / 180;
+  const dR = distanceKm / R;
+  const lat2 = Math.asin(
+    Math.sin(lat1) * Math.cos(dR) + Math.cos(lat1) * Math.sin(dR) * Math.cos(brng)
+  );
+  const lng2 =
+    lng1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(dR) * Math.cos(lat1),
+      Math.cos(dR) - Math.sin(lat1) * Math.sin(lat2)
+    );
+  return [(lat2 * 180) / Math.PI, (lng2 * 180) / Math.PI];
+}
+
+function formatDistance(m: number): string {
+  if (m < 1000) return `${m.toFixed(1)} m`;
+  return `${(m / 1000).toFixed(3)} km (${(m / 1609.344).toFixed(2)} mi)`;
+}
+
+function formatArea(m2: number): string {
+  if (m2 < 10000) return `${m2.toFixed(1)} m²`;
+  if (m2 < 1_000_000) return `${(m2 / 10000).toFixed(2)} ha (${(m2 / 4046.856).toFixed(2)} ac)`;
+  return `${(m2 / 1_000_000).toFixed(3)} km² (${(m2 / 10000).toFixed(1)} ha)`;
+}
+
+export function MapViewer({
+  datasets,
+  setDatasets,
+  focusDatasetId,
+  onLoadSample,
+  isAuthenticated = false,
+  externalProjectToOpen = null,
+  onExternalProjectOpened,
+  externalElevationFocus = null,
+  onExternalElevationFocused,
+}: MapViewerProps) {
+  const { spendCredits } = useCredits();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mapElRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const [mapReady, setMapReady] = useState(false);
+  const skipNextAutoFitRef = useRef(false);
+  const elevHighlightRef = useRef<L.CircleMarker | null>(null);
+  const shipTrailsRef = useRef<Map<string, [number, number][]>>(new Map());
+  const shipsFetchedAtRef = useRef<number>(Date.now());
+  const liveShipsAnimRef = useRef<
+    {
+      baseLat: number;
+      baseLng: number;
+      speedKn: number;
+      dirDeg: number;
+      projKm: number;
+      baseTrail: [number, number][];
+      marker: L.Marker;
+      aheadLine?: L.Polyline;
+      trailLine?: L.Polyline;
+    }[]
+  >([]);
+  const tileRef = useRef<L.TileLayer | null>(null);
+  const groupRef = useRef<L.FeatureGroup | null>(null);
+  const drawGroupRef = useRef<L.FeatureGroup | null>(null);
+  const lsdGroupRef = useRef<L.FeatureGroup | null>(null);
+  const overlayLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
+  const addFileInputRef = useRef<HTMLInputElement>(null);
+  const openProjectInputRef = useRef<HTMLInputElement>(null);
+  const lastFittedKeyRef = useRef<string>('');
+
+  const [basemap, setBasemap] = useState<BasemapKey>('osm');
+  const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set());
+  const [hiddenSubLayers, setHiddenSubLayers] = useState<Set<string>>(new Set());
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
+  const [layerStyles, setLayerStyles] = useState<Record<string, LayerStyle>>({});
+  const [editingStyleId, setEditingStyleId] = useState<string | null>(null);
+  const [overlays, setOverlays] = useState<MapOverlayLayer[]>([]);
+  const [selectedTableId, setSelectedTableId] = useState<string | null>(focusDatasetId);
+  const [showAttributes, setShowAttributes] = useState(false);
+
+  // Modals & saved project metadata
+  const [addDataOpen, setAddDataOpen] = useState(false);
+  const [combineOpen, setCombineOpen] = useState(false);
+  const [combineIds, setCombineIds] = useState<Set<string>>(new Set());
+  const [combineName, setCombineName] = useState('Combined Layers');
+  const [projectModalMode, setProjectModalMode] = useState<'save' | 'open' | null>(null);
+  const [projectTitle, setProjectTitle] = useState('Untitled GeoCenter Map');
+  const [projectDescription, setProjectDescription] = useState('');
+  const [savedProjects, setSavedProjects] = useState<SavedMapProject[]>(() => {
+    try {
+      const raw = localStorage.getItem(PROJECT_LIBRARY_KEY);
+      return raw ? (JSON.parse(raw) as SavedMapProject[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Toolbar popovers & modes
+  const [openMenu, setOpenMenu] = useState<'none' | 'basemap' | 'export' | 'save'>('none');
+  const [measureOpen, setMeasureOpen] = useState(false);
+  const [drawTool, setDrawTool] = useState<DrawTool>('none');
+  const [drawName, setDrawName] = useState('');
+  const [draftPts, setDraftPts] = useState<L.LatLng[]>([]);
+  const [drawnFeatures, setDrawnFeatures] = useState<GeoFeature[]>([]);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [cursorCoords, setCursorCoords] = useState<{ lat: number; lng: number; zoom: number }>({
+    lat: 49.5,
+    lng: 11.5,
+    zoom: 5,
+  });
+
+  // Location / Coordinate jump search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+
+  // Floating LSD / GPS Quick-Bar state
+  const [lsdInput, setLsdInput] = useState('');
+  const [activeLsd, setActiveLsd] = useState<LsdResult | null>(null);
+
+  // Filter-only Wells & Pipelines drawer state
+  const [energyOpen, setEnergyOpen] = useState(false);
+  const [energyProvince, setEnergyProvince] = useState<
+    'AUTO' | 'AB' | 'BC' | 'SK' | 'MB' | 'ON' | 'US' | 'UK' | 'NO' | 'AU' | 'OCEAN' | 'GLOBAL'
+  >('AUTO');
+  const [energyAnchor, setEnergyAnchor] = useState('');
+  const [energyRadiusKm, setEnergyRadiusKm] = useState(3);
+  const [energyIncludeWells, setEnergyIncludeWells] = useState(true);
+  const [energyIncludePipes, setEnergyIncludePipes] = useState(true);
+  const [energyCompany, setEnergyCompany] = useState('');
+  const [energySubstance, setEnergySubstance] = useState('');
+  const [energyStatus, setEnergyStatus] = useState('');
+  const [energyBusy, setEnergyBusy] = useState(false);
+
+  // Cell Towers drawer state
+  const [cellOpen, setCellOpen] = useState(false);
+  const [cellAnchor, setCellAnchor] = useState('');
+  const [cellRadiusKm, setCellRadiusKm] = useState(5);
+  const [cellOperator, setCellOperator] = useState('');
+  const [cellBusy, setCellBusy] = useState(false);
+
+  // Real-Time Live Ships (AIS) drawer state
+  const [shipsOpen, setShipsOpen] = useState(false);
+  const [shipSearch, setShipSearch] = useState('');
+  const [shipTypeFilter, setShipTypeFilter] = useState('');
+  const [shipsBusy, setShipsBusy] = useState(false);
+  const [shipsAutoRefresh, setShipsAutoRefresh] = useState(false);
+  const [shipsLastUpdated, setShipsLastUpdated] = useState<string | null>(null);
+
+  // Selected Well / Pipeline / Feature inspector card
+  const [selectedFeature, setSelectedFeature] = useState<{
+    layerName: string;
+    sourceFormat: string;
+    feature: GeoFeature;
+  } | null>(null);
+  const [selectedExportFmt, setSelectedExportFmt] = useState<'kml' | 'kmz' | 'gpx' | 'csv' | 'xlsx' | 'geojson'>('kmz');
+  const [elevationDataset, setElevationDataset] = useState<ParsedDataset | null>(null);
+
+  const vectorDatasets = useMemo(
+    () => datasets.filter((d) => d.dataType === 'vector' && d.geojson),
+    [datasets]
+  );
+  const activeTableDataset =
+    vectorDatasets.find((d) => d.id === selectedTableId) ?? vectorDatasets[0] ?? null;
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  };
+
+  useEffect(() => {
+    if (focusDatasetId) setSelectedTableId(focusDatasetId);
+  }, [focusDatasetId]);
+
+  // Load cloud-saved maps from PostgreSQL when signed in
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    fetch('/api/v1/maps')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data?.maps) return;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const cloud: SavedMapProject[] = data.maps.map((m: any) => ({
+          id: String(m.id),
+          title: m.title,
+          description: m.description || '',
+          tags: m.tags || [],
+          savedAt: m.updated_at || m.created_at,
+          basemap: m.basemap || 'osm',
+          view: m.view_state || { lat: 49.5, lng: 11.5, zoom: 5 },
+          datasets: m.datasets || [],
+          overlays: m.overlays || [],
+          drawnFeatures: m.drawn_features || [],
+        }));
+        setSavedProjects((prev) => {
+          const seen = new Set(cloud.map((c) => c.id));
+          return [...cloud, ...prev.filter((p) => !seen.has(p.id))];
+        });
+      })
+      .catch(() => {});
+  }, [isAuthenticated]);
+
+  // Open project triggered from Project Workbench
+  useEffect(() => {
+    if (externalProjectToOpen) {
+      handleRestoreProject(externalProjectToOpen);
+      onExternalProjectOpened?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalProjectToOpen]);
+
+  const showElevationPointOnMap = (pt: ElevationFocusPoint) => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (elevHighlightRef.current) {
+      map.removeLayer(elevHighlightRef.current);
+      elevHighlightRef.current = null;
+    }
+    map.setView([pt.lat, pt.lng], 15, { animate: true });
+    elevHighlightRef.current = L.circleMarker([pt.lat, pt.lng], {
+      radius: 9,
+      color: '#ffffff',
+      weight: 3,
+      fillColor: '#ea580c',
+      fillOpacity: 1,
+    }).addTo(map);
+    const lsdRow = pt.lsd
+      ? `<div style="font-family:monospace;color:#0f766e;font-weight:600">LSD: ${pt.lsd}</div>`
+      : '';
+    L.popup({ offset: [0, -6] })
+      .setLatLng([pt.lat, pt.lng])
+      .setContent(
+        `<div style="font-size:12px;line-height:1.45">
+          <div style="font-weight:700;color:#ea580c">${pt.label}</div>
+          <div style="font-family:monospace">Elevation: <b>${pt.elevationM} m</b> (${Math.round(pt.elevationM * 3.281)} ft)</div>
+          <div style="font-family:monospace">Distance: ${pt.distanceKm.toFixed(2)} km</div>
+          ${lsdRow}
+          <div style="font-family:monospace;font-size:11px;color:#475569">${pt.lat.toFixed(5)}, ${pt.lng.toFixed(5)}</div>
+        </div>`
+      )
+      .openOn(map);
+  };
+
+  // Focus elevation point triggered from Project Workbench
+  useEffect(() => {
+    if (externalElevationFocus && mapReady && mapRef.current) {
+      skipNextAutoFitRef.current = true;
+      const timer = setTimeout(() => {
+        showElevationPointOnMap(externalElevationFocus);
+        onExternalElevationFocused?.();
+      }, 180);
+      return () => clearTimeout(timer);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalElevationFocus, mapReady]);
+
+  // Initialize Leaflet map once + keep sized to viewport
+  useEffect(() => {
+    if (!mapElRef.current || mapRef.current) return;
+
+    // Check URL query for shared map position
+    const params = new URLSearchParams(window.location.search);
+    const lat = Number(params.get('lat'));
+    const lng = Number(params.get('lng'));
+    const z = Number(params.get('z'));
+    const bmParam = params.get('bm') as BasemapKey | null;
+    if (bmParam && bmParam in BASEMAPS) setBasemap(bmParam);
+
+    const map = L.map(mapElRef.current, {
+      center: Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) ? [lat, lng] : [49.5, 11.5],
+      zoom: Number.isFinite(z) && z > 0 ? z : 5,
+    });
+    const bm = BASEMAPS[bmParam && bmParam in BASEMAPS ? bmParam : basemap];
+    tileRef.current = L.tileLayer(bm.url, { attribution: bm.attr }).addTo(map);
+    groupRef.current = L.featureGroup().addTo(map);
+    drawGroupRef.current = L.featureGroup().addTo(map);
+    lsdGroupRef.current = L.featureGroup().addTo(map);
+    mapRef.current = map;
+    setMapReady(true);
+
+    map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      setCursorCoords({ lat: e.latlng.lat, lng: e.latlng.lng, zoom: map.getZoom() });
+    });
+    map.on('zoomend', () => {
+      const c = map.getCenter();
+      setCursorCoords({ lat: c.lat, lng: c.lng, zoom: map.getZoom() });
+    });
+
+    // Right-click anywhere on map to inspect exact official ATS / DLS LSD + GPS coordinates!
+    map.on('contextmenu', async (e: L.LeafletMouseEvent) => {
+      const { lat, lng } = e.latlng;
+      const popup = L.popup()
+        .setLatLng(e.latlng)
+        .setContent(
+          `<div style="font-size:12px;min-width:190px">
+            <div style="color:#64748b">Looking up official ATS / DLS...</div>
+            <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#0f172a">GPS: ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
+          </div>`
+        )
+        .openOn(map);
+
+      const rev = await reverseLsdExact(lat, lng);
+      const lsdLine = rev
+        ? `<div style="font-weight:800;color:#0284c7;font-family:monospace;font-size:13px">${rev.parsed.normalized}</div>
+           <div style="font-size:11px;color:#334155">LSD ${rev.parsed.lsd ?? '—'} · ${rev.quarterCode} · Sec ${rev.parsed.section} · Twp ${rev.parsed.township} · Rge ${rev.parsed.range} · ${rev.parsed.direction}${rev.parsed.meridian}</div>
+           ${rev.source ? `<div style="font-size:10px;color:#0d9488;margin-top:2px">${rev.source}</div>` : ''}`
+        : `<div style="font-size:11px;color:#64748b">Outside Western Canada DLS/ATS grid</div>`;
+
+      popup.setContent(
+        `<div style="font-size:12px;min-width:200px">
+          ${lsdLine}
+          <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#0f172a">GPS: ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
+        </div>`
+      );
+      if (rev) setActiveLsd(rev);
+    });
+
+    const ro = new ResizeObserver(() => map.invalidateSize());
+    ro.observe(mapElRef.current);
+
+    return () => {
+      ro.disconnect();
+      map.remove();
+      mapRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Switch basemap
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileRef.current) map.removeLayer(tileRef.current);
+    const bm = BASEMAPS[basemap];
+    tileRef.current = L.tileLayer(bm.url, { attribution: bm.attr }).addTo(map);
+    tileRef.current.bringToBack();
+  }, [basemap]);
+
+  // Sync WMS & XYZ overlays onto Leaflet map
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const activeIds = new Set(overlays.map((o) => o.id));
+
+    // Remove deleted overlays
+    for (const [id, lyr] of overlayLayersRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        map.removeLayer(lyr);
+        overlayLayersRef.current.delete(id);
+      }
+    }
+
+    // Add or update active overlays
+    for (const ov of overlays) {
+      let lyr = overlayLayersRef.current.get(ov.id);
+      if (!lyr) {
+        lyr =
+          ov.kind === 'wms'
+            ? L.tileLayer.wms(ov.url, {
+                layers: ov.wmsLayers || '',
+                format: 'image/png',
+                transparent: true,
+                opacity: ov.opacity,
+              })
+            : L.tileLayer(ov.url, { opacity: ov.opacity });
+        overlayLayersRef.current.set(ov.id, lyr);
+      }
+      lyr.setOpacity(ov.opacity);
+      if (ov.visible && !map.hasLayer(lyr)) {
+        lyr.addTo(map);
+      } else if (!ov.visible && map.hasLayer(lyr)) {
+        map.removeLayer(lyr);
+      }
+    }
+  }, [overlays]);
+
+  // Map click handler for Measure & Draw tools
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const container = map.getContainer();
+    container.style.cursor = drawTool !== 'none' ? 'crosshair' : '';
+
+    const onClick = (e: L.LeafletMouseEvent) => {
+      if (drawTool === 'none') return;
+      if (drawTool === 'point') {
+        const label = drawName.trim() || `Point ${drawnFeatures.length + 1}`;
+        const feat: GeoFeature = {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [e.latlng.lng, e.latlng.lat] },
+          properties: {
+            name: label,
+            lat: Number(e.latlng.lat.toFixed(6)),
+            lon: Number(e.latlng.lng.toFixed(6)),
+          },
+        };
+        setDrawnFeatures((prev) => [...prev, feat]);
+        setDrawName('');
+        notify(`Saved "${label}" (${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)})`);
+      } else {
+        setDraftPts((prev) => [...prev, e.latlng]);
+      }
+    };
+
+    map.on('click', onClick);
+    return () => {
+      map.off('click', onClick);
+      container.style.cursor = '';
+    };
+  }, [drawTool, drawName, drawnFeatures.length]);
+
+  // Render Measure & Draw overlay
+  useEffect(() => {
+    const dg = drawGroupRef.current;
+    if (!dg) return;
+    dg.clearLayers();
+
+    // Render finalized drawn features with permanent name/distance/area labels on the map
+    for (const f of drawnFeatures) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      L.geoJSON(f as any, {
+        style: { color: '#16a34a', weight: 3, fillColor: '#22c55e', fillOpacity: 0.25 },
+        pointToLayer: (_ft, latlng) =>
+          L.circleMarker(latlng, {
+            radius: 7,
+            color: '#fff',
+            weight: 2,
+            fillColor: '#16a34a',
+            fillOpacity: 1,
+          }),
+        onEachFeature: (ft, lyr) => {
+          const props = ft.properties || {};
+          const rows = Object.entries(props)
+            .map(([k, v]) => `<div><strong>${k}:</strong> ${v}</div>`)
+            .join('');
+          lyr.bindPopup(`<div style="font-size:12px">${rows}</div>`);
+
+          const badgeParts = [
+            props.name ? String(props.name) : '',
+            props.length ? String(props.length) : '',
+            props.area ? String(props.area) : '',
+          ].filter(Boolean);
+          if (badgeParts.length > 0) {
+            lyr.bindTooltip(badgeParts.join(' · '), {
+              permanent: true,
+              direction: 'top',
+              offset: [0, -6],
+              className: 'text-[11px] font-semibold',
+            });
+          }
+        },
+      }).addTo(dg);
+    }
+
+    // Render active draft sketch
+    if (draftPts.length > 0) {
+      for (const pt of draftPts) {
+        L.circleMarker(pt, {
+          radius: 5,
+          color: '#0284c7',
+          weight: 2,
+          fillColor: '#ffffff',
+          fillOpacity: 1,
+        }).addTo(dg);
+      }
+      if (drawTool === 'line' && draftPts.length >= 2) {
+        L.polyline(draftPts, { color: '#0284c7', weight: 3, dashArray: '6, 6' }).addTo(dg);
+      } else if (drawTool === 'polygon' && draftPts.length >= 2) {
+        L.polygon(draftPts, {
+          color: '#0284c7',
+          weight: 2.5,
+          dashArray: '6, 6',
+          fillColor: '#38bdf8',
+          fillOpacity: 0.2,
+        }).addTo(dg);
+      }
+    }
+  }, [drawnFeatures, draftPts, drawTool]);
+
+  // Render exact official Section / Quarter / LSD GeoJSON polygons when an LSD is looked up
+  useEffect(() => {
+    const map = mapRef.current;
+    const lg = lsdGroupRef.current;
+    if (!map || !lg) return;
+    lg.clearLayers();
+    if (!activeLsd) return;
+
+    const {
+      sectionBox: sb,
+      quarterBox: qb,
+      lsdBox: lb,
+      sectionGeometry,
+      quarterGeometry,
+      lsdGeometry,
+      parsed,
+      quarterCode,
+    } = activeLsd;
+
+    const isDarkMap = basemap === 'satellite';
+    const secColor = isDarkMap ? '#ffffff' : '#334155';
+    const qColor = isDarkMap ? '#f8fafc' : '#0369a1';
+    const lsdColor = isDarkMap ? '#38bdf8' : '#0284c7';
+
+    // 1. Section outline (SEC X · TWP Y)
+    const secGeom = sectionGeometry ?? { type: 'Polygon', coordinates: boxToPolygonCoords(sb) };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const secLayer = L.geoJSON(secGeom as any, {
+      style: { color: secColor, weight: 2, dashArray: '6, 4', fillColor: secColor, fillOpacity: isDarkMap ? 0.12 : 0.05 },
+    }).addTo(lg);
+    secLayer.bindTooltip(`SEC ${parsed.section} · TWP ${parsed.township}`, {
+      permanent: true,
+      direction: 'bottom',
+      className: 'text-[11px] font-bold',
+    });
+
+    // 2. Quarter section polygon (NE/NW/SE/SW)
+    const qGeom = quarterGeometry ?? (qb ? { type: 'Polygon', coordinates: boxToPolygonCoords(qb) } : null);
+    if (qGeom) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      L.geoJSON(qGeom as any, {
+        style: { color: qColor, weight: 2, fillColor: qColor, fillOpacity: isDarkMap ? 0.16 : 0.08 },
+      })
+        .bindTooltip(quarterCode, {
+          permanent: true,
+          direction: 'center',
+          className: 'text-[11px] font-extrabold',
+        })
+        .addTo(lg);
+    }
+
+    // 3. Highlighted LSD polygon
+    const lGeom = lsdGeometry ?? (lb ? { type: 'Polygon', coordinates: boxToPolygonCoords(lb) } : null);
+    if (lGeom) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      L.geoJSON(lGeom as any, {
+        style: { color: lsdColor, weight: 2.5, fillColor: '#38bdf8', fillOpacity: 0.28 },
+      })
+        .bindTooltip(`LSD ${parsed.lsd} · ${parsed.normalized}`, {
+          permanent: true,
+          direction: 'center',
+          className: 'text-[11px] font-extrabold',
+        })
+        .addTo(lg);
+    }
+  }, [activeLsd, basemap]);
+
+  const handleQuickLsdAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = lsdInput.trim();
+    if (!raw || !mapRef.current) return;
+
+    let res: LsdResult | null = null;
+    const gpsMatch = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (gpsMatch) {
+      const lat = Number(gpsMatch[1]);
+      const lng = Number(gpsMatch[2]);
+      res = await reverseLsdExact(lat, lng);
+      if (!res) {
+        mapRef.current.setView([lat, lng], 14);
+        notify(`Jumped to GPS ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+        return;
+      }
+    } else {
+      res = await lookupLsdExact(raw);
+      if (!res) {
+        notify('Invalid LSD or GPS format. Example: 13-19-38-27-W4 or 52.286, -113.858');
+        return;
+      }
+    }
+
+    setActiveLsd(res);
+    const sb = res.sectionBox;
+    mapRef.current.fitBounds(
+      [
+        [sb.south, sb.west],
+        [sb.north, sb.east],
+      ],
+      { padding: [60, 60], maxZoom: 16 }
+    );
+
+    // Also add the exact LSD polygon as an active layer so the user can style/export it!
+    const box = res.lsdBox ?? res.quarterBox ?? res.sectionBox;
+    const exactGeom =
+      res.lsdGeometry ??
+      (res.parsed.quarter ? res.quarterGeometry : res.sectionGeometry) ??
+      { type: 'Polygon', coordinates: boxToPolygonCoords(box) };
+    const fc = {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          geometry: exactGeom,
+          properties: {
+            name: res.parsed.normalized,
+            lsd: res.parsed.lsd ?? '',
+            quarter: res.quarterCode,
+            section: res.parsed.section,
+            township: res.parsed.township,
+            range: res.parsed.range,
+            meridian: `${res.parsed.direction}${res.parsed.meridian}`,
+            longitude: Number(res.center.lng.toFixed(6)),
+            latitude: Number(res.center.lat.toFixed(6)),
+          },
+        },
+      ],
+    };
+    const lsdDataset: ParsedDataset = {
+      id: `lsd-layer-${Date.now()}`,
+      name: res.parsed.normalized,
+      sourceFormat: res.source || 'DLS / ATS LSD',
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: fc,
+      featureCount: 1,
+      geometryTypes: ['Polygon'],
+      columns: ['name', 'lsd', 'quarter', 'section', 'township', 'range', 'meridian', 'longitude', 'latitude'],
+      bbox: computeBbox(fc),
+      warnings: [],
+    };
+    setDatasets((prev) => [...prev, lsdDataset]);
+    setSelectedTableId(lsdDataset.id);
+    notify(`Located ${res.parsed.normalized} (${res.source || 'DLS'})`);
+  };
+
+  const handleLoadEnergyAround = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!energyIncludeWells && !energyIncludePipes) {
+      notify('Select Wells, Pipelines, or both.');
+      return;
+    }
+
+    const raw = energyAnchor.trim() || activeLsd?.parsed.normalized || '';
+    const params = new URLSearchParams({
+      province: energyProvince,
+      radiusKm: String(energyRadiusKm),
+      includeWells: String(energyIncludeWells),
+      includePipelines: String(energyIncludePipes),
+    });
+    if (energyCompany.trim()) params.set('company', energyCompany.trim());
+    if (energySubstance.trim()) params.set('substance', energySubstance.trim());
+    if (energyStatus.trim()) params.set('status', energyStatus.trim());
+
+    if (raw) {
+      const gpsMatch = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (gpsMatch) {
+        params.set('lat', gpsMatch[1]);
+        params.set('lng', gpsMatch[2]);
+      } else {
+        params.set('lsd', raw);
+      }
+    } else if (mapRef.current) {
+      const c = mapRef.current.getCenter();
+      params.set('lat', c.lat.toFixed(6));
+      params.set('lng', c.lng.toFixed(6));
+    }
+
+    const ok = await spendCredits(
+      ENERGY_SEARCH_COST,
+      `Wells & Pipelines (${energyRadiusKm} km around ${raw || 'map center'})`
+    );
+    if (!ok) return;
+
+    setEnergyBusy(true);
+    try {
+      const resp = await fetch(`/api/v1/energy/search?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        notify(data.error || 'Could not load wells/pipelines.');
+        return;
+      }
+
+      const added: ParsedDataset[] = [];
+      const newStyles: Record<string, LayerStyle> = {};
+      const label = data.anchor?.label || 'Area';
+      const provTag = data.province || 'AB';
+
+      if (data.pipelines?.features?.length > 0) {
+        const pipeId = `energy-pipes-${Date.now()}`;
+        const pipeDs: ParsedDataset = {
+          id: pipeId,
+          name: `${provTag} Pipelines (${label} · ${energyRadiusKm}km)`,
+          sourceFormat: `${provTag} Pipelines`,
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.pipelines,
+          featureCount: data.pipelines.features.length,
+          geometryTypes: ['LineString'],
+          columns: ['Company', 'licence_no', 'substance', 'status'],
+          bbox: computeBbox(data.pipelines),
+          warnings: [],
+        };
+        added.push(pipeDs);
+        newStyles[pipeId] = { color: '#ea580c', weight: 3, pointIcon: 'circle' };
+      }
+
+      if (data.wells?.features?.length > 0) {
+        const wellId = `energy-wells-${Date.now() + 1}`;
+        const wellDs: ParsedDataset = {
+          id: wellId,
+          name: `${provTag} Wells (${label} · ${energyRadiusKm}km)`,
+          sourceFormat: `${provTag} Wells`,
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.wells,
+          featureCount: data.wells.features.length,
+          geometryTypes: ['Point'],
+          columns: ['Company', 'Surface_Location', 'Well_Type', 'Well_Category'],
+          bbox: computeBbox(data.wells),
+          warnings: [],
+        };
+        added.push(wellDs);
+        newStyles[wellId] = { color: '#dc2626', weight: 2, pointIcon: 'circle' };
+      }
+
+      if (added.length === 0) {
+        notify(`No wells or pipelines matched your filter within ${energyRadiusKm} km of ${label}.`);
+      } else {
+        setDatasets((prev) => [...prev, ...added]);
+        setLayerStyles((prev) => ({ ...prev, ...newStyles }));
+        setSelectedTableId(added[0].id);
+        if (mapRef.current && data.anchor) {
+          mapRef.current.setView([data.anchor.lat, data.anchor.lng], energyRadiusKm <= 2 ? 14 : 12);
+        }
+        notify(`Loaded ${data.wellsCount} wells & ${data.pipelinesCount} pipelines around ${label}.`);
+        setEnergyOpen(false);
+      }
+    } catch {
+      notify('Failed to query Wells & Pipelines service.');
+    } finally {
+      setEnergyBusy(false);
+    }
+  };
+
+  const handleLoadCellTowers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = cellAnchor.trim() || activeLsd?.parsed.normalized || '';
+    const params = new URLSearchParams({ radiusKm: String(cellRadiusKm) });
+    if (cellOperator.trim()) params.set('operator', cellOperator.trim());
+
+    if (raw) {
+      const gpsMatch = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (gpsMatch) {
+        params.set('lat', gpsMatch[1]);
+        params.set('lng', gpsMatch[2]);
+      } else {
+        params.set('lsd', raw);
+      }
+    } else if (mapRef.current) {
+      const c = mapRef.current.getCenter();
+      params.set('lat', c.lat.toFixed(6));
+      params.set('lng', c.lng.toFixed(6));
+    }
+
+    setCellBusy(true);
+    try {
+      const resp = await fetch(`/api/v1/infra/cell-towers?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        notify(data.error || 'Could not load cell towers.');
+        return;
+      }
+      if (!data.towers?.features?.length) {
+        notify(`No cell towers found within ${cellRadiusKm} km of ${data.anchor?.label || 'that area'}.`);
+        return;
+      }
+      const id = `cell-towers-${Date.now()}`;
+      const ds: ParsedDataset = {
+        id,
+        name: `Cell Towers (${data.anchor?.label || 'Area'} · ${cellRadiusKm}km)`,
+        sourceFormat: 'Cell Towers',
+        dataType: 'vector',
+        detectedCrs: 'EPSG:4326',
+        geojson: data.towers,
+        featureCount: data.towers.features.length,
+        geometryTypes: ['Point'],
+        columns: ['Name', 'Operator', 'Tower_Type', 'Technology', 'Height', 'Latitude', 'Longitude', 'Source'],
+        bbox: computeBbox(data.towers),
+        warnings: [],
+      };
+      setDatasets((prev) => [...prev, ds]);
+      setLayerStyles((prev) => ({
+        ...prev,
+        [id]: { color: '#7c3aed', weight: 2, pointIcon: 'pin' },
+      }));
+      setSelectedTableId(id);
+      if (mapRef.current && data.anchor) {
+        mapRef.current.setView([data.anchor.lat, data.anchor.lng], cellRadiusKm <= 5 ? 13 : 11);
+      }
+      notify(`Loaded ${data.count} cell towers around ${data.anchor?.label || 'area'}.`);
+      setCellOpen(false);
+    } catch {
+      notify('Failed to query cell tower data.');
+    } finally {
+      setCellBusy(false);
+    }
+  };
+
+  const handleLoadLiveShips = async (silentRefresh = false) => {
+    setShipsBusy(true);
+    try {
+      const params = new URLSearchParams();
+      if (shipSearch.trim()) params.set('q', shipSearch.trim());
+      if (shipTypeFilter) params.set('shipType', shipTypeFilter);
+
+      const resp = await fetch(`/api/v1/marine/ships?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (!silentRefresh) notify(data.error || 'Could not load live ships.');
+        return;
+      }
+      if (!data.ships?.features?.length) {
+        if (!silentRefresh) notify('No live AIS ships matched your filter right now.');
+        return;
+      }
+
+      // Record live movement trail per MMSI so moving ships draw real breadcrumb paths over time
+      shipsFetchedAtRef.current = Date.now();
+      const trails = shipTrailsRef.current;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for (const f of data.ships.features as any[]) {
+        const mmsi = String(f.properties?.MMSI || '');
+        const coords = f.geometry?.coordinates;
+        if (!mmsi || !Array.isArray(coords) || coords.length < 2) continue;
+        const pt: [number, number] = [Number(coords[1]), Number(coords[0])];
+        const prev = trails.get(mmsi) || [];
+        const last = prev[prev.length - 1];
+        if (!last || Math.abs(last[0] - pt[0]) > 0.0001 || Math.abs(last[1] - pt[1]) > 0.0001) {
+          trails.set(mmsi, [...prev.slice(-39), pt]);
+        }
+      }
+
+      const layerId = 'live-ais-ships';
+      const ds: ParsedDataset = {
+        id: layerId,
+        name: `Live AIS Ships (${data.count} active)`,
+        sourceFormat: 'Live AIS Ships',
+        dataType: 'vector',
+        detectedCrs: 'EPSG:4326',
+        geojson: data.ships,
+        featureCount: data.ships.features.length,
+        geometryTypes: ['Point'],
+        columns: [
+          'Name',
+          'MMSI',
+          'Ship_Type',
+          'Speed_kn',
+          'Course_deg',
+          'Heading_deg',
+          'Nav_Status',
+          'Destination',
+          'Call_Sign',
+          'IMO',
+          'Updated',
+        ],
+        bbox: computeBbox(data.ships),
+        warnings: [],
+      };
+      if (silentRefresh) skipNextAutoFitRef.current = true;
+      setDatasets((prev) => {
+        const without = prev.filter((x) => x.id !== layerId);
+        return [...without, ds];
+      });
+      setLayerStyles((prev) => ({
+        ...prev,
+        [layerId]: { color: '#0284c7', weight: 2, pointIcon: 'circle' },
+      }));
+      setShipsLastUpdated(new Date().toLocaleTimeString());
+      if (!silentRefresh) {
+        setShipsAutoRefresh(true);
+        setSelectedTableId(layerId);
+        if (ds.bbox && mapRef.current) {
+          mapRef.current.fitBounds(
+            [
+              [ds.bbox[1], ds.bbox[0]],
+              [ds.bbox[3], ds.bbox[2]],
+            ],
+            { padding: [40, 40], maxZoom: 10 }
+          );
+        }
+        notify(`Loaded ${data.count} real-time AIS ships (${data.totalLive} live vessels reporting).`);
+      }
+    } catch {
+      if (!silentRefresh) notify('Failed to query real-time AIS ship feed.');
+    } finally {
+      setShipsBusy(false);
+    }
+  };
+
+  // Auto-refresh live AIS ships every 15s when enabled
+  useEffect(() => {
+    if (!shipsAutoRefresh) return;
+    const id = setInterval(() => {
+      handleLoadLiveShips(true);
+    }, 15000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shipsAutoRefresh, shipSearch, shipTypeFilter]);
+
+  // Smooth real-time dead-reckoning animation (updates moving ships, heading rays & trails every 500ms)
+  useEffect(() => {
+    const hasShips = vectorDatasets.some((d) => d.sourceFormat === 'Live AIS Ships');
+    if (!hasShips) return;
+    const timer = setInterval(() => {
+      const anims = liveShipsAnimRef.current;
+      if (anims.length === 0) return;
+      const elapsedHours = Math.min(0.05, Math.max(0, (Date.now() - shipsFetchedAtRef.current) / 3_600_000));
+      for (const s of anims) {
+        const movedKm = s.speedKn * 1.852 * elapsedHours;
+        const nextPos = projectDestination(s.baseLat, s.baseLng, s.dirDeg, movedKm);
+        s.marker.setLatLng(nextPos);
+        if (s.aheadLine) {
+          const aheadPt = projectDestination(nextPos[0], nextPos[1], s.dirDeg, s.projKm);
+          s.aheadLine.setLatLngs([nextPos, aheadPt]);
+        }
+        if (s.trailLine) {
+          s.trailLine.setLatLngs([...s.baseTrail, nextPos]);
+        }
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [vectorDatasets]);
+
+  // Render vector dataset layers
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = groupRef.current;
+    if (!map || !group) return;
+    group.clearLayers();
+    liveShipsAnimRef.current = [];
+
+    vectorDatasets.forEach((ds, idx) => {
+      if (hiddenIds.has(ds.id) || !ds.geojson) return;
+      const style: LayerStyle = layerStyles[ds.id] ?? {
+        color: LAYER_COLORS[idx % LAYER_COLORS.length],
+        weight: 3,
+        pointIcon: 'pin',
+      };
+      const color = style.color;
+      let wgs84 = ds.geojson;
+      try {
+        if (ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326') {
+          wgs84 = reprojectGeoJSON(ds.geojson, ds.detectedCrs, 'EPSG:4326');
+        }
+      } catch {
+        // fallback
+      }
+
+      // Filter out hidden sub-layers inside a combined folder
+      if (ds.combinedFrom && ds.combinedFrom.length > 0) {
+        wgs84 = {
+          ...wgs84,
+          features: wgs84.features.filter(
+            (f) => !hiddenSubLayers.has(`${ds.id}::${String(f.properties?.layer ?? '')}`)
+          ),
+        };
+      }
+
+      const isElevLayer =
+        ds.sourceFormat === 'Elevation Point' || ds.sourceFormat === 'Elevation Points';
+      const isShipLayer = ds.sourceFormat === 'Live AIS Ships';
+
+      // Track polylines by MMSI so the 500ms real-time animation loop updates them seamlessly with each ship marker
+      const shipLinesByMmsi = new Map<
+        string,
+        { aheadLine?: L.Polyline; trailLine?: L.Polyline; baseTrail: [number, number][]; projKm: number }
+      >();
+
+      // For Live AIS Ships, draw each vessel's recorded movement trail + 15-min projected heading vector
+      if (isShipLayer) {
+        for (const f of wgs84.features) {
+          if (f.geometry?.type !== 'Point') continue;
+          const coords = f.geometry.coordinates as number[];
+          if (!Array.isArray(coords) || coords.length < 2) continue;
+          const [lng, lat] = coords;
+          const p = f.properties || {};
+          const mmsi = String(p.MMSI || '');
+          const speedKn = Number(p.Speed_kn || 0);
+          const courseDeg = Number(p.Course_deg);
+          const headingDeg = Number(p.Heading_deg);
+          const dirDeg = Number.isFinite(courseDeg)
+            ? courseDeg
+            : Number.isFinite(headingDeg)
+            ? headingDeg
+            : 0;
+          const shipColor = shipTypeColor(String(p.Ship_Type || ''));
+
+          let trailLine: L.Polyline | undefined;
+          let aheadLine: L.Polyline | undefined;
+          let baseTrail: [number, number][] = [];
+          const projKm = Math.min(12, Math.max(0.6, speedKn * 1.852 * 0.25));
+
+          // 1. Recorded real-time breadcrumb track (if >= 2 positions recorded)
+          const trail = shipTrailsRef.current.get(mmsi);
+          if (trail && trail.length >= 2) {
+            baseTrail = trail;
+            trailLine = L.polyline(trail, {
+              color: shipColor,
+              weight: 2.5,
+              opacity: 0.85,
+            }).addTo(group);
+          } else if (speedKn > 0.3) {
+            // Subtle trailing wake behind stern on initial load
+            const wakeKm = Math.min(4, Math.max(0.4, speedKn * 1.852 * 0.08));
+            const sternPt = projectDestination(lat, lng, (dirDeg + 180) % 360, wakeKm);
+            baseTrail = [sternPt, [lat, lng]];
+            trailLine = L.polyline(baseTrail, {
+              color: shipColor,
+              weight: 2,
+              opacity: 0.5,
+            }).addTo(group);
+          }
+
+          // 2. Projected 15-minute heading path ahead of moving ships (dashed)
+          if (speedKn > 0.3) {
+            const aheadPt = projectDestination(lat, lng, dirDeg, projKm);
+            aheadLine = L.polyline([[lat, lng], aheadPt], {
+              color: shipColor,
+              weight: 2,
+              opacity: 0.75,
+              dashArray: '5, 5',
+            }).addTo(group);
+          }
+
+          if (mmsi) {
+            shipLinesByMmsi.set(mmsi, { aheadLine, trailLine, baseTrail, projKm });
+          }
+        }
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const layer = L.geoJSON(wgs84 as any, {
+        style: { color, weight: style.weight, fillColor: color, fillOpacity: 0.2 },
+        pointToLayer: (feature, latlng) => {
+          if (isShipLayer) {
+            const p = feature?.properties || {};
+            const mmsi = String(p.MMSI || '');
+            const speedKn = Number(p.Speed_kn || 0);
+            const hdg = Number(p.Heading_deg);
+            const cog = Number(p.Course_deg);
+            const dir = Number.isFinite(cog) ? cog : Number.isFinite(hdg) ? hdg : 0;
+            const iconDir = Number.isFinite(hdg) ? hdg : dir;
+            const shipColor = shipTypeColor(String(p.Ship_Type || ''));
+            const marker = L.marker(latlng, {
+              icon: createShipHeadingIcon(iconDir, shipColor, speedKn > 0.3),
+              zIndexOffset: speedKn > 0.3 ? 600 : 300,
+            });
+            if (speedKn > 0.3) {
+              const lines = shipLinesByMmsi.get(mmsi);
+              liveShipsAnimRef.current.push({
+                baseLat: latlng.lat,
+                baseLng: latlng.lng,
+                speedKn,
+                dirDeg: dir,
+                projKm: lines?.projKm ?? 1,
+                baseTrail: lines?.baseTrail ?? [[latlng.lat, latlng.lng]],
+                marker,
+                aheadLine: lines?.aheadLine,
+                trailLine: lines?.trailLine,
+              });
+            }
+            return marker;
+          }
+          return L.marker(latlng, {
+            icon: createLeafletPointIcon(style.pointIcon, isElevLayer ? '#ea580c' : color),
+            zIndexOffset: isElevLayer ? 1000 : 0,
+          });
+        },
+        onEachFeature: (feature, lyr) => {
+          const props = feature.properties || {};
+          const entries = Object.entries(props);
+          if (entries.length > 0) {
+            const rows = entries
+              .slice(0, 12)
+              .map(
+                ([k, v]) =>
+                  `<tr><td style="font-weight:600;padding:2px 8px 2px 0;color:#475569">${k}</td><td style="padding:2px 0;color:#0f172a">${String(v ?? '')}</td></tr>`
+              )
+              .join('');
+            lyr.bindPopup(
+              `<div style="font-size:12px"><div style="font-weight:700;margin-bottom:4px;color:${isElevLayer ? '#ea580c' : color}">${ds.name}</div><table>${rows}</table></div>`
+            );
+          }
+          lyr.on('click', (e: L.LeafletMouseEvent) => {
+            const isolated = extractClickedLineSegment(
+              feature as unknown as GeoFeature,
+              e?.latlng
+            );
+            setSelectedFeature({
+              layerName: ds.name,
+              sourceFormat: ds.sourceFormat,
+              feature: isolated,
+            });
+          });
+          // Hover tooltip for live AIS ships showing name, speed & heading
+          if (isShipLayer) {
+            const shipName = String(props.Name || props.MMSI || 'Vessel');
+            const spd = props.Speed_kn !== undefined ? `${props.Speed_kn} kn` : '';
+            const hdg =
+              props.Heading_deg && props.Heading_deg !== '—'
+                ? `${props.Heading_deg}°`
+                : props.Course_deg !== undefined
+                ? `${props.Course_deg}°`
+                : '';
+            lyr.bindTooltip([shipName, spd, hdg].filter(Boolean).join(' · '), {
+              direction: 'top',
+              offset: [0, -10],
+              className: 'text-[11px] font-semibold',
+            });
+          } else if (isElevLayer || props.Elevation_m !== undefined) {
+            const ord = props.Point_Order ? `#${props.Point_Order} · ` : '';
+            const elevVal =
+              props.Elevation_m !== undefined
+                ? `${props.Elevation_m} m (${Math.round(Number(props.Elevation_m) * 3.281)} ft)`
+                : '';
+            const distVal =
+              props.Distance_km !== undefined ? ` · ${Number(props.Distance_km).toFixed(2)} km` : '';
+            const labelText = `${ord}${elevVal}${distVal}`.trim() || String(props.Name || ds.name);
+            lyr.bindTooltip(labelText, {
+              permanent: true,
+              direction: 'top',
+              offset: [0, -28],
+              className: 'text-[11px] font-bold',
+            });
+          } else if (ds.sourceFormat === 'GeoJSON Sketch' || props.length || props.area) {
+            const badgeParts = [
+              props.name ? String(props.name) : '',
+              props.length ? String(props.length) : '',
+              props.area ? String(props.area) : '',
+            ].filter(Boolean);
+            if (badgeParts.length > 0) {
+              lyr.bindTooltip(badgeParts.join(' · '), {
+                permanent: true,
+                direction: 'top',
+                offset: [0, -6],
+                className: 'text-[11px] font-semibold',
+              });
+            }
+          }
+        },
+      });
+      layer.addTo(group);
+    });
+
+    const fitKey = vectorDatasets.map((d) => d.id).join('|');
+    if (skipNextAutoFitRef.current) {
+      skipNextAutoFitRef.current = false;
+      lastFittedKeyRef.current = fitKey;
+    } else if (fitKey && fitKey !== lastFittedKeyRef.current) {
+      const bounds = group.getBounds();
+      if (bounds.isValid()) {
+        map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
+        lastFittedKeyRef.current = fitKey;
+      }
+    } else if (!fitKey) {
+      lastFittedKeyRef.current = '';
+    }
+  }, [vectorDatasets, hiddenIds, hiddenSubLayers, layerStyles]);
+
+  // ---------- Toolbar Actions ----------
+
+  const handleNewMap = () => {
+    if (datasets.length > 0 || drawnFeatures.length > 0 || overlays.length > 0) {
+      if (!window.confirm('Start a new blank map? Current layers, overlays, and sketches will be cleared.')) {
+        return;
+      }
+    }
+    setDatasets([]);
+    setOverlays([]);
+    setDrawnFeatures([]);
+    setDraftPts([]);
+    setHiddenIds(new Set());
+    setDrawTool('none');
+    setProjectTitle('Untitled GeoCenter Map');
+    setProjectDescription('');
+    notify('Started a new blank map.');
+  };
+
+  const handleAddDataFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    try {
+      const parsed = await parseUploadedFiles(Array.from(files));
+      setDatasets((prev) => [...prev, ...parsed]);
+      if (parsed[0]) setSelectedTableId(parsed[0].id);
+      notify(`Added ${parsed.length} ${parsed.length === 1 ? 'layer' : 'layers'} to the map.`);
+    } catch (err) {
+      notify(`Failed to add data: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleFinishSketch = () => {
+    if (drawTool === 'line' && draftPts.length >= 2) {
+      const dist = polylineLengthMeters(draftPts);
+      const label = drawName.trim() || `Distance ${drawnFeatures.length + 1}`;
+      const feat: GeoFeature = {
+        type: 'Feature',
+        geometry: {
+          type: 'LineString',
+          coordinates: draftPts.map((p) => [p.lng, p.lat]),
+        },
+        properties: {
+          name: label,
+          length_m: Number(dist.toFixed(2)),
+          length: formatDistance(dist),
+        },
+      };
+      setDrawnFeatures((prev) => [...prev, feat]);
+      setDraftPts([]);
+      setDrawName('');
+      notify(`Saved distance "${label}": ${formatDistance(dist)}`);
+    } else if (drawTool === 'polygon' && draftPts.length >= 3) {
+      const area = polygonAreaSqMeters(draftPts);
+      const label = drawName.trim() || `Area ${drawnFeatures.length + 1}`;
+      const ring = [...draftPts, draftPts[0]].map((p) => [p.lng, p.lat]);
+      const feat: GeoFeature = {
+        type: 'Feature',
+        geometry: { type: 'Polygon', coordinates: [ring] },
+        properties: {
+          name: label,
+          area_m2: Number(area.toFixed(2)),
+          area: formatArea(area),
+        },
+      };
+      setDrawnFeatures((prev) => [...prev, feat]);
+      setDraftPts([]);
+      setDrawName('');
+      notify(`Saved area "${label}": ${formatArea(area)}`);
+    }
+  };
+
+  const handleRenameDrawnFeature = (index: number, newName: string) => {
+    setDrawnFeatures((prev) =>
+      prev.map((f, idx) =>
+        idx === index
+          ? { ...f, properties: { ...f.properties, name: newName } }
+          : f
+      )
+    );
+  };
+
+  const handleDeleteDrawnFeature = (index: number) => {
+    setDrawnFeatures((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleCommitDrawnToLayer = () => {
+    if (drawnFeatures.length === 0) return;
+    const fc = { type: 'FeatureCollection' as const, features: drawnFeatures };
+    const newLayer: ParsedDataset = {
+      id: `drawn-${Date.now()}`,
+      name: `Map Sketch (${drawnFeatures.length})`,
+      sourceFormat: 'GeoJSON Sketch',
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: fc,
+      featureCount: drawnFeatures.length,
+      geometryTypes: Array.from(new Set(drawnFeatures.map((f) => f.geometry.type))),
+      columns: Array.from(new Set(drawnFeatures.flatMap((f) => Object.keys(f.properties || {})))),
+      bbox: computeBbox(fc),
+      warnings: [],
+    };
+    setDatasets((prev) => [...prev, newLayer]);
+    setDrawnFeatures([]);
+    setDraftPts([]);
+    setDrawTool('none');
+    setSelectedTableId(newLayer.id);
+    notify('Saved sketch as an active map layer!');
+  };
+
+  const handleExportVisible = async (formatId: string) => {
+    setOpenMenu('none');
+    const allFeatures: GeoFeature[] = [...drawnFeatures];
+    for (const ds of vectorDatasets) {
+      if (hiddenIds.has(ds.id) || !ds.geojson) continue;
+      const wgs84 =
+        ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326'
+          ? reprojectGeoJSON(ds.geojson, ds.detectedCrs, 'EPSG:4326')
+          : ds.geojson;
+      allFeatures.push(...wgs84.features);
+    }
+    if (allFeatures.length === 0) {
+      notify('No visible features to export. Add data or draw on the map first.');
+      return;
+    }
+    const ok = await spendCredits(
+      MAP_EXPORT_COST,
+      `Map Viewer Export (${allFeatures.length} features → ${formatId.toUpperCase()})`
+    );
+    if (!ok) return;
+
+    const merged: ParsedDataset = {
+      id: 'map-export',
+      name: 'my_geocenter_map',
+      sourceFormat: 'GeoJSON',
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: { type: 'FeatureCollection', features: allFeatures },
+      featureCount: allFeatures.length,
+      geometryTypes: [],
+      columns: Array.from(new Set(allFeatures.flatMap((f) => Object.keys(f.properties || {})))),
+      warnings: [],
+    };
+    const res = await convertDataset(merged, {
+      targetFormat: formatId,
+      sourceCrs: 'EPSG:4326',
+      targetCrs: 'EPSG:4326',
+    });
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(`Exported ${allFeatures.length} features as ${res.fileName}`);
+  };
+
+  const buildSelectedFeatureDataset = (): ParsedDataset | null => {
+    if (!selectedFeature) return null;
+    const p = selectedFeature.feature.properties || {};
+    const label = String(
+      p.Surface_Location ||
+        p.licence_no ||
+        p.name ||
+        p.Name ||
+        p.Company ||
+        selectedFeature.layerName
+    ).trim();
+    const fc = {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          geometry: selectedFeature.feature.geometry,
+          properties: {
+            name: label,
+            ...p,
+          },
+        },
+      ],
+    };
+    return {
+      id: `sel-${Date.now()}`,
+      name: label.replace(/[^a-zA-Z0-9_\-. ]/g, '_').slice(0, 60) || 'Selected_Feature',
+      sourceFormat: selectedFeature.sourceFormat,
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: fc,
+      featureCount: 1,
+      geometryTypes: [selectedFeature.feature.geometry?.type || 'Point'],
+      columns: Object.keys(fc.features[0].properties),
+      bbox: computeBbox(fc),
+      warnings: [],
+    };
+  };
+
+  const handleSendSelectedToWorkspace = async () => {
+    const ds = buildSelectedFeatureDataset();
+    if (!ds) return;
+    const ok = await spendCredits(
+      FEATURE_WORKSPACE_COST,
+      `Extract to Workspace: ${ds.name}`
+    );
+    if (!ok) return;
+
+    setDatasets((prev) => [...prev, ds]);
+    setSelectedTableId(ds.id);
+    if (isAuthenticated) {
+      fetch('/api/v1/datasets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ds),
+      }).catch(() => {});
+    }
+    notify(`Added "${ds.name}" with all attributes to your Workspace (${FEATURE_WORKSPACE_COST.toFixed(2)} cr).`);
+  };
+
+  const handleExportSelectedFeature = async () => {
+    const ds = buildSelectedFeatureDataset();
+    if (!ds) return;
+    const ok = await spendCredits(
+      FEATURE_EXPORT_COST,
+      `Export Selected (${ds.name}) → ${selectedExportFmt.toUpperCase()}`
+    );
+    if (!ok) return;
+
+    const res = await convertDataset(ds, {
+      targetFormat: selectedExportFmt,
+      sourceCrs: 'EPSG:4326',
+      targetCrs: 'EPSG:4326',
+      csv: {
+        delimiter: ',',
+        includeBom: true,
+        geometryMode: 'xy',
+        precision: 6,
+        separateLayers: false,
+        expandVertices: true,
+      },
+    });
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(`Exported "${res.fileName}" (${FEATURE_EXPORT_COST.toFixed(2)} cr).`);
+  };
+
+  const persistProjectsLibrary = (next: SavedMapProject[]) => {
+    setSavedProjects(next);
+    try {
+      localStorage.setItem(PROJECT_LIBRARY_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota error
+    }
+  };
+
+  const handleSaveProjectWithMeta = async (
+    meta: { title: string; description: string; tags: string[] },
+    downloadFile = false
+  ) => {
+    const ok = await spendCredits(
+      CLOUD_SAVE_COST,
+      `Save Map Project: ${meta.title}`
+    );
+    if (!ok) return;
+
+    setOpenMenu('none');
+    setProjectModalMode(null);
+    setProjectTitle(meta.title);
+    setProjectDescription(meta.description);
+
+    const map = mapRef.current;
+    const center = map ? map.getCenter() : { lat: 49.5, lng: 11.5 };
+    const zoom = map ? map.getZoom() : 5;
+    const project: SavedMapProject = {
+      id: `proj-${Date.now()}`,
+      title: meta.title,
+      description: meta.description,
+      tags: meta.tags,
+      savedAt: new Date().toISOString(),
+      basemap,
+      view: { lat: center.lat, lng: center.lng, zoom },
+      datasets,
+      overlays,
+      drawnFeatures,
+    };
+
+    persistProjectsLibrary([project, ...savedProjects.filter((p) => p.title !== meta.title)].slice(0, 20));
+
+    // Also save to account cloud database when signed in!
+    let savedToCloud = false;
+    if (isAuthenticated) {
+      try {
+        const resp = await fetch('/api/v1/maps', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(project),
+        });
+        if (resp.ok) savedToCloud = true;
+      } catch {
+        // local fallback already persisted
+      }
+    }
+
+    if (downloadFile) {
+      const safeName = meta.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'my_geocenter_map';
+      const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeName}.geocenter.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(`Saved & downloaded "${meta.title}".`);
+    } else {
+      notify(
+        savedToCloud
+          ? `Saved "${meta.title}" to your account library.`
+          : `Saved "${meta.title}" to your browser library.`
+      );
+    }
+  };
+
+  const mapCombineSelected = vectorDatasets.filter((d) => combineIds.has(d.id));
+  const mapCombineCost = estimateCombineCost(
+    mapCombineSelected.length,
+    mapCombineSelected.reduce((s, d) => s + (d.sizeBytes ?? 0), 0)
+  );
+
+  const handleCombineLayers = async () => {
+    if (mapCombineSelected.length < 2) {
+      notify('Select at least 2 layers to combine.');
+      return;
+    }
+    const ok = await spendCredits(
+      mapCombineCost,
+      `Combine ${mapCombineSelected.length} map layers → ${combineName || 'Combined Layers'}`
+    );
+    if (!ok) return;
+
+    const merged = combineVectorDatasets(mapCombineSelected, combineName);
+    const mergedIds = new Set(mapCombineSelected.map((d) => d.id));
+    setDatasets((prev) => [...prev.filter((d) => !mergedIds.has(d.id)), merged]);
+    setSelectedTableId(merged.id);
+    setExpandedFolders((prev) => new Set(prev).add(merged.id));
+    setCombineOpen(false);
+    setCombineIds(new Set());
+    notify(`Combined ${mapCombineSelected.length} layers into "${merged.name}" (${mapCombineCost.toFixed(2)} cr).`);
+  };
+
+  const handleRestoreProject = (proj: SavedMapProject) => {
+    setProjectModalMode(null);
+    setProjectTitle(proj.title || 'Loaded Map');
+    setProjectDescription(proj.description || '');
+    if (Array.isArray(proj.datasets)) setDatasets(proj.datasets);
+    if (Array.isArray(proj.overlays)) setOverlays(proj.overlays);
+    if (Array.isArray(proj.drawnFeatures)) setDrawnFeatures(proj.drawnFeatures);
+    if (proj.basemap && proj.basemap in BASEMAPS) setBasemap(proj.basemap as BasemapKey);
+    if (proj.view && mapRef.current) {
+      mapRef.current.setView([proj.view.lat, proj.view.lng], proj.view.zoom);
+    }
+    notify(`Opened "${proj.title || 'Map Project'}".`);
+  };
+
+  const handleOpenProjectFile = async (files: FileList | null) => {
+    if (!files || !files[0]) return;
+    try {
+      const text = await files[0].text();
+      const proj = JSON.parse(text) as SavedMapProject;
+      if (Array.isArray(proj.datasets)) {
+        handleRestoreProject(proj);
+      } else {
+        await handleAddDataFiles(files);
+      }
+    } catch {
+      await handleAddDataFiles(files);
+    }
+  };
+
+  const handleShare = () => {
+    const map = mapRef.current;
+    const c = map ? map.getCenter() : { lat: 49.5, lng: 11.5 };
+    const z = map ? map.getZoom() : 5;
+    const url = `${window.location.origin}${window.location.pathname}?lat=${c.lat.toFixed(5)}&lng=${c.lng.toFixed(5)}&z=${z}&bm=${basemap}`;
+    navigator.clipboard.writeText(url);
+    notify('Shareable map link copied to clipboard!');
+  };
+
+  const handleToggleFullscreen = () => {
+    if (!containerRef.current) return;
+    if (!document.fullscreenElement) {
+      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+    } else {
+      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+    }
+  };
+
+  const handleZoomToDataset = (ds: ParsedDataset) => {
+    const map = mapRef.current;
+    if (!map || !ds.geojson) return;
+    const wgs84 =
+      ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326'
+        ? reprojectGeoJSON(ds.geojson, ds.detectedCrs, 'EPSG:4326')
+        : ds.geojson;
+    const bbox = computeBbox(wgs84);
+    if (bbox) {
+      map.fitBounds(
+        [
+          [bbox[1], bbox[0]],
+          [bbox[3], bbox[2]],
+        ],
+        { padding: [40, 40], maxZoom: 15 }
+      );
+    }
+  };
+
+  const handleLocationSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (!q || !mapRef.current) return;
+
+    // Check if user typed "lat, lon" directly
+    const coordMatch = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (coordMatch) {
+      const lat = Number(coordMatch[1]);
+      const lng = Number(coordMatch[2]);
+      if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+        mapRef.current.setView([lat, lng], 13);
+        notify(`Jumped to ${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+        return;
+      }
+    }
+
+    // Free OpenStreetMap Nominatim place search
+    setSearching(true);
+    try {
+      const resp = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`
+      );
+      const data = (await resp.json()) as { lat: string; lon: string; display_name: string }[];
+      if (data[0]) {
+        mapRef.current.setView([Number(data[0].lat), Number(data[0].lon)], 12);
+        notify(`Found: ${data[0].display_name.split(',').slice(0, 2).join(',')}`);
+      } else {
+        notify(`No location found for "${q}".`);
+      }
+    } catch {
+      notify('Place search unavailable offline — enter lat, lon coordinates instead.');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const toggleLayer = (id: string) => {
+    setHiddenIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const liveDistance = drawTool === 'line' && draftPts.length >= 2 ? polylineLengthMeters(draftPts) : 0;
+  const liveArea = drawTool === 'polygon' && draftPts.length >= 3 ? polygonAreaSqMeters(draftPts) : 0;
+
+  return (
+    <div
+      ref={containerRef}
+      className="h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
+    >
+      {/* Hidden File Inputs */}
+      <input
+        ref={addFileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          handleAddDataFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={openProjectInputRef}
+        type="file"
+        accept=".json,.geojson,.geocenter.json"
+        className="hidden"
+        onChange={(e) => {
+          handleOpenProjectFile(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Professional GIS Map Toolbar */}
+      <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0 z-30">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* New */}
+          <button
+            type="button"
+            onClick={handleNewMap}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
+          >
+            <FilePlus className="w-3.5 h-3.5 text-slate-500" />
+            New
+          </button>
+
+          {/* Open */}
+          <button
+            type="button"
+            onClick={() => setProjectModalMode('open')}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
+            title="Open a saved map or import .geocenter.json"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
+            Open
+          </button>
+
+          {/* + Add data (Green Primary) */}
+          <button
+            type="button"
+            onClick={() => setAddDataOpen(true)}
+            className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add data
+          </button>
+
+          {/* Measure & draw */}
+          <button
+            type="button"
+            onClick={() => {
+              setMeasureOpen((v) => !v);
+              if (measureOpen) {
+                setDrawTool('none');
+                setDraftPts([]);
+              }
+            }}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
+              measureOpen
+                ? 'bg-sky-50 border-sky-400 text-sky-800'
+                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
+          >
+            <Wrench className="w-3.5 h-3.5 text-slate-500" />
+            Measure &amp; draw
+          </button>
+
+          {/* Filter-Only Wells & Pipelines (Worldwide + Ocean) */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!energyAnchor && activeLsd) setEnergyAnchor(activeLsd.parsed.normalized);
+              setCellOpen(false);
+              setShipsOpen(false);
+              setEnergyOpen((v) => !v);
+            }}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
+              energyOpen
+                ? 'bg-orange-50 border-orange-400 text-orange-800'
+                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
+            title="Search worldwide & ocean oil/gas wells and pipelines"
+          >
+            <Flame className="w-3.5 h-3.5 text-orange-600" />
+            Wells &amp; Pipes
+          </button>
+
+          {/* Cell Towers */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!cellAnchor && activeLsd) setCellAnchor(activeLsd.parsed.normalized);
+              setEnergyOpen(false);
+              setShipsOpen(false);
+              setCellOpen((v) => !v);
+            }}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
+              cellOpen
+                ? 'bg-violet-50 border-violet-400 text-violet-800'
+                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
+            title="Search nearby cellular & communication towers"
+          >
+            <Radio className="w-3.5 h-3.5 text-violet-600" />
+            Cell Towers
+          </button>
+
+          {/* Real-Time Live Ships (AIS) */}
+          <button
+            type="button"
+            onClick={() => {
+              setEnergyOpen(false);
+              setCellOpen(false);
+              setShipsOpen((v) => !v);
+            }}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
+              shipsOpen || shipsAutoRefresh
+                ? 'bg-sky-50 border-sky-400 text-sky-800'
+                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+            }`}
+            title="Track real-time AIS ship positions, speed, heading & destination"
+          >
+            <Ship className="w-3.5 h-3.5 text-sky-600" />
+            Live Ships
+            {shipsAutoRefresh && (
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+          </button>
+
+          {/* Export Dropdown */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'export' ? 'none' : 'export'))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
+            >
+              <Download className="w-3.5 h-3.5 text-slate-500" />
+              Export
+            </button>
+            {openMenu === 'export' && (
+              <div className="absolute left-0 mt-1.5 w-52 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
+                {[
+                  { id: 'geojson', label: 'GeoJSON (.geojson)' },
+                  { id: 'csv', label: 'Clean CSV (.csv)' },
+                  { id: 'kml', label: 'Google Earth KML (.kml)' },
+                  { id: 'kmz', label: 'Google Earth KMZ (.kmz)' },
+                  { id: 'gpx', label: 'GPS Exchange (.gpx)' },
+                  { id: 'dxf', label: 'AutoCAD DXF (.dxf)' },
+                  { id: 'xlsx', label: 'Excel Spreadsheet (.xlsx)' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleExportVisible(opt.id)}
+                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-700 transition flex items-center justify-between"
+                  >
+                    <span>{opt.label}</span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {MAP_EXPORT_COST.toFixed(2)} cr
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Fullscreen */}
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition"
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen map'}
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          </button>
+
+          {/* Share */}
+          <button
+            type="button"
+            onClick={handleShare}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
+          >
+            <Share2 className="w-3.5 h-3.5 text-slate-500" />
+            Share
+          </button>
+
+          {/* Save Split Button (Ocean Blue) */}
+          <div className="relative inline-flex">
+            <button
+              type="button"
+              onClick={() => setProjectModalMode('save')}
+              className="px-3.5 py-1.5 rounded-l-lg bg-sky-700 hover:bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <Save className="w-3.5 h-3.5" />
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'save' ? 'none' : 'save'))}
+              className="px-2 py-1.5 rounded-r-lg bg-sky-700 hover:bg-sky-600 border-l border-sky-600 text-white transition"
+              title="Save options"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            {openMenu === 'save' && (
+              <div className="absolute right-0 mt-9 w-56 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu('none');
+                    setProjectModalMode('save');
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
+                >
+                  Save Map with Title &amp; Notes...
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSaveProjectWithMeta(
+                      { title: projectTitle, description: projectDescription, tags: [] },
+                      true
+                    )
+                  }
+                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
+                >
+                  Quick Download (.geocenter.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu('none');
+                    openProjectInputRef.current?.click();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
+                >
+                  Import Project File from Disk...
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Map Type Dropdown */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'basemap' ? 'none' : 'basemap'))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
+            >
+              <Eye className="w-3.5 h-3.5 text-slate-500" />
+              Map Type
+            </button>
+            {openMenu === 'basemap' && (
+              <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl border border-slate-200 shadow-xl p-1.5 z-50 space-y-0.5">
+                {(Object.keys(BASEMAPS) as BasemapKey[]).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setBasemap(key);
+                      setOpenMenu('none');
+                    }}
+                    className={`w-full px-3 py-2 rounded-lg text-left transition flex items-center justify-between ${
+                      basemap === key
+                        ? 'bg-sky-50 text-sky-800'
+                        : 'hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-semibold">{BASEMAPS[key].label}</div>
+                      <div className="text-[11px] text-slate-500">{BASEMAPS[key].desc}</div>
+                    </div>
+                    {basemap === key && <Check className="w-4 h-4 text-sky-600 shrink-0" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Quick Controls */}
+        <div className="flex items-center gap-2">
+          {vectorDatasets.length === 0 && (
+            <button
+              type="button"
+              onClick={onLoadSample}
+              className="px-3 py-1.5 rounded-lg bg-sky-50 border border-sky-200 hover:border-sky-400 text-sky-700 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Load Sample
+            </button>
+          )}
+          {activeTableDataset && (
+            <button
+              type="button"
+              onClick={() => setShowAttributes((v) => !v)}
+              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
+                showAttributes
+                  ? 'bg-teal-600 border-teal-600 text-white'
+                  : 'bg-white border-slate-200 text-slate-700 hover:border-teal-400'
+              }`}
+            >
+              <TableIcon className="w-3.5 h-3.5" />
+              Attributes
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-400" />
+          {toast}
+        </div>
+      )}
+
+      {/* Full-Page Map + Active Layers Sidebar */}
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+        <div className="flex-1 min-h-0 relative">
+          <div ref={mapElRef} className="w-full h-full" />
+
+          {/* Floating Top-Center LSD / GPS Quick-Bar */}
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[400] flex flex-col items-center gap-1 w-[92%] max-w-md pointer-events-auto">
+            <form
+              onSubmit={handleQuickLsdAdd}
+              className="w-full flex items-center gap-1.5 bg-white/95 backdrop-blur-sm rounded-2xl shadow-lg border border-slate-200 p-1.5"
+            >
+              <input
+                type="text"
+                value={lsdInput}
+                onChange={(e) => setLsdInput(e.target.value)}
+                placeholder="Enter LSD (13-5-53-26-W4) or GPS (53.550, -113.800)"
+                className="flex-1 px-3 py-1.5 text-xs font-mono text-slate-800 bg-transparent focus:outline-none placeholder:font-sans placeholder:text-slate-400"
+              />
+              {activeLsd && (
+                <button
+                  type="button"
+                  onClick={() => setActiveLsd(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"
+                  title="Clear LSD grid overlay"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shrink-0 transition"
+              >
+                Add
+              </button>
+            </form>
+            <div className="px-2.5 py-0.5 rounded-full bg-slate-900/70 text-[10px] text-white/90 font-medium backdrop-blur-xs pointer-events-none">
+              Right-click anywhere on map to see ATS LSD &amp; GPS
+            </div>
+          </div>
+
+          {/* Floating Measure & Draw Panel */}
+          {measureOpen && (
+            <div className="absolute top-3 left-14 z-[400] bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-lg p-3 space-y-2.5 w-80 max-h-[calc(100%-3rem)] overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Wrench className="w-3.5 h-3.5 text-sky-600" />
+                  Measure &amp; Draw
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMeasureOpen(false);
+                    setDrawTool('none');
+                    setDraftPts([]);
+                  }}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Name input for next Point / Distance / Area */}
+              <div>
+                <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                  Name / Label
+                </label>
+                <input
+                  type="text"
+                  value={drawName}
+                  onChange={(e) => setDrawName(e.target.value)}
+                  placeholder={
+                    drawTool === 'line'
+                      ? 'e.g. Fence Line, Access Road...'
+                      : drawTool === 'polygon'
+                      ? 'e.g. North Parcel, Field A...'
+                      : 'e.g. Benchmark, Gate 1...'
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-sky-400"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawTool('point');
+                    setDraftPts([]);
+                  }}
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
+                    drawTool === 'point'
+                      ? 'bg-sky-600 border-sky-600 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
+                  }`}
+                >
+                  <MapPin className="w-4 h-4" />
+                  Point
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawTool('line');
+                    setDraftPts([]);
+                  }}
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
+                    drawTool === 'line'
+                      ? 'bg-sky-600 border-sky-600 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
+                  }`}
+                >
+                  <Ruler className="w-4 h-4" />
+                  Distance
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawTool('polygon');
+                    setDraftPts([]);
+                  }}
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
+                    drawTool === 'polygon'
+                      ? 'bg-sky-600 border-sky-600 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
+                  }`}
+                >
+                  <Pentagon className="w-4 h-4" />
+                  Area
+                </button>
+              </div>
+
+              {drawTool !== 'none' && (
+                <div className="text-[11px] text-slate-600 bg-slate-50 rounded-lg p-2 space-y-1.5">
+                  <div>
+                    {drawTool === 'point'
+                      ? 'Type a name above and click the map to place a point.'
+                      : `Click map to add vertices (${draftPts.length} placed).`}
+                  </div>
+                  {liveDistance > 0 && (
+                    <div className="font-mono font-semibold text-sky-700">
+                      Distance: {formatDistance(liveDistance)}
+                    </div>
+                  )}
+                  {liveArea > 0 && (
+                    <div className="font-mono font-semibold text-teal-700">
+                      Area: {formatArea(liveArea)}
+                    </div>
+                  )}
+                  {((drawTool === 'line' && draftPts.length >= 2) ||
+                    (drawTool === 'polygon' && draftPts.length >= 3)) && (
+                    <button
+                      type="button"
+                      onClick={handleFinishSketch}
+                      className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                    >
+                      {drawTool === 'line' ? 'Save Distance on Map' : 'Save Area on Map'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Saved Points / Distances / Areas List (with inline rename) */}
+              {drawnFeatures.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Saved on Map ({drawnFeatures.length}) — click name to rename
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {drawnFeatures.map((f, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center gap-1.5 bg-slate-50 px-2 py-1 rounded-lg border border-slate-200/80"
+                      >
+                        <input
+                          type="text"
+                          value={String(f.properties?.name ?? '')}
+                          onChange={(e) => handleRenameDrawnFeature(idx, e.target.value)}
+                          className="flex-1 min-w-0 bg-transparent focus:bg-white rounded px-1 py-0.5 text-[11px] font-medium text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-400"
+                        />
+                        {Boolean(f.properties?.length || f.properties?.area) && (
+                          <span className="font-mono text-[10px] text-sky-700 shrink-0">
+                            {String(f.properties?.length || f.properties?.area)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDrawnFeature(idx)}
+                          className="p-0.5 text-slate-400 hover:text-rose-600 shrink-0"
+                          title="Delete item"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleCommitDrawnToLayer}
+                      className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+                    >
+                      Save {drawnFeatures.length} to Layer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawnFeatures([]);
+                        setDraftPts([]);
+                      }}
+                      className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-rose-600"
+                      title="Clear all sketches"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Floating Filter-Only Wells & Pipelines Drawer */}
+          {energyOpen && (
+            <form
+              onSubmit={handleLoadEnergyAround}
+              className="absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl p-4 space-y-3 w-80"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-orange-600" />
+                  Wells &amp; Pipelines (Filter Search)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEnergyOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-snug">
+                <strong>Worldwide Coverage</strong>: Official feeds for <strong>Canada (AB/BC/SK/MB/ON), US, UK, Norway &amp; Australia</strong> + Global Open Infrastructure (190+ countries).
+              </p>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                    Region / Country
+                  </label>
+                  <select
+                    value={energyProvince}
+                    onChange={(e) =>
+                      setEnergyProvince(
+                        e.target.value as
+                          | 'AUTO'
+                          | 'AB'
+                          | 'BC'
+                          | 'SK'
+                          | 'MB'
+                          | 'ON'
+                          | 'US'
+                          | 'UK'
+                          | 'NO'
+                          | 'AU'
+                          | 'GLOBAL'
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium"
+                  >
+                    <option value="AUTO">Auto-Detect (Global)</option>
+                    <optgroup label="Canada (Provincial)">
+                      <option value="AB">Alberta (AB)</option>
+                      <option value="BC">British Columbia (BC)</option>
+                      <option value="SK">Saskatchewan (SK)</option>
+                      <option value="MB">Manitoba (MB)</option>
+                      <option value="ON">Ontario (ON)</option>
+                    </optgroup>
+                    <optgroup label="International Official">
+                      <option value="US">United States (EIA / HIFLD)</option>
+                      <option value="UK">UK &amp; North Sea (NSTA)</option>
+                      <option value="NO">Norway (NOD FactMaps)</option>
+                      <option value="AU">Australia (Geoscience AU)</option>
+                    </optgroup>
+                    <optgroup label="Ocean &amp; Offshore">
+                      <option value="OCEAN">Ocean / Subsea Pipelines</option>
+                    </optgroup>
+                    <optgroup label="Worldwide">
+                      <option value="GLOBAL">Global (190+ Countries · OSM)</option>
+                    </optgroup>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                    LSD or GPS (blank = center)
+                  </label>
+                  <input
+                    type="text"
+                    value={energyAnchor}
+                    onChange={(e) => setEnergyAnchor(e.target.value)}
+                    placeholder="LSD or 29.76, -95.36"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-mono focus:outline-none focus:border-orange-400"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Radius
+                  </label>
+                  <select
+                    value={energyRadiusKm}
+                    onChange={(e) => setEnergyRadiusKm(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value={1}>1 km</option>
+                    <option value={2}>2 km</option>
+                    <option value={3}>3 km</option>
+                    <option value={5}>5 km</option>
+                    <option value={10}>10 km</option>
+                    <option value={20}>20 km</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Pipeline Status
+                  </label>
+                  <select
+                    value={energyStatus}
+                    onChange={(e) => setEnergyStatus(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value="">All Statuses</option>
+                    <option value="Operating">Operating</option>
+                    <option value="Discontinued">Discontinued</option>
+                    <option value="Abandoned">Abandoned</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Substance
+                  </label>
+                  <select
+                    value={energySubstance}
+                    onChange={(e) => setEnergySubstance(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value="">All Substances</option>
+                    <option value="Natural Gas">Natural Gas</option>
+                    <option value="Sour Gas">Sour Gas</option>
+                    <option value="Crude Oil">Crude Oil</option>
+                    <option value="Fresh Water">Fresh Water</option>
+                    <option value="Salt Water">Salt Water</option>
+                    <option value="Multiphase">Multiphase</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Company Filter
+                  </label>
+                  <input
+                    type="text"
+                    value={energyCompany}
+                    onChange={(e) => setEnergyCompany(e.target.value)}
+                    placeholder="e.g. Pembina"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs focus:outline-none focus:border-orange-400"
+                  />
+                </div>
+              </div>
+
+              {/* Quick Ocean Pipeline Presets */}
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                <span className="text-[10px] font-semibold text-sky-700 flex items-center gap-1 mr-0.5">
+                  <Waves className="w-3 h-3" /> Ocean:
+                </span>
+                {[
+                  { label: 'Gulf of Mexico', coords: '28.5, -90.5' },
+                  { label: 'UK North Sea', coords: '57.75, 1.0' },
+                  { label: 'Norway Sea', coords: '60.65, 3.72' },
+                  { label: 'AU Offshore', coords: '-19.6, 116.1' },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setEnergyProvince('OCEAN');
+                      setEnergyAnchor(preset.coords);
+                      setEnergyRadiusKm(20);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-sky-50 hover:bg-sky-100 border border-sky-200 text-[10px] font-medium text-sky-800"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-4 text-xs font-medium text-slate-700 pt-0.5">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={energyIncludeWells}
+                    onChange={(e) => setEnergyIncludeWells(e.target.checked)}
+                    className="rounded border-slate-300 text-orange-600"
+                  />
+                  Wells
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={energyIncludePipes}
+                    onChange={(e) => setEnergyIncludePipes(e.target.checked)}
+                    className="rounded border-slate-300 text-orange-600"
+                  />
+                  Pipelines
+                </label>
+              </div>
+
+              <button
+                type="submit"
+                disabled={energyBusy}
+                className="w-full py-2 rounded-xl bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 disabled:opacity-50 text-white text-xs font-semibold shadow-sm"
+              >
+                {energyBusy
+                  ? 'Querying Wells & Pipelines...'
+                  : `Load Wells & Pipes (${ENERGY_SEARCH_COST.toFixed(2)} cr)`}
+              </button>
+            </form>
+          )}
+
+          {/* Floating Cell Towers Drawer */}
+          {cellOpen && (
+            <form
+              onSubmit={handleLoadCellTowers}
+              className="absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl p-4 space-y-3 w-80"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Radio className="w-4 h-4 text-violet-600" />
+                  Cell Towers (Worldwide)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCellOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Find cellular &amp; communication masts (5G, LTE, GSM) within your chosen radius around any LSD, GPS coordinate, or map center.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    LSD or GPS (blank = center)
+                  </label>
+                  <input
+                    type="text"
+                    value={cellAnchor}
+                    onChange={(e) => setCellAnchor(e.target.value)}
+                    placeholder="53.54, -113.49"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Radius
+                  </label>
+                  <select
+                    value={cellRadiusKm}
+                    onChange={(e) => setCellRadiusKm(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value={2}>2 km</option>
+                    <option value={5}>5 km</option>
+                    <option value={10}>10 km</option>
+                    <option value={20}>20 km</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                  Carrier / Operator Filter (optional)
+                </label>
+                <input
+                  type="text"
+                  value={cellOperator}
+                  onChange={(e) => setCellOperator(e.target.value)}
+                  placeholder="e.g. Bell, Rogers, Telus, AT&T, Verizon"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={cellBusy}
+                className="w-full py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold shadow-sm"
+              >
+                {cellBusy
+                  ? 'Searching Cell Towers...'
+                  : 'Load Cell Towers (Free)'}
+              </button>
+            </form>
+          )}
+
+          {/* Floating Real-Time Live Ships (AIS) Drawer */}
+          {shipsOpen && (
+            <div className="absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl p-4 space-y-3 w-80">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Ship className="w-4 h-4 text-sky-600" />
+                  Real-Time Ships (Live AIS)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShipsOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Stream real-time AIS vessel positions with Name, MMSI, IMO, Speed (knots), Course, Heading, Destination &amp; Navigation Status.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Ship Type
+                  </label>
+                  <select
+                    value={shipTypeFilter}
+                    onChange={(e) => setShipTypeFilter(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value="">All Vessels</option>
+                    <option value="Cargo">Cargo</option>
+                    <option value="Tanker">Tanker</option>
+                    <option value="Passenger">Passenger / Ferry</option>
+                    <option value="Fishing">Fishing</option>
+                    <option value="Tug">Tug / Towing</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                    Vessel / MMSI / Port
+                  </label>
+                  <input
+                    type="text"
+                    value={shipSearch}
+                    onChange={(e) => setShipSearch(e.target.value)}
+                    placeholder="Name or MMSI..."
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center justify-between rounded-lg bg-sky-50/70 border border-sky-200 px-3 py-2 text-xs font-medium text-sky-900 cursor-pointer">
+                <span className="flex items-center gap-1.5">
+                  <RefreshCw className={`w-3.5 h-3.5 text-sky-600 ${shipsAutoRefresh ? 'animate-spin' : ''}`} />
+                  Live Motion &amp; AIS Sync (15s)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={shipsAutoRefresh}
+                  onChange={(e) => setShipsAutoRefresh(e.target.checked)}
+                  className="rounded border-sky-300 text-sky-600"
+                />
+              </label>
+              {shipsLastUpdated && (
+                <div className="text-[10px] text-slate-500 font-mono">
+                  Last live AIS sync: {shipsLastUpdated}
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={shipsBusy}
+                onClick={() => handleLoadLiveShips(false)}
+                className="w-full py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold shadow-sm"
+              >
+                {shipsBusy
+                  ? 'Streaming Live AIS...'
+                  : 'Load Real-Time Ships (Free)'}
+              </button>
+            </div>
+          )}
+
+          {/* Selected Well / Pipeline / Feature Export Card */}
+          {selectedFeature && (
+            <div className="absolute bottom-3 right-3 z-[400] w-80 bg-white/95 backdrop-blur-sm rounded-xl border border-slate-200 shadow-xl overflow-hidden">
+              <div className="px-3.5 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider text-sky-400 font-semibold">
+                    Selected {selectedFeature.sourceFormat}
+                  </div>
+                  <div className="text-xs font-bold truncate">
+                    {String(
+                      selectedFeature.feature.properties?.Company ||
+                        selectedFeature.feature.properties?.name ||
+                        selectedFeature.layerName
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFeature(null)}
+                  className="p-1 rounded text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
+                  title="Close"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="p-3 space-y-3">
+                {(() => {
+                  const selLen = computeFeatureCollectionLengthMeters({
+                    type: 'FeatureCollection',
+                    features: [selectedFeature.feature],
+                  });
+                  if (selLen <= 0) return null;
+                  return (
+                    <div className="rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 flex items-center justify-between text-xs">
+                      <span className="font-semibold text-sky-900">
+                        Length: <span className="font-mono">{formatPipelineDistance(selLen)}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ds = buildSelectedFeatureDataset();
+                          if (ds) setElevationDataset(ds);
+                        }}
+                        className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <Mountain className="w-3 h-3" />
+                        Elevation
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 text-[11px]">
+                  {Object.entries(selectedFeature.feature.properties || {}).map(([k, v]) => (
+                    <div key={k} className="py-1 flex items-start justify-between gap-2">
+                      <span className="font-semibold text-slate-500 shrink-0">{k}</span>
+                      <span className="text-slate-900 text-right break-all font-mono">
+                        {String(v ?? '—')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Export Entire Info to Workspace */}
+                <button
+                  type="button"
+                  onClick={handleSendSelectedToWorkspace}
+                  className="w-full py-2 rounded-lg bg-slate-100 hover:bg-sky-50 border border-slate-200 hover:border-sky-300 text-xs font-semibold text-slate-800 flex items-center justify-center gap-1.5 transition"
+                >
+                  <Plus className="w-3.5 h-3.5 text-sky-600" />
+                  Save to Workspace ({FEATURE_WORKSPACE_COST.toFixed(2)} cr)
+                </button>
+
+                {/* Direct Export to KML / KMZ / GPX / CSV / Excel / GeoJSON */}
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={selectedExportFmt}
+                    onChange={(e) =>
+                      setSelectedExportFmt(
+                        e.target.value as 'kml' | 'kmz' | 'gpx' | 'csv' | 'xlsx' | 'geojson'
+                      )
+                    }
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-800"
+                  >
+                    <option value="kmz">KMZ (.kmz)</option>
+                    <option value="kml">KML (.kml)</option>
+                    <option value="gpx">GPX (.gpx)</option>
+                    <option value="csv">Clean CSV (.csv)</option>
+                    <option value="xlsx">Excel (.xlsx)</option>
+                    <option value="geojson">GeoJSON (.geojson)</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleExportSelectedFeature}
+                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-sky-600 to-teal-600 hover:from-sky-500 hover:to-teal-500 text-white text-xs font-semibold flex items-center gap-1 shrink-0 shadow-2xs"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export ({FEATURE_EXPORT_COST.toFixed(2)} cr)
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Bottom-Left Live Coordinates & Zoom HUD */}
+          <div className="absolute bottom-3 left-3 z-[400] px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[11px] pointer-events-none">
+            {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
+          </div>
+        </div>
+
+        {/* Active Layers & Location Search Sidebar */}
+        <aside className="w-full lg:w-80 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 p-4 bg-slate-50/70 flex flex-col gap-4 overflow-y-auto max-h-60 lg:max-h-none">
+          {/* Place / Coordinate Search */}
+          <form onSubmit={handleLocationSearch} className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search place or lat, lon..."
+              className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:border-sky-400"
+            />
+            {searching && (
+              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-sky-600">
+                ...
+              </span>
+            )}
+          </form>
+
+          <div className="space-y-2.5 flex-1">
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <Layers className="w-3.5 h-3.5" />
+                Active Layers ({vectorDatasets.length + overlays.length})
+              </div>
+              <div className="flex items-center gap-2">
+                {vectorDatasets.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCombineIds(new Set(vectorDatasets.map((d) => d.id)));
+                      setCombineName('Combined Layers');
+                      setCombineOpen((v) => !v);
+                    }}
+                    className="text-xs font-semibold text-sky-700 hover:underline flex items-center gap-0.5"
+                    title="Combine multiple layers into one"
+                  >
+                    <GitMerge className="w-3 h-3" /> Combine
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAddDataOpen(true)}
+                  className="text-xs font-semibold text-emerald-700 hover:underline flex items-center gap-0.5"
+                >
+                  <Plus className="w-3 h-3" /> Add
+                </button>
+              </div>
+            </div>
+
+            {combineOpen && vectorDatasets.length >= 2 && (
+              <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
+                <div className="font-bold text-sky-900 flex items-center justify-between">
+                  <span className="flex items-center gap-1">
+                    <GitMerge className="w-3.5 h-3.5" /> Combine Layers
+                  </span>
+                  <button type="button" onClick={() => setCombineOpen(false)} className="text-sky-600">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={combineName}
+                  onChange={(e) => setCombineName(e.target.value)}
+                  placeholder="New combined layer name"
+                  className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs"
+                />
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {vectorDatasets.map((ds) => (
+                    <label key={ds.id} className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={combineIds.has(ds.id)}
+                        onChange={(e) =>
+                          setCombineIds((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(ds.id);
+                            else next.delete(ds.id);
+                            return next;
+                          })
+                        }
+                        className="rounded border-slate-300"
+                      />
+                      <span className="truncate">{ds.name} ({ds.featureCount})</span>
+                    </label>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCombineLayers}
+                  className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                >
+                  Merge {combineIds.size} Layers{mapCombineCost > 0 ? ` (${mapCombineCost.toFixed(2)} cr)` : ''}
+                </button>
+              </div>
+            )}
+
+            {overlays.length > 0 && (
+              <div className="space-y-1.5">
+                {overlays.map((ov) => (
+                  <div
+                    key={ov.id}
+                    className="p-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 text-xs space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 font-semibold text-slate-800 cursor-pointer truncate">
+                        <input
+                          type="checkbox"
+                          checked={ov.visible}
+                          onChange={(e) =>
+                            setOverlays((prev) =>
+                              prev.map((x) =>
+                                x.id === ov.id ? { ...x, visible: e.target.checked } : x
+                              )
+                            )
+                          }
+                          className="rounded border-slate-300"
+                        />
+                        <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">
+                          {ov.kind}
+                        </span>
+                        <span className="truncate">{ov.name}</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setOverlays((prev) => prev.filter((x) => x.id !== ov.id))}
+                        className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                        title="Remove overlay"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="pl-6 flex items-center gap-2 text-[10px] text-slate-500">
+                      <span>Opacity</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={ov.opacity}
+                        onChange={(e) =>
+                          setOverlays((prev) =>
+                            prev.map((x) =>
+                              x.id === ov.id ? { ...x, opacity: Number(e.target.value) } : x
+                            )
+                          )
+                        }
+                        className="flex-1 h-1"
+                      />
+                      <span className="font-mono">{Math.round(ov.opacity * 100)}%</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {vectorDatasets.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 p-4 text-xs text-slate-500 space-y-2">
+                <p className="leading-relaxed">
+                  Click <strong>+ Add data</strong> to load Shapefiles, GeoJSON, KML, GPX, DXF, or CSV directly onto the map — or use <strong>Measure &amp; draw</strong> to sketch new features.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {vectorDatasets.map((ds, idx) => {
+                  const style: LayerStyle = layerStyles[ds.id] ?? {
+                    color: LAYER_COLORS[idx % LAYER_COLORS.length],
+                    weight: 3,
+                    pointIcon: 'pin',
+                  };
+                  const color = style.color;
+                  const visible = !hiddenIds.has(ds.id);
+                  const isEditingStyle = editingStyleId === ds.id;
+                  const isCombinedFolder = Boolean(ds.combinedFrom && ds.combinedFrom.length > 0);
+                  const isFolderOpen = expandedFolders.has(ds.id);
+                  return (
+                    <div
+                      key={ds.id}
+                      onClick={() => setSelectedTableId(ds.id)}
+                      className={`p-2.5 rounded-xl border text-xs cursor-pointer transition ${
+                        isCombinedFolder
+                          ? activeTableDataset?.id === ds.id
+                            ? 'bg-sky-50/70 border-sky-400 shadow-xs'
+                            : 'bg-slate-50/90 border-sky-200 hover:bg-white'
+                          : activeTableDataset?.id === ds.id
+                          ? 'bg-white border-sky-300 shadow-xs'
+                          : 'bg-white/70 border-slate-200 hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {isCombinedFolder && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedFolders((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(ds.id)) next.delete(ds.id);
+                                  else next.add(ds.id);
+                                  return next;
+                                });
+                              }}
+                              className="p-0.5 rounded hover:bg-sky-100 text-sky-700 shrink-0"
+                              title={isFolderOpen ? 'Collapse folder' : 'Expand combined layers'}
+                            >
+                              {isFolderOpen ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                          <label className="flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer truncate">
+                            <input
+                              type="checkbox"
+                              checked={visible}
+                              onChange={() => toggleLayer(ds.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="rounded border-slate-300"
+                            />
+                            {isCombinedFolder ? (
+                              isFolderOpen ? (
+                                <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                              ) : (
+                                <Folder className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                              )
+                            ) : (
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: color }}
+                              />
+                            )}
+                            <span className="truncate">{ds.name}</span>
+                          </label>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingStyleId(isEditingStyle ? null : ds.id);
+                            }}
+                            className={`p-1 rounded ${
+                              isEditingStyle
+                                ? 'bg-sky-100 text-sky-700'
+                                : 'hover:bg-sky-50 text-slate-400 hover:text-sky-600'
+                            }`}
+                            title="Change line color & marker icon"
+                          >
+                            <Palette className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleZoomToDataset(ds);
+                            }}
+                            className="p-1 rounded hover:bg-sky-50 text-slate-400 hover:text-sky-600"
+                            title="Zoom to layer"
+                          >
+                            <Crosshair className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
+                            }}
+                            className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                            title="Remove layer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="mt-1 pl-6 text-[11px] text-slate-500 flex items-center gap-1.5">
+                        <span>{ds.featureCount} features • {ds.detectedCrs}</span>
+                        {isCombinedFolder && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-sky-100 text-sky-700 font-semibold text-[10px]">
+                            {ds.combinedFrom!.length} layers
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Slide-out Folder Contents for Combined Layers */}
+                      {isCombinedFolder && isFolderOpen && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-2 ml-3 pl-2.5 border-l-2 border-sky-200 space-y-1.5"
+                        >
+                          {ds.combinedFrom!.map((sub) => {
+                            const subKey = `${ds.id}::${sub.name}`;
+                            const subVisible = !hiddenSubLayers.has(subKey);
+                            return (
+                              <label
+                                key={sub.id}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/90 border border-slate-200/80 text-[11px] cursor-pointer hover:border-sky-300 transition"
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={subVisible}
+                                    onChange={() =>
+                                      setHiddenSubLayers((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(subKey)) next.delete(subKey);
+                                        else next.add(subKey);
+                                        return next;
+                                      })
+                                    }
+                                    className="rounded border-slate-300 text-sky-600"
+                                  />
+                                  <span className="font-medium text-slate-700 truncate">
+                                    {sub.name}
+                                  </span>
+                                </span>
+                                <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                  {sub.featureCount}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {isEditingStyle && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-2 pt-2 border-t border-slate-100 space-y-2"
+                        >
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {COLOR_SWATCHES.map((sw) => (
+                              <button
+                                key={sw.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLayerStyles((prev) => ({
+                                    ...prev,
+                                    [ds.id]: { ...style, color: sw.hex },
+                                  }))
+                                }
+                                className={`w-4 h-4 rounded-full border ${
+                                  color === sw.hex ? 'border-slate-900 scale-110' : 'border-white'
+                                }`}
+                                style={{ backgroundColor: sw.hex }}
+                                title={sw.name}
+                              />
+                            ))}
+                            <input
+                              type="color"
+                              value={color}
+                              onChange={(e) =>
+                                setLayerStyles((prev) => ({
+                                  ...prev,
+                                  [ds.id]: { ...style, color: e.target.value },
+                                }))
+                              }
+                              className="w-5 h-4 cursor-pointer border-0 p-0"
+                              title="Custom color"
+                            />
+                            <select
+                              value={style.weight}
+                              onChange={(e) =>
+                                setLayerStyles((prev) => ({
+                                  ...prev,
+                                  [ds.id]: { ...style, weight: Number(e.target.value) },
+                                }))
+                              }
+                              className="ml-auto rounded border border-slate-200 px-1 py-0.5 text-[10px]"
+                            >
+                              <option value={2}>2px</option>
+                              <option value={3}>3px</option>
+                              <option value={5}>5px</option>
+                            </select>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {GOOGLE_POINT_ICONS.map((ic) => (
+                              <button
+                                key={ic.id}
+                                type="button"
+                                title={ic.label}
+                                onClick={() =>
+                                  setLayerStyles((prev) => ({
+                                    ...prev,
+                                    [ds.id]: { ...style, pointIcon: ic.id },
+                                  }))
+                                }
+                                className={`p-1 rounded border transition ${
+                                  style.pointIcon === ic.id
+                                    ? 'bg-sky-50 border-sky-400'
+                                    : 'bg-white border-slate-200 hover:bg-slate-50'
+                                }`}
+                              >
+                                <span
+                                  className="inline-flex"
+                                  dangerouslySetInnerHTML={{
+                                    __html: renderMarkerSvg(ic.id, color, 16),
+                                  }}
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* Collapsible Attribute Table Drawer */}
+      {showAttributes && activeTableDataset?.geojson && (
+        <div className="border-t border-slate-200 bg-white shrink-0 h-56 flex flex-col">
+          <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+            <div className="flex items-center gap-2">
+              <TableIcon className="w-4 h-4 text-teal-600" />
+              <h4 className="font-semibold text-xs text-slate-900">
+                Attribute Table — {activeTableDataset.name}
+              </h4>
+            </div>
+            <span className="text-xs text-slate-500">
+              Showing up to 50 of {activeTableDataset.featureCount} features
+            </span>
+          </div>
+          <div className="overflow-auto flex-1">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider sticky top-0">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">#</th>
+                  <th className="px-3 py-2 font-semibold">Geometry</th>
+                  {activeTableDataset.columns.map((col) => (
+                    <th key={col} className="px-3 py-2 font-semibold">
+                      {col}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeTableDataset.geojson.features.slice(0, 50).map((f, i) => (
+                  <tr key={i} className="hover:bg-sky-50/40">
+                    <td className="px-3 py-1.5 font-mono text-slate-400">{i + 1}</td>
+                    <td className="px-3 py-1.5 font-mono text-sky-700">
+                      {f.geometry?.type ?? 'None'}
+                    </td>
+                    {activeTableDataset.columns.map((col) => (
+                      <td key={col} className="px-3 py-1.5 text-slate-700 max-w-xs truncate">
+                        {String(f.properties?.[col] ?? '')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Add Data Hub Modal */}
+      {addDataOpen && (
+        <AddDataModal
+          datasets={datasets}
+          onClose={() => setAddDataOpen(false)}
+          onAddDatasets={(newDs, chosenStyle) => {
+            setDatasets((prev) => [...prev, ...newDs]);
+            setLayerStyles((prev) => {
+              const next = { ...prev };
+              for (const d of newDs) next[d.id] = chosenStyle;
+              return next;
+            });
+            if (newDs[0]) setSelectedTableId(newDs[0].id);
+            notify(`Added ${newDs.length} ${newDs.length === 1 ? 'layer' : 'layers'} to the map.`);
+          }}
+          onAddOverlay={(ov) => {
+            setOverlays((prev) => [...prev, ov]);
+            notify(`Added ${ov.kind.toUpperCase()} overlay "${ov.name}".`);
+          }}
+          onFocusDataset={(id) => {
+            setSelectedTableId(id);
+            const found = datasets.find((d) => d.id === id);
+            if (found) handleZoomToDataset(found);
+          }}
+        />
+      )}
+
+      {/* Save / Open Map Project Modal */}
+      {projectModalMode && (
+        <SaveProjectModal
+          mode={projectModalMode}
+          initialTitle={projectTitle}
+          initialDescription={projectDescription}
+          layerCount={vectorDatasets.length}
+          overlayCount={overlays.length}
+          sketchCount={drawnFeatures.length}
+          mapTypeLabel={BASEMAPS[basemap].label}
+          savedProjects={savedProjects}
+          onClose={() => setProjectModalMode(null)}
+          onSaveProject={handleSaveProjectWithMeta}
+          onOpenProject={handleRestoreProject}
+          onDeleteProject={async (id) => {
+            persistProjectsLibrary(savedProjects.filter((p) => p.id !== id));
+            if (isAuthenticated) {
+              await fetch(`/api/v1/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+            }
+            notify('Deleted saved map project.');
+          }}
+          onImportFromDisk={() => openProjectInputRef.current?.click()}
+        />
+      )}
+      {elevationDataset && (
+        <ElevationProfileModal
+          dataset={elevationDataset}
+          savedProjects={savedProjects}
+          onClose={() => setElevationDataset(null)}
+          onLocateOnMainMap={(pt, label, lsd) => {
+            showElevationPointOnMap({
+              lat: pt.lat,
+              lng: pt.lng,
+              elevationM: pt.elevationM,
+              distanceKm: pt.distanceKm,
+              label: label?.trim() || elevationDataset.name,
+              lsd,
+            });
+          }}
+          onSaveElevationToMap={(ds, pt) => {
+            skipNextAutoFitRef.current = true;
+            setDatasets((prev) => [...prev, ds]);
+            setLayerStyles((prev) => ({
+              ...prev,
+              [ds.id]: { color: '#ea580c', weight: 3, pointIcon: 'pin' },
+            }));
+            setSelectedTableId(ds.id);
+            if (ds.featureCount > 1 && ds.bbox && mapRef.current) {
+              mapRef.current.fitBounds(
+                [
+                  [ds.bbox[1], ds.bbox[0]],
+                  [ds.bbox[3], ds.bbox[2]],
+                ],
+                { padding: [60, 60], maxZoom: 15 }
+              );
+            } else {
+              showElevationPointOnMap({
+                lat: pt.lat,
+                lng: pt.lng,
+                elevationM: pt.elevationM,
+                distanceKm: pt.distanceKm,
+                label: ds.name,
+                lsd: String(ds.geojson?.features?.[0]?.properties?.LSD || ''),
+              });
+            }
+            notify(`Saved "${ds.name}" (${ds.featureCount} elevation ${ds.featureCount === 1 ? 'point' : 'points'}) to the map.`);
+          }}
+          onSaveElevationToProject={async (ds, pt, targetProjectId, newProjectTitle) => {
+            setDatasets((prev) => (prev.some((x) => x.id === ds.id) ? prev : [...prev, ds]));
+            setLayerStyles((prev) => ({
+              ...prev,
+              [ds.id]: { color: '#ea580c', weight: 3, pointIcon: 'pin' },
+            }));
+            const map = mapRef.current;
+            const c = map ? map.getCenter() : { lat: pt.lat, lng: pt.lng };
+            const z = map ? map.getZoom() : 14;
+
+            let updatedProject: SavedMapProject;
+            if (targetProjectId === 'new') {
+              updatedProject = {
+                id: `proj-${Date.now()}`,
+                title: newProjectTitle || `${elevationDataset.name} Elevation Project`,
+                description: `Includes saved elevation point "${ds.name}"`,
+                tags: ['elevation'],
+                savedAt: new Date().toISOString(),
+                basemap,
+                view: { lat: pt.lat, lng: pt.lng, zoom: Math.max(z, 13) },
+                datasets: [...vectorDatasets, ds],
+                overlays,
+                drawnFeatures,
+              };
+              persistProjectsLibrary([updatedProject, ...savedProjects]);
+            } else {
+              const existing = savedProjects.find((p) => p.id === targetProjectId);
+              if (!existing) return;
+              const nextDatasets = existing.datasets.some((x) => x.id === ds.id)
+                ? existing.datasets
+                : [...existing.datasets, ds];
+              updatedProject = {
+                ...existing,
+                savedAt: new Date().toISOString(),
+                view: existing.view || { lat: c.lat, lng: c.lng, zoom: z },
+                datasets: nextDatasets,
+              };
+              persistProjectsLibrary([
+                updatedProject,
+                ...savedProjects.filter((p) => p.id !== targetProjectId),
+              ]);
+            }
+
+            if (isAuthenticated) {
+              try {
+                await fetch('/api/v1/maps', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(updatedProject),
+                });
+              } catch {
+                // local copy already saved
+              }
+            }
+            notify(`Saved "${ds.name}" to project "${updatedProject.title}".`);
+          }}
+        />
+      )}
+    </div>
+  );
+}
