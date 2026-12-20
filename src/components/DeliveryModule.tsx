@@ -214,7 +214,10 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
     fetchOverview(false);
     if (!user) return;
     const id = setInterval(() => fetchOverview(true), 6000);
-    return () => clearInterval(id);
+    const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
+  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
+
+  return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 
@@ -264,7 +267,10 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
         .catch(() => {});
     }, 10000);
 
-    return () => {
+    const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
+  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
+
+  return () => {
       if (watchRef.current !== null && 'geolocation' in navigator) {
         navigator.geolocation.clearWatch(watchRef.current);
         watchRef.current = null;
@@ -508,6 +514,9 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
     return true;
   });
 
+  const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
+  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
+
   return (
     <div className="space-y-6">
       {toast && (
@@ -542,7 +551,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
               </button>
             ) : (
               <>
-                {subscription && (
+                {subscription && isSubscriptionOwner && (
                   <button
                     type="button"
                     onClick={() => setShowRateCard((v) => !v)}
@@ -556,13 +565,15 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                     Company Pricing ({companyPricing.distanceUnit === 'mile' ? '/mi' : '/km'})
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setShowPricingSetup((v) => !v)}
-                  className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold"
-                >
-                  {subscription ? `Plan: ${subscription.planTier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'} (${subscription.seatLimit} seats)` : 'Module Pricing & Activate'}
-                </button>
+                {!isTeamMemberAccess && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPricingSetup((v) => !v)}
+                    className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold"
+                  >
+                    {subscription ? `Plan: ${subscription.planTier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'} (${subscription.seatLimit} seats)` : 'Module Pricing & Activate'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => fetchOverview(false)}
@@ -594,16 +605,20 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                   : 'bg-amber-500 text-white'
               }`}
             >
-              {subscription ? 'Active Plan' : 'Inactive'}
+              {subscription ? (isTeamMemberAccess ? 'Team Member' : 'Active Plan') : 'Inactive'}
             </span>
             <div className="min-w-0">
               {subscription ? (
                 <>
                   <div className="text-sm font-extrabold text-slate-900 truncate">
-                    {subscription.planTier === 'fleet_pro' ? 'Fleet Pro Bundle' : 'Starter Company Dispatch'} — {subscription.companyName}
+                    {isTeamMemberAccess
+                      ? `Team Access — ${subscription.companyName}`
+                      : `${subscription.planTier === 'fleet_pro' ? 'Fleet Pro Bundle' : 'Starter Company Dispatch'} — ${subscription.companyName}`}
                   </div>
                   <div className="text-xs text-slate-600 font-mono">
-                    {teamMembers.length} / {subscription.seatLimit} seats used • Base ${subscription.basePriceMonthly}/mo + ${subscription.perUserPrice}/extra user
+                    {isTeamMemberAccess
+                      ? 'Active via your company / team — no personal activation required'
+                      : `${teamMembers.length} / ${subscription.seatLimit} seats used • Base $${subscription.basePriceMonthly}/mo + $${subscription.perUserPrice}/extra user`}
                   </div>
                 </>
               ) : (
@@ -618,7 +633,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
               )}
             </div>
           </div>
-          {subscription && (
+          {subscription && isSubscriptionOwner && (
             <div className="flex items-center gap-3 shrink-0">
               <div className="text-right">
                 <div className="text-[10px] font-bold uppercase text-emerald-700">Current Monthly</div>
@@ -1146,7 +1161,10 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                             ? 'bg-amber-100 text-amber-800'
                             : 'bg-sky-100 text-sky-800';
 
-                    return (
+                    const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
+  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
+
+  return (
                       <div
                         key={job.id}
                         className={`rounded-2xl bg-white border p-4 shadow-xs space-y-3 ${

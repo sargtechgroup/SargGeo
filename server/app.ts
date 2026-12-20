@@ -4875,7 +4875,9 @@ export function createApiApp() {
   }
 
   async function findUserDeliverySubscription(pool: NonNullable<ReturnType<typeof getPool>>, userId: number, org: string) {
-    // Match owned subscription, direct member seat, OR any profile linked under the same company/organization!
+    await ensureConnectTables();
+    // Match owned subscription, direct member seat, same company/organization,
+    // accepted Account Connect teammate of the owner/team, OR any delivery assigned to this user!
     const direct = await pool.query(
       `SELECT s.*
        FROM company_module_subscriptions s
@@ -4887,12 +4889,64 @@ export function createApiApp() {
            OR m.user_id = $1
            OR ($2 <> '' AND LOWER(TRIM(s.company_name)) = LOWER($2))
            OR ($2 <> '' AND LOWER(TRIM(COALESCE(u_owner.organization, ''))) = LOWER($2))
+           OR EXISTS (
+             SELECT 1 FROM account_connections c
+             WHERE c.status = 'accepted'
+               AND (
+                 (c.requester_id = $1 AND c.recipient_id = s.owner_user_id)
+                 OR (c.recipient_id = $1 AND c.requester_id = s.owner_user_id)
+                 OR EXISTS (
+                   SELECT 1 FROM company_module_members tm
+                   WHERE tm.subscription_id = s.id
+                     AND ((c.requester_id = $1 AND c.recipient_id = tm.user_id)
+                       OR (c.recipient_id = $1 AND c.requester_id = tm.user_id))
+                 )
+               )
+           )
+           OR EXISTS (
+             SELECT 1 FROM deliveries d
+             WHERE d.subscription_id = s.id AND d.assigned_user_id = $1
+           )
          )
        ORDER BY (s.owner_user_id = $1) DESC, (m.user_id = $1) DESC, s.created_at DESC
        LIMIT 1`,
       [userId, org.trim()]
     );
-    return direct.rows[0] || null;
+    if (direct.rows[0]) return direct.rows[0];
+
+    // Also auto-provision if a connected teammate or same-company leader has delivery_enabled = TRUE in users table
+    const teamLeader = await pool.query(
+      `SELECT u.id, u.display_name, u.organization
+       FROM users u
+       WHERE u.delivery_enabled = TRUE
+         AND u.is_active = TRUE
+         AND (
+           ($2 <> '' AND LOWER(TRIM(COALESCE(u.organization, ''))) = LOWER($2))
+           OR EXISTS (
+             SELECT 1 FROM account_connections c
+             WHERE c.status = 'accepted'
+               AND ((c.requester_id = $1 AND c.recipient_id = u.id) OR (c.recipient_id = $1 AND c.requester_id = u.id))
+           )
+         )
+       LIMIT 1`,
+      [userId, org.trim()]
+    );
+    if (teamLeader.rows[0]) {
+      const ldr = teamLeader.rows[0];
+      const defaultCompany = String(ldr.organization || '').trim() || `${ldr.display_name} Dispatch`;
+      const ins = await pool.query(
+        `INSERT INTO company_module_subscriptions
+          (owner_user_id, company_name, module_id, plan_tier, base_price_monthly, per_user_price, seat_limit, status, updated_at)
+         VALUES ($1, $2, 'delivery', 'fleet_pro', 149, 20, 10, 'active', NOW())
+         ON CONFLICT (owner_user_id, module_id)
+         DO UPDATE SET status = 'active', updated_at = NOW()
+         RETURNING *`,
+        [ldr.id, defaultCompany]
+      );
+      return ins.rows[0] || null;
+    }
+
+    return null;
   }
 
   app.get('/api/v1/modules/delivery/overview', async (req, res) => {

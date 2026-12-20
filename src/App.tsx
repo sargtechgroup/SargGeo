@@ -298,7 +298,7 @@ export default function App() {
     fetch('/api/v1/modules/delivery/overview')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        setDeliveryActive(Boolean(data?.subscription));
+        setDeliveryActive(Boolean(data?.subscription || data?.hasAccess));
       })
       .catch(() => {
         setDeliveryActive(false);
