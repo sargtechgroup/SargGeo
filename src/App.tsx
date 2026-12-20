@@ -596,8 +596,8 @@ export default function App() {
                         },
                         {
                           id: 'delivery',
-                          label: 'Live Dispatch & Invoices',
-                          desc: 'Full-page jobs, km/hrs & bills',
+                          label: 'Active Deliveries',
+                          desc: 'Daily slideouts & live jobs',
                           icon: Truck,
                           active:
                             activeTab === 'delivery' &&
@@ -605,6 +605,17 @@ export default function App() {
                           onClick: () => {
                             selectTab('delivery');
                             setDeliveryAction({ kind: 'board', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'del-archive',
+                          label: 'Archived Deliveries',
+                          desc: 'Completed & archived by day',
+                          icon: FolderKanban,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'archive',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'archive', ts: Date.now() });
                           },
                         },
                         {
@@ -666,8 +677,19 @@ export default function App() {
                     },
                     {
                       id: 'del-billing',
-                      title: 'Pricing & Client Portal',
+                      title: 'Invoicing, Pricing & Portal',
                       items: [
+                        {
+                          id: 'del-invoicing',
+                          label: 'Invoicing & Payments',
+                          desc: 'Send invoices • Paid / Delinquent',
+                          icon: FileSpreadsheet,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'invoicing',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'invoicing', ts: Date.now() });
+                          },
+                        },
                         {
                           id: 'del-company-pricing',
                           label: 'Company Pricing',

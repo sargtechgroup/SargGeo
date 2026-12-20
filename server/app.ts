@@ -4770,10 +4770,54 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS placard_classes TEXT NOT NULL DEFAULT '';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS sds_sheets JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS driver_ack_at TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'unpaid';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS invoice_sent_at TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS invoice_sent_to TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS invoice_due_date TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_photos JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
     `);
     deliveryTablesReady = true;
+  }
+
+  function normalizeDeliveryPhotos(raw: unknown) {
+    if (!Array.isArray(raw)) return [];
+    const out: {
+      id: string;
+      name: string;
+      caption: string;
+      dataUrl: string;
+      takenAt: string;
+      uploadedBy: string;
+      lat?: number | null;
+      lng?: number | null;
+      lsd?: string;
+      includeOnInvoice: boolean;
+    }[] = [];
+    for (let i = 0; i < Math.min(raw.length, 12); i++) {
+      const item = raw[i];
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const dataUrl = typeof r.dataUrl === 'string' && r.dataUrl.startsWith('data:image/') && r.dataUrl.length <= 2_500_000
+        ? r.dataUrl
+        : '';
+      if (!dataUrl) continue;
+      out.push({
+        id: String(r.id || `pod-${Date.now()}-${i}`).slice(0, 64),
+        name: String(r.name || `Delivery Photo ${i + 1}`).slice(0, 120),
+        caption: String(r.caption || '').slice(0, 200),
+        dataUrl,
+        takenAt: String(r.takenAt || new Date().toISOString()),
+        uploadedBy: String(r.uploadedBy || 'Driver').slice(0, 80),
+        lat: Number.isFinite(Number(r.lat)) ? Number(r.lat) : null,
+        lng: Number.isFinite(Number(r.lng)) ? Number(r.lng) : null,
+        lsd: String(r.lsd || '').slice(0, 40),
+        includeOnInvoice: r.includeOnInvoice !== false,
+      });
+    }
+    return out;
   }
 
   function normalizeSdsSheets(raw: unknown) {
@@ -5109,6 +5153,12 @@ export function createApiApp() {
         placardClasses: String(d.placard_classes || ''),
         sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
         driverAckAt: d.driver_ack_at || null,
+        paymentStatus: ['paid', 'unpaid', 'delinquent'].includes(String(d.payment_status)) ? String(d.payment_status) : 'unpaid',
+        invoiceSentAt: d.invoice_sent_at || null,
+        invoiceSentTo: String(d.invoice_sent_to || ''),
+        invoiceDueDate: d.invoice_due_date || null,
+        archived: Boolean(d.archived),
+        deliveryPhotos: Array.isArray(d.delivery_photos) ? d.delivery_photos : [],
         status: String(d.status || 'dispatched'),
         ratePerKm: Number(d.rate_per_km || 0),
         ratePerHour: Number(d.rate_per_hour || 0),
@@ -5461,6 +5511,16 @@ export function createApiApp() {
       const placardsRequired = b.placardsRequired !== undefined ? Boolean(b.placardsRequired) : Boolean(cur.placards_required);
       const placardClasses = b.placardClasses !== undefined ? String(b.placardClasses || '').trim().slice(0, 240) : String(cur.placard_classes || '');
       const sdsSheets = b.sdsSheets !== undefined ? normalizeSdsSheets(b.sdsSheets) : (Array.isArray(cur.sds_sheets) ? cur.sds_sheets : []);
+      const paymentStatus = b.paymentStatus !== undefined && ['paid', 'unpaid', 'delinquent'].includes(String(b.paymentStatus))
+        ? String(b.paymentStatus)
+        : String(cur.payment_status || 'unpaid');
+      const archived = b.archived !== undefined ? Boolean(b.archived) : Boolean(cur.archived);
+      const deliveryPhotos = b.deliveryPhotos !== undefined
+        ? normalizeDeliveryPhotos(b.deliveryPhotos)
+        : (Array.isArray(cur.delivery_photos) ? cur.delivery_photos : []);
+      const invoiceSentAt = b.invoiceSentAt !== undefined ? b.invoiceSentAt : (cur.invoice_sent_at || null);
+      const invoiceSentTo = b.invoiceSentTo !== undefined ? String(b.invoiceSentTo || '').slice(0, 160) : String(cur.invoice_sent_to || '');
+      const invoiceDueDate = b.invoiceDueDate !== undefined ? b.invoiceDueDate : (cur.invoice_due_date || null);
 
       let driverAckAt = cur.driver_ack_at || null;
       const reassignedToDifferentUser =
@@ -5491,6 +5551,12 @@ export function createApiApp() {
              placard_classes = $14,
              sds_sheets = $15::jsonb,
              driver_ack_at = $16,
+             payment_status = $17,
+             archived = $18,
+             delivery_photos = $19::jsonb,
+             invoice_sent_at = $20,
+             invoice_sent_to = $21,
+             invoice_due_date = $22,
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -5510,12 +5576,107 @@ export function createApiApp() {
           placardClasses,
           JSON.stringify(sdsSheets),
           driverAckAt,
+          paymentStatus,
+          archived,
+          JSON.stringify(deliveryPhotos),
+          invoiceSentAt,
+          invoiceSentTo,
+          invoiceDueDate,
         ]
       );
 
-      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt });
+      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt, paymentStatus, archived });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update delivery.' });
+    }
+  });
+
+  // Driver appends Proof-of-Delivery photos directly to Main Office Dispatch
+  app.post('/api/v1/modules/delivery/jobs/:id/photos', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const jobId = Number(req.params.id);
+      const existingRes = await pool.query(`SELECT delivery_photos FROM deliveries WHERE id = $1`, [jobId]);
+      if (existingRes.rows.length === 0) {
+        res.status(404).json({ error: 'Delivery job not found.' });
+        return;
+      }
+      const existing = Array.isArray(existingRes.rows[0].delivery_photos) ? existingRes.rows[0].delivery_photos : [];
+      const incoming = normalizeDeliveryPhotos(
+        Array.isArray(req.body?.photos) ? req.body.photos : [req.body?.photo || req.body]
+      ).map((p) => ({
+        ...p,
+        uploadedBy: p.uploadedBy || user.displayName || user.email || 'Driver',
+      }));
+      if (incoming.length === 0) {
+        res.status(400).json({ error: 'Provide a valid image photo.' });
+        return;
+      }
+      const merged = [...existing, ...incoming].slice(-12);
+      await pool.query(
+        `UPDATE deliveries SET delivery_photos = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+        [jobId, JSON.stringify(merged)]
+      );
+      res.json({ ok: true, deliveryPhotos: merged });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload delivery photo.' });
+    }
+  });
+
+  // Record & Send Detailed Invoice to Client
+  app.post('/api/v1/modules/delivery/jobs/:id/send-invoice', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const jobId = Number(req.params.id);
+      const b = req.body || {};
+      const sentTo = String(b.sentTo || '').trim().slice(0, 160);
+      const dueDate = b.dueDate ? new Date(String(b.dueDate)).toISOString() : new Date(Date.now() + 30 * 86400_000).toISOString();
+      const paymentStatus = ['paid', 'unpaid', 'delinquent'].includes(String(b.paymentStatus))
+        ? String(b.paymentStatus)
+        : 'unpaid';
+
+      const existingRes = await pool.query(`SELECT delivery_photos FROM deliveries WHERE id = $1`, [jobId]);
+      if (existingRes.rows.length === 0) {
+        res.status(404).json({ error: 'Delivery job not found.' });
+        return;
+      }
+      let photos = Array.isArray(existingRes.rows[0].delivery_photos) ? existingRes.rows[0].delivery_photos : [];
+      if (Array.isArray(b.includedPhotoIds)) {
+        const idSet = new Set(b.includedPhotoIds.map(String));
+        photos = photos.map((p: Record<string, unknown>) => ({
+          ...p,
+          includeOnInvoice: idSet.has(String(p.id)),
+        }));
+      }
+
+      const nowIso = new Date().toISOString();
+      await pool.query(
+        `UPDATE deliveries
+         SET status = 'invoiced',
+             payment_status = $2,
+             invoice_sent_at = $3,
+             invoice_sent_to = $4,
+             invoice_due_date = $5,
+             delivery_photos = $6::jsonb,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [jobId, paymentStatus, nowIso, sentTo, dueDate, JSON.stringify(photos)]
+      );
+      res.json({ ok: true, invoiceSentAt: nowIso, invoiceSentTo: sentTo, invoiceDueDate: dueDate, paymentStatus, deliveryPhotos: photos });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send invoice.' });
     }
   });
 

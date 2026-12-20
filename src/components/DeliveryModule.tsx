@@ -16,6 +16,13 @@ import {
   UserPlus,
   Navigation,
   ShieldCheck,
+  Archive,
+  RotateCcw,
+  Camera,
+  Send,
+  ChevronDown,
+  Calendar,
+  X,
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute } from '../engine/roadRouting.ts';
@@ -30,6 +37,14 @@ import {
   type SdsSheetItem,
 } from './HazmatSdsSection.tsx';
 import { AddDeliveryTeamWizard } from './AddDeliveryTeamWizard.tsx';
+import {
+  SendInvoiceModal,
+  PaymentStatusBadge,
+  compressImageFileToDataUrl,
+  printDetailedDeliveryInvoice,
+  type DeliveryPhotoItem,
+  type PaymentStatus,
+} from './DeliveryInvoiceAndPhotos.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -76,10 +91,19 @@ interface DeliveryJob {
   dropoffLng: number | null;
   itemDescription: string;
   notes: string;
+  poNumber?: string;
+  priority?: string;
+  requestedByEmail?: string;
   placardsRequired?: boolean;
   placardClasses?: string;
   sdsSheets?: SdsSheetItem[];
   driverAckAt?: string | null;
+  paymentStatus?: PaymentStatus;
+  invoiceSentAt?: string | null;
+  invoiceSentTo?: string;
+  invoiceDueDate?: string | null;
+  archived?: boolean;
+  deliveryPhotos?: DeliveryPhotoItem[];
   status: 'pending' | 'dispatched' | 'en_route' | 'delivered' | 'invoiced' | 'canceled';
   ratePerKm: number;
   ratePerHour: number;
@@ -106,7 +130,7 @@ interface SubscriptionInfo {
 }
 
 export interface DeliveryModuleExternalAction {
-  kind: 'board' | 'add_delivery' | 'personnel' | 'team-wizard' | 'company-pricing' | 'plan-setup';
+  kind: 'board' | 'archive' | 'invoicing' | 'add_delivery' | 'personnel' | 'team-wizard' | 'company-pricing' | 'plan-setup';
   ts: number;
 }
 
@@ -145,7 +169,12 @@ export function DeliveryModule({
   const [showPricingSetup, setShowPricingSetup] = useState(false);
   const [showRateCard, setShowRateCard] = useState(false);
   const [teamWizardOpen, setTeamWizardOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<'board' | 'add_delivery' | 'personnel'>('board');
+  const [activeSection, setActiveSection] = useState<'board' | 'archive' | 'invoicing' | 'add_delivery' | 'personnel'>('board');
+  const [paymentFilter, setPaymentFilter] = useState<'all' | PaymentStatus>('all');
+  const [openDays, setOpenDays] = useState<Record<string, boolean>>({});
+  const [sendInvoiceJob, setSendInvoiceJob] = useState<DeliveryJob | null>(null);
+  const [photoLightbox, setPhotoLightbox] = useState<DeliveryPhotoItem | null>(null);
+  const [uploadingPhotoJobId, setUploadingPhotoJobId] = useState<number | null>(null);
   const personnelPanelRef = useRef<HTMLDivElement>(null);
 
   // Respond to Delivery Mode sidebar slide-out deep links
@@ -153,6 +182,14 @@ export function DeliveryModule({
     if (!externalAction) return;
     if (externalAction.kind === 'board') {
       setActiveSection('board');
+      setShowRateCard(false);
+      setShowPricingSetup(false);
+    } else if (externalAction.kind === 'archive') {
+      setActiveSection('archive');
+      setShowRateCard(false);
+      setShowPricingSetup(false);
+    } else if (externalAction.kind === 'invoicing') {
+      setActiveSection('invoicing');
       setShowRateCard(false);
       setShowPricingSetup(false);
     } else if (externalAction.kind === 'add_delivery') {
@@ -490,63 +527,78 @@ export function DeliveryModule({
   };
 
   const handlePrintInvoice = (job: DeliveryJob) => {
-    const kmLine = job.trackedKm * job.ratePerKm;
-    const hrLine = job.trackedHours * job.ratePerHour;
-    const subtotal = job.flatFee + kmLine + hrLine;
-    const taxAmt = subtotal * (job.taxRate / 100);
-    const win = window.open('', '_blank', 'width=820,height=920');
-    if (!win) return;
-    win.document.write(`<!doctype html>
-<html><head><title>Invoice ${job.invoiceNumber}</title>
-<style>
-  body { font-family: Inter, system-ui, sans-serif; color: #0f172a; padding: 36px; max-width: 760px; margin: 0 auto; }
-  .head { display:flex; justify-content:space-between; border-bottom:2px solid #0f172a; padding-bottom:16px; margin-bottom:24px; }
-  h1 { margin:0; font-size:24px; }
-  .badge { display:inline-block; padding:4px 10px; border-radius:999px; background:#ecfdf5; color:#047857; font-weight:700; font-size:12px; text-transform:uppercase; }
-  table { width:100%; border-collapse:collapse; margin-top:20px; }
-  th, td { padding:10px 8px; border-bottom:1px solid #e2e8f0; text-align:left; font-size:13px; }
-  th { background:#f8fafc; font-size:11px; text-transform:uppercase; color:#475569; }
-  .num { text-align:right; font-family:monospace; }
-  .total-row td { font-size:16px; font-weight:800; border-top:2px solid #0f172a; }
-</style></head><body>
-  <div class="head">
-    <div>
-      <h1>${job.companyName || 'My GeoCenter Dispatch'}</h1>
-      <div style="font-size:12px;color:#64748b;margin-top:4px">Delivery & Field Dispatch Invoice</div>
-    </div>
-    <div style="text-align:right">
-      <div style="font-size:18px;font-weight:800;font-family:monospace">${job.invoiceNumber}</div>
-      <div style="font-size:12px;color:#64748b">${new Date(job.createdAt).toLocaleDateString()}</div>
-      <div style="margin-top:6px"><span class="badge">${job.status}</span></div>
-    </div>
-  </div>
-  <div style="display:flex;justify-content:space-between;gap:24px;font-size:13px">
-    <div>
-      <strong>Bill To:</strong><br/>${job.customerName}<br/>${job.customerContact || ''}
-    </div>
-    <div style="text-align:right">
-      <strong>Driver:</strong> ${job.assignedName || 'Unassigned'}<br/>
-      ${job.placardsRequired ? `<strong style="color:#b45309">PLACARDS REQUIRED:</strong> ${job.placardClasses || 'Yes'}<br/>` : ''}
-      ${job.sdsSheets && job.sdsSheets.length > 0 ? `<strong>SDS Attached:</strong> ${job.sdsSheets.map((s) => s.name).join(', ')}<br/>` : ''}
-      <strong>Pickup:</strong> ${job.pickupAddress || job.pickupLsd || '—'}<br/>
-      <strong>Dropoff:</strong> ${job.dropoffAddress || job.dropoffLsd || '—'}
-    </div>
-  </div>
-  ${job.itemDescription ? `<p style="margin-top:16px;font-size:13px"><strong>Load / Notes:</strong> ${job.itemDescription} ${job.notes ? `— ${job.notes}` : ''}</p>` : ''}
-  <table>
-    <thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
-    <tbody>
-      ${job.flatFee > 0 ? `<tr><td>Base / Flat Dispatch Fee</td><td class="num">1</td><td class="num">$${job.flatFee.toFixed(2)}</td><td class="num">$${job.flatFee.toFixed(2)}</td></tr>` : ''}
-      <tr><td>Distance Tracked (GPS KM)</td><td class="num">${job.trackedKm.toFixed(2)} km</td><td class="num">$${job.ratePerKm.toFixed(2)}/km</td><td class="num">$${kmLine.toFixed(2)}</td></tr>
-      <tr><td>Active Delivery Time (Hours)</td><td class="num">${job.trackedHours.toFixed(2)} hr</td><td class="num">$${job.ratePerHour.toFixed(2)}/hr</td><td class="num">$${hrLine.toFixed(2)}</td></tr>
-      <tr><td colspan="3" class="num"><strong>Subtotal</strong></td><td class="num">$${subtotal.toFixed(2)}</td></tr>
-      <tr><td colspan="3" class="num">Tax (${job.taxRate}%)</td><td class="num">$${taxAmt.toFixed(2)}</td></tr>
-      <tr class="total-row"><td colspan="3" class="num">Total Due</td><td class="num">$${job.invoiceTotal.toFixed(2)}</td></tr>
-    </tbody>
-  </table>
-  <script>window.print();</script>
-</body></html>`);
-    win.document.close();
+    printDetailedDeliveryInvoice(job);
+  };
+
+  const handleUploadDeliveryPhotos = async (job: DeliveryJob, files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingPhotoJobId(job.id);
+    try {
+      const photos: DeliveryPhotoItem[] = [];
+      for (const file of Array.from(files).slice(0, 6)) {
+        const dataUrl = await compressImageFileToDataUrl(file);
+        photos.push({
+          id: `pod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name || 'Delivery Photo',
+          caption: `POD — ${job.invoiceNumber}`,
+          dataUrl,
+          takenAt: new Date().toISOString(),
+          uploadedBy: user?.displayName || user?.email || 'Driver',
+          lat: job.assignedLat ?? job.dropoffLat ?? null,
+          lng: job.assignedLng ?? job.dropoffLng ?? null,
+          lsd: job.assignedLsd || job.dropoffLsd || '',
+          includeOnInvoice: true,
+        });
+      }
+      if (photos.length === 0) return;
+      const resp = await fetch(`/api/v1/modules/delivery/jobs/${job.id}/photos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photos }),
+      });
+      if (resp.ok) {
+        flash(`Sent ${photos.length} delivery ${photos.length === 1 ? 'photo' : 'photos'} live to Main Office Dispatch!`);
+        fetchOverview(true);
+      } else {
+        flash('Could not upload delivery photo.');
+      }
+    } catch {
+      flash('Could not process delivery photo.');
+    } finally {
+      setUploadingPhotoJobId(null);
+    }
+  };
+
+  const handleTogglePhotoOnInvoice = (job: DeliveryJob, photoId: string) => {
+    const updated = (job.deliveryPhotos || []).map((p) =>
+      p.id === photoId ? { ...p, includeOnInvoice: p.includeOnInvoice === false ? true : false } : p
+    );
+    handleUpdateJob(job.id, { deliveryPhotos: updated }, 'Updated invoice photo selection.');
+  };
+
+  const handleRemoveDeliveryPhoto = (job: DeliveryJob, photoId: string) => {
+    const updated = (job.deliveryPhotos || []).filter((p) => p.id !== photoId);
+    handleUpdateJob(job.id, { deliveryPhotos: updated }, 'Removed delivery photo.');
+  };
+
+  const groupDeliveriesByDay = (list: DeliveryJob[]) => {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const yesterdayKey = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const map = new Map<string, { dayKey: string; label: string; jobs: DeliveryJob[]; total: number }>();
+    for (const j of list) {
+      const d = new Date(j.createdAt);
+      const dayKey = Number.isNaN(d.getTime()) ? todayKey : d.toISOString().slice(0, 10);
+      const existing = map.get(dayKey);
+      if (existing) {
+        existing.jobs.push(j);
+        existing.total += j.invoiceTotal;
+      } else {
+        const pretty = d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+        const prefix = dayKey === todayKey ? 'Today — ' : dayKey === yesterdayKey ? 'Yesterday — ' : '';
+        map.set(dayKey, { dayKey, label: `${prefix}${pretty}`, jobs: [j], total: j.invoiceTotal });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.dayKey.localeCompare(a.dayKey));
   };
 
   // Monthly pricing calculator
@@ -562,12 +614,35 @@ export function DeliveryModule({
   const totalHours = deliveries.reduce((s, d) => s + d.trackedHours, 0);
   const totalRevenue = deliveries.reduce((s, d) => s + d.invoiceTotal, 0);
 
-  const filteredDeliveries = deliveries.filter((d) => {
+  const activeBoardDeliveries = deliveries.filter((d) => !d.archived && d.status !== 'canceled');
+  const archivedDeliveries = deliveries.filter((d) => Boolean(d.archived) || d.status === 'canceled');
+
+  const filteredDeliveries = activeBoardDeliveries.filter((d) => {
     if (statusFilter === 'active') return ['pending', 'dispatched', 'en_route'].includes(d.status);
     if (statusFilter === 'delivered') return d.status === 'delivered';
     if (statusFilter === 'invoiced') return d.status === 'invoiced';
     return true;
   });
+
+  const invoicingDeliveries = deliveries.filter((d) => {
+    const ps: PaymentStatus = d.paymentStatus || 'unpaid';
+    if (paymentFilter !== 'all' && ps !== paymentFilter) return false;
+    return true;
+  });
+
+  const paidTotal = deliveries
+    .filter((d) => d.paymentStatus === 'paid')
+    .reduce((s, d) => s + d.invoiceTotal, 0);
+  const unpaidTotal = deliveries
+    .filter((d) => (d.paymentStatus || 'unpaid') === 'unpaid')
+    .reduce((s, d) => s + d.invoiceTotal, 0);
+  const delinquentTotal = deliveries
+    .filter((d) => d.paymentStatus === 'delinquent')
+    .reduce((s, d) => s + d.invoiceTotal, 0);
+
+  const activeDayGroups = groupDeliveriesByDay(filteredDeliveries);
+  const archiveDayGroups = groupDeliveriesByDay(archivedDeliveries);
+  const invoiceDayGroups = groupDeliveriesByDay(invoicingDeliveries);
 
   const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
   const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
@@ -901,7 +976,7 @@ export function DeliveryModule({
             </div>
           </div>
 
-          {/* Dedicated Section Switcher (Board / Add Delivery / Delivery & Hotshot Personnel) */}
+          {/* Dedicated Section Switcher (Active / Archive / Invoicing / Add Delivery / Personnel) */}
           <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-1.5 rounded-2xl border border-slate-200 shadow-2xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -914,7 +989,31 @@ export function DeliveryModule({
                 }`}
               >
                 <FileText className="w-3.5 h-3.5" />
-                Live Dispatch &amp; Invoice Board ({deliveries.length})
+                Active ({activeBoardDeliveries.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('archive')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                  activeSection === 'archive'
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Archive className="w-3.5 h-3.5" />
+                Archive ({archivedDeliveries.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('invoicing')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                  activeSection === 'invoicing'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <DollarSign className="w-3.5 h-3.5" />
+                Invoicing &amp; Payments
               </button>
               <button
                 type="button"
@@ -926,7 +1025,7 @@ export function DeliveryModule({
                 }`}
               >
                 <Plus className="w-3.5 h-3.5" />
-                Add Delivery &amp; Live Dispatch
+                Add Delivery
               </button>
               <button
                 type="button"
@@ -938,7 +1037,7 @@ export function DeliveryModule({
                 }`}
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                Delivery &amp; Hotshot Personnel ({teamMembers.length})
+                Personnel ({teamMembers.length})
               </button>
             </div>
           </div>
@@ -1240,37 +1339,101 @@ export function DeliveryModule({
             </div>
           )}
 
-          {/* SECTION 3: Full-Page Live Delivery Dispatch & Invoicing Board */}
-          {activeSection === 'board' && (
+          {/* SECTION 3: Full-Page Daily Slideouts (Active Deliveries, Archive & Invoicing/Payments) */}
+          {(activeSection === 'board' || activeSection === 'archive' || activeSection === 'invoicing') && (() => {
+            const currentGroups =
+              activeSection === 'archive'
+                ? archiveDayGroups
+                : activeSection === 'invoicing'
+                  ? invoiceDayGroups
+                  : activeDayGroups;
+
+            return (
             <div className="space-y-4">
+              {activeSection === 'invoicing' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4">
+                    <div className="text-[10px] font-extrabold uppercase text-emerald-700">Paid Invoices</div>
+                    <div className="text-2xl font-black font-mono text-emerald-800 mt-1">${paidTotal.toFixed(2)}</div>
+                  </div>
+                  <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4">
+                    <div className="text-[10px] font-extrabold uppercase text-amber-700">Not Paid / Outstanding</div>
+                    <div className="text-2xl font-black font-mono text-amber-800 mt-1">${unpaidTotal.toFixed(2)}</div>
+                  </div>
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 p-4">
+                    <div className="text-[10px] font-extrabold uppercase text-rose-700">Delinquent / Past Due</div>
+                    <div className="text-2xl font-black font-mono text-rose-800 mt-1">${delinquentTotal.toFixed(2)}</div>
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-sky-600" />
-                  Live Delivery Dispatch &amp; Invoicing Board
+                  {activeSection === 'archive' ? (
+                    <>
+                      <Archive className="w-4 h-4 text-slate-700" />
+                      Archived Deliveries (Daily Slideouts)
+                    </>
+                  ) : activeSection === 'invoicing' ? (
+                    <>
+                      <DollarSign className="w-4 h-4 text-emerald-600" />
+                      Invoicing &amp; Payment Status (Daily Slideouts)
+                    </>
+                  ) : (
+                    <>
+                      <FileText className="w-4 h-4 text-sky-600" />
+                      Active Deliveries &amp; Dispatch Board (Daily Slideouts)
+                    </>
+                  )}
                 </h3>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setActiveSection('add_delivery')}
-                    className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-xs"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    New Delivery
-                  </button>
-                  <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
-                    {(['all', 'active', 'delivered', 'invoiced'] as const).map((f) => (
+                  {activeSection === 'board' && (
+                    <>
                       <button
-                        key={f}
                         type="button"
-                        onClick={() => setStatusFilter(f)}
-                        className={`px-2.5 py-1 rounded-lg font-bold capitalize transition ${
-                          statusFilter === f ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-                        }`}
+                        onClick={() => setActiveSection('add_delivery')}
+                        className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-xs"
                       >
-                        {f}
+                        <Plus className="w-3.5 h-3.5" />
+                        New Delivery
                       </button>
-                    ))}
-                  </div>
+                      <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
+                        {(['all', 'active', 'delivered', 'invoiced'] as const).map((f) => (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() => setStatusFilter(f)}
+                            className={`px-2.5 py-1 rounded-lg font-bold capitalize transition ${
+                              statusFilter === f ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {f}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  {activeSection === 'invoicing' && (
+                    <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
+                      {([
+                        { id: 'all', label: 'All' },
+                        { id: 'unpaid', label: 'Not Paid' },
+                        { id: 'paid', label: 'Paid' },
+                        { id: 'delinquent', label: 'Delinquent' },
+                      ] as const).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setPaymentFilter(f.id)}
+                          className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                            paymentFilter === f.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1278,14 +1441,48 @@ export function DeliveryModule({
                 <div className="p-8 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-500">
                   Loading live deliveries...
                 </div>
-              ) : filteredDeliveries.length === 0 ? (
+              ) : currentGroups.length === 0 ? (
                 <div className="p-10 rounded-2xl bg-white border border-dashed border-slate-300 text-center text-sm text-slate-500">
-                  No deliveries yet. Create and live-dispatch your first delivery on the left!
+                  {activeSection === 'archive'
+                    ? 'No archived deliveries yet. Click Archive on any completed job to move it here.'
+                    : 'No deliveries match this view yet.'}
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {filteredDeliveries.map((job) => {
+                  {currentGroups.map((dayGroup, idx) => {
+                    const isDayOpen = openDays[dayGroup.dayKey] !== undefined ? openDays[dayGroup.dayKey] : idx === 0;
+                    return (
+                      <div key={dayGroup.dayKey} className="rounded-2xl border border-slate-200 bg-slate-50/60 overflow-hidden shadow-2xs">
+                        {/* Daily Slideout Header */}
+                        <button
+                          type="button"
+                          onClick={() => setOpenDays((prev) => ({ ...prev, [dayGroup.dayKey]: !isDayOpen }))}
+                          className="w-full px-4 py-3 bg-white hover:bg-sky-50/50 flex flex-wrap items-center justify-between gap-2 text-left transition"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <Calendar className="w-4 h-4 text-sky-600 shrink-0" />
+                            <span className="text-sm font-extrabold text-slate-900">{dayGroup.label}</span>
+                            <span className="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-[10px] font-extrabold">
+                              {dayGroup.jobs.length} {dayGroup.jobs.length === 1 ? 'delivery' : 'deliveries'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="font-mono text-xs font-extrabold text-slate-700">
+                              ${dayGroup.total.toFixed(2)}
+                            </span>
+                            <ChevronDown
+                              className={`w-4 h-4 text-slate-400 transition-transform duration-200 ${
+                                isDayOpen ? 'rotate-0' : '-rotate-90'
+                              }`}
+                            />
+                          </div>
+                        </button>
+
+                        {isDayOpen && (
+                          <div className="p-3 space-y-3 border-t border-slate-200/80">
+                            {dayGroup.jobs.map((job) => {
                     const isTrackingThis = trackingJobId === job.id;
+                    const photos = job.deliveryPhotos || [];
                     const statusBadge =
                       job.status === 'invoiced'
                         ? 'bg-emerald-100 text-emerald-800'
@@ -1311,6 +1508,12 @@ export function DeliveryModule({
                               <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${statusBadge}`}>
                                 {job.status.replace('_', ' ')}
                               </span>
+                              <PaymentStatusBadge status={job.paymentStatus} />
+                              {job.invoiceSentAt && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                                  Sent {new Date(job.invoiceSentAt).toLocaleDateString()}
+                                </span>
+                              )}
                               {job.driverAckAt && (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
                                   <CheckCircle2 className="w-3 h-3" />
@@ -1383,6 +1586,63 @@ export function DeliveryModule({
                           sdsSheets={job.sdsSheets}
                         />
 
+                        {/* Delivery Photos sent live from Driver to Main Office Dispatch (with Include-on-Invoice toggle) */}
+                        {photos.length > 0 && (
+                          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 space-y-2">
+                            <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center justify-between">
+                              <span className="flex items-center gap-1">
+                                <Camera className="w-3.5 h-3.5 text-sky-600" />
+                                Delivery Photos ({photos.length}) — Sent to Main Office
+                              </span>
+                              <span className="text-sky-700">
+                                {photos.filter((p) => p.includeOnInvoice !== false).length} selected for invoice
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {photos.map((p) => {
+                                const onInv = p.includeOnInvoice !== false;
+                                return (
+                                  <div
+                                    key={p.id}
+                                    className="w-28 rounded-xl bg-white border border-slate-200 overflow-hidden shadow-2xs"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setPhotoLightbox(p)}
+                                      className="block w-full h-16 overflow-hidden"
+                                      title="View full delivery photo"
+                                    >
+                                      <img src={p.dataUrl} alt={p.name} className="w-full h-full object-cover hover:scale-105 transition" />
+                                    </button>
+                                    <div className="p-1.5 flex items-center justify-between gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleTogglePhotoOnInvoice(job, p.id)}
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold transition ${
+                                          onInv
+                                            ? 'bg-sky-600 text-white'
+                                            : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                                        }`}
+                                        title="Toggle include photo on invoice"
+                                      >
+                                        {onInv ? '✓ Invoice' : '+ Invoice'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveDeliveryPhoto(job, p.id)}
+                                        className="text-slate-400 hover:text-rose-600"
+                                        title="Remove photo"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                           <div className="flex items-center gap-1.5">
                             <span
@@ -1396,9 +1656,30 @@ export function DeliveryModule({
                               {job.assignedLsd && ` • ${job.assignedLsd}`}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px]">
-                            ${job.ratePerKm.toFixed(2)}/km • ${job.ratePerHour.toFixed(2)}/hr • {job.taxRate}% tax
-                          </span>
+                          {/* Paid / Not Paid / Delinquent Quick Selector */}
+                          <div className="flex items-center gap-1">
+                            {([
+                              { id: 'unpaid', label: 'Not Paid', activeCls: 'bg-amber-500 text-white' },
+                              { id: 'paid', label: 'Paid', activeCls: 'bg-emerald-600 text-white' },
+                              { id: 'delinquent', label: 'Delinquent', activeCls: 'bg-rose-600 text-white' },
+                            ] as const).map((st) => {
+                              const cur = (job.paymentStatus || 'unpaid') === st.id;
+                              return (
+                                <button
+                                  key={st.id}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateJob(job.id, { paymentStatus: st.id }, `Marked ${job.invoiceNumber} as ${st.label}.`)
+                                  }
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold transition ${
+                                    cur ? st.activeCls : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                  }`}
+                                >
+                                  {st.label}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
 
                         {/* Live Action Buttons */}
@@ -1448,23 +1729,39 @@ export function DeliveryModule({
                             </>
                           )}
 
-                          {job.status === 'delivered' && (
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateJob(job.id, { status: 'invoiced' }, `Marked ${job.invoiceNumber} Invoiced!`)}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
-                            >
-                              Mark Invoiced
-                            </button>
-                          )}
+                          {/* Driver / Office Add Photo to Delivery */}
+                          <label className="cursor-pointer px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 hover:border-sky-300 text-sky-700 text-xs font-bold inline-flex items-center gap-1">
+                            <Camera className="w-3.5 h-3.5" />
+                            {uploadingPhotoJobId === job.id ? 'Uploading...' : '+ Photo'}
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              multiple
+                              onChange={(e) => {
+                                handleUploadDeliveryPhotos(job, e.target.files);
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => setSendInvoiceJob(job)}
+                            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1 shadow-2xs"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            Send Invoice
+                          </button>
 
                           <button
                             type="button"
                             onClick={() => handlePrintInvoice(job)}
-                            className="px-3 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1"
+                            className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1"
                           >
                             <Printer className="w-3.5 h-3.5" />
-                            Invoice
+                            PDF
                           </button>
 
                           {job.dropoffLat !== null && job.dropoffLng !== null && (
@@ -1505,6 +1802,22 @@ export function DeliveryModule({
 
                           <button
                             type="button"
+                            onClick={() =>
+                              handleUpdateJob(
+                                job.id,
+                                { archived: !job.archived },
+                                job.archived ? `Restored ${job.invoiceNumber} to Active.` : `Archived ${job.invoiceNumber}.`
+                              )
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1"
+                            title={job.archived ? 'Restore to Active' : 'Move to Archive'}
+                          >
+                            {job.archived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+                            {job.archived ? 'Restore' : 'Archive'}
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => handleDeleteJob(job.id)}
                             className="ml-auto p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                             title="Delete delivery"
@@ -1514,12 +1827,61 @@ export function DeliveryModule({
                         </div>
                       </div>
                     );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
                   })}
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
         </>
+      )}
+
+      {/* Send Detailed Invoice Modal (Email, Terms, Payment Status & Photo Selection) */}
+      <SendInvoiceModal
+        job={sendInvoiceJob}
+        onClose={() => setSendInvoiceJob(null)}
+        onSent={() => {
+          flash('Invoice recorded & detailed PDF opened!');
+          fetchOverview(true);
+        }}
+      />
+
+      {/* Delivery Photo Lightbox */}
+      {photoLightbox && (
+        <div
+          className="fixed inset-0 z-[1950] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPhotoLightbox(null)}
+        >
+          <div
+            className="max-w-3xl w-full rounded-2xl bg-slate-900 border border-white/15 overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 text-white">
+              <div className="min-w-0">
+                <div className="text-sm font-bold truncate">{photoLightbox.caption || photoLightbox.name}</div>
+                <div className="text-[11px] text-slate-300">
+                  Taken {new Date(photoLightbox.takenAt).toLocaleString()} • By {photoLightbox.uploadedBy}
+                  {photoLightbox.lsd ? ` • ${photoLightbox.lsd}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPhotoLightbox(null)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center max-h-[78vh]">
+              <img src={photoLightbox.dataUrl} alt={photoLightbox.name} className="max-h-[78vh] w-auto object-contain" />
+            </div>
+          </div>
+        </div>
       )}
       {/* Step-by-Step Add Team Member Wizard */}
       <AddDeliveryTeamWizard

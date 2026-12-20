@@ -15,6 +15,7 @@ import {
   Info,
   X,
   Clock,
+  Camera,
 } from 'lucide-react';
 import { gpsToLsd, lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
@@ -23,6 +24,7 @@ import {
   HazmatSdsBadges,
   type SdsSheetItem,
 } from './HazmatSdsSection.tsx';
+import { compressImageFileToDataUrl } from './DeliveryInvoiceAndPhotos.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -584,6 +586,40 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
     if (resp.ok) {
       flash(`✓ Marked ${job.invoiceNumber} Delivered!`);
       fetchDispatchData();
+    }
+  };
+
+  const handleDriverAddPhotoFromMap = async (job: DeliveryJob, files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    try {
+      const photos = [];
+      for (const file of Array.from(files).slice(0, 4)) {
+        const dataUrl = await compressImageFileToDataUrl(file);
+        photos.push({
+          id: `pod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name || 'Delivery Photo',
+          caption: `POD — ${job.invoiceNumber}`,
+          dataUrl,
+          takenAt: new Date().toISOString(),
+          uploadedBy: user?.displayName || user?.email || 'Driver',
+          lat: job.assignedLat ?? job.dropoffLat ?? null,
+          lng: job.assignedLng ?? job.dropoffLng ?? null,
+          lsd: job.dropoffLsd || '',
+          includeOnInvoice: true,
+        });
+      }
+      if (photos.length === 0) return;
+      const resp = await fetch(`/api/v1/modules/delivery/jobs/${job.id}/photos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photos }),
+      });
+      if (resp.ok) {
+        flash(`📷 Sent ${photos.length} POD photo${photos.length > 1 ? 's' : ''} to Main Office Dispatch!`);
+        fetchDispatchData();
+      }
+    } catch {
+      flash('Could not upload delivery photo.');
     }
   };
 
@@ -1216,6 +1252,21 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                               Navigate
                             </button>
                           )}
+                          <label className="cursor-pointer px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 text-[10px] font-bold inline-flex items-center gap-1">
+                            <Camera className="w-3 h-3" />
+                            + Photo
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              multiple
+                              onChange={(e) => {
+                                handleDriverAddPhotoFromMap(job, e.target.files);
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+                          </label>
                           <button
                             type="button"
                             onClick={() => handleMarkDeliveredFromMap(job)}
