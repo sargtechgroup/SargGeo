@@ -100,6 +100,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   const [toast, setToast] = useState<string | null>(null);
   const [clickMode, setClickMode] = useState<'none' | 'pickup' | 'dropoff'>('none');
   const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
+  const [activeListOpen, setActiveListOpen] = useState(false);
   const knownUnackedRef = useRef<Set<number>>(new Set());
 
   // Address / GPS / LSD search inputs
@@ -572,6 +573,19 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
 
   const pendingJobs = deliveries.filter((d) => d.status === 'pending' || !d.assignedUserId);
   const activeAssignedJobs = deliveries.filter((d) => ['dispatched', 'en_route'].includes(d.status) && d.assignedUserId);
+  const allActiveJobs = deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status));
+
+  const handleMarkDeliveredFromMap = async (job: DeliveryJob) => {
+    const resp = await fetch(`/api/v1/modules/delivery/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'delivered' }),
+    });
+    if (resp.ok) {
+      flash(`✓ Marked ${job.invoiceNumber} Delivered!`);
+      fetchDispatchData();
+    }
+  };
 
   return (
     <div className="h-[100dvh] md:h-screen w-full flex flex-col lg:flex-row bg-slate-50 text-slate-900 overflow-hidden relative">
@@ -1026,10 +1040,198 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-amber-500" /> Pending Request</span>
         </div>
 
-        {/* Top-Right Active Deliveries Counter */}
-        <div className="absolute top-3 right-3 z-[420] px-3 py-1.5 rounded-xl bg-white/95 backdrop-blur border border-slate-200 text-xs font-extrabold text-slate-900 flex items-center gap-2 shadow-md">
-          <Truck className="w-4 h-4 text-sky-600" />
-          <span>{deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status)).length} Active Deliveries</span>
+        {/* Top-Right Clickable Active Deliveries Counter & Popover */}
+        <div className="absolute top-3 right-3 z-[440] flex flex-col items-end gap-2 max-w-[calc(100vw-24px)]">
+          <button
+            type="button"
+            onClick={() => setActiveListOpen((v) => !v)}
+            className={`px-3.5 py-2 rounded-xl backdrop-blur border text-xs font-extrabold flex items-center gap-2 shadow-md transition ${
+              activeListOpen
+                ? 'bg-sky-600 text-white border-sky-500'
+                : 'bg-white/95 hover:bg-sky-50 border-slate-200 text-slate-900'
+            }`}
+          >
+            <Truck className={`w-4 h-4 ${activeListOpen ? 'text-white' : 'text-sky-600'}`} />
+            <span>
+              {allActiveJobs.length} Active {allActiveJobs.length === 1 ? 'Delivery' : 'Deliveries'}
+            </span>
+          </button>
+
+          {activeListOpen && (
+            <div className="w-[340px] sm:w-[380px] max-w-[calc(100vw-24px)] max-h-[70vh] rounded-2xl bg-white/98 backdrop-blur border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+              <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+                <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <Truck className="w-3.5 h-3.5 text-sky-600" />
+                  All Active Deliveries ({allActiveJobs.length})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveListOpen(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70"
+                  title="Close active deliveries"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-2.5 space-y-2 overflow-y-auto">
+                {allActiveJobs.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    No active deliveries right now.
+                  </div>
+                ) : (
+                  allActiveJobs.map((job) => {
+                    const cachedRoute = jobRoutes[job.id];
+                    return (
+                      <div
+                        key={job.id}
+                        className="p-3 rounded-xl bg-slate-50/80 border border-slate-200 space-y-2 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono text-[11px] font-extrabold text-sky-700">
+                                {job.invoiceNumber}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                                  job.status === 'en_route'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : job.status === 'pending'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-sky-100 text-sky-800'
+                                }`}
+                              >
+                                {job.status.replace('_', ' ')}
+                              </span>
+                            </div>
+                            <div className="font-extrabold text-slate-900 truncate mt-0.5">
+                              {job.customerName}
+                            </div>
+                          </div>
+                          {job.driverAckAt ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold shrink-0">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Accepted
+                            </span>
+                          ) : job.assignedUserId ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold shrink-0">
+                              <Clock className="w-3 h-3" />
+                              Pending Ack
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="space-y-1 text-[11px] bg-white rounded-lg p-2 border border-slate-100">
+                          <div className="truncate">
+                            <span className="font-bold text-sky-700">P:</span>{' '}
+                            <span className="text-slate-800">{job.pickupAddress || job.pickupLsd || '—'}</span>
+                          </div>
+                          <div className="truncate">
+                            <span className="font-bold text-emerald-700">D:</span>{' '}
+                            <span className="text-slate-800">{job.dropoffAddress || job.dropoffLsd || '—'}</span>
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 pt-0.5 border-t border-slate-100">
+                            <span>
+                              Driver: <strong className="text-slate-800">{job.assignedName || 'Unassigned'}</strong>
+                              {job.assignedSpeedKmh > 0 ? ` (${job.assignedSpeedKmh} km/h)` : ''}
+                            </span>
+                            <span className="font-mono font-bold text-sky-700">
+                              {cachedRoute
+                                ? `${cachedRoute.distanceKm.toFixed(1)} km · ${cachedRoute.durationLabel}`
+                                : job.trackedKm > 0
+                                  ? `${job.trackedKm.toFixed(1)} km`
+                                  : ''}
+                            </span>
+                          </div>
+                        </div>
+
+                        <HazmatSdsBadges
+                          placardsRequired={job.placardsRequired}
+                          placardClasses={job.placardClasses}
+                          sdsSheets={job.sdsSheets}
+                        />
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {job.pickupLat !== null && job.pickupLng !== null && job.dropoffLat !== null && job.dropoffLng !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pts =
+                                  cachedRoute && cachedRoute.geometry.length >= 2
+                                    ? cachedRoute.geometry
+                                    : ([
+                                        [job.pickupLat!, job.pickupLng!],
+                                        [job.dropoffLat!, job.dropoffLng!],
+                                      ] as [number, number][]);
+                                mapRef.current?.fitBounds(L.latLngBounds(pts), { padding: [50, 50] });
+                                setActiveListOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-extrabold"
+                            >
+                              Fit Route
+                            </button>
+                          )}
+                          {job.pickupLat !== null && job.pickupLng !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                mapRef.current?.setView([job.pickupLat!, job.pickupLng!], 14, { animate: true });
+                                setActiveListOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-sky-700 text-[10px] font-bold"
+                            >
+                              Pickup
+                            </button>
+                          )}
+                          {job.dropoffLat !== null && job.dropoffLng !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                mapRef.current?.setView([job.dropoffLat!, job.dropoffLng!], 14, { animate: true });
+                                setActiveListOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-slate-200 text-emerald-700 text-[10px] font-bold"
+                            >
+                              Dropoff
+                            </button>
+                          )}
+                          {(job.dropoffLat !== null || job.dropoffAddress || job.pickupLat !== null || job.pickupAddress) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const dest =
+                                  job.status === 'en_route' && job.dropoffLat !== null && job.dropoffLng !== null
+                                    ? `${job.dropoffLat},${job.dropoffLng}`
+                                    : job.pickupLat !== null && job.pickupLng !== null
+                                      ? `${job.pickupLat},${job.pickupLng}`
+                                      : encodeURIComponent(job.dropoffAddress || job.pickupAddress || '');
+                                if (dest) {
+                                  window.open(`https://www.google.com/maps/dir/?api=1&destination=${dest}`, '_blank', 'noopener,noreferrer');
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center gap-1"
+                            >
+                              <Navigation className="w-3 h-3 text-sky-600" />
+                              Navigate
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleMarkDeliveredFromMap(job)}
+                            className="ml-auto px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            Delivered
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
