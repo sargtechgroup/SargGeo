@@ -44,6 +44,8 @@ import {
   WifiOff,
   CircleDot,
   Square,
+  FolderPlus,
+  Pencil,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -169,6 +171,14 @@ const OVERLAY_COLOR_SWATCHES = [
 const PROJECT_LIBRARY_KEY = 'my_geocenter_saved_projects_v2';
 const SAVED_LOCATIONS_KEY = 'my_geocenter_saved_locations_v1';
 const OVERLAY_COLORS_KEY = 'my_geocenter_overlay_colors_v1';
+const LAYER_FOLDERS_KEY = 'my_geocenter_layer_folders_v1';
+const LAYER_FOLDER_MAP_KEY = 'my_geocenter_layer_folder_map_v1';
+
+interface LayerFolderNode {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
 
 function buildOverlayTintMatrix(hex: string, isHillshade = false): string {
   const clean = hex.replace('#', '');
@@ -527,6 +537,28 @@ export function MapViewer({
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set());
   const [hiddenSubLayers, setHiddenSubLayers] = useState<Set<string>>(new Set());
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
+  // Unlimited nameable Main Folders & Sub-Folders for Active Layers
+  const [layerFolders, setLayerFolders] = useState<LayerFolderNode[]>(() => {
+    try {
+      const raw = localStorage.getItem(LAYER_FOLDERS_KEY);
+      return raw ? (JSON.parse(raw) as LayerFolderNode[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [layerFolderMap, setLayerFolderMap] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem(LAYER_FOLDER_MAP_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [openTreeFolders, setOpenTreeFolders] = useState<Set<string>>(() => new Set());
+  const [creatingFolderParent, setCreatingFolderParent] = useState<string | null | undefined>(undefined);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renamingFolderText, setRenamingFolderText] = useState('');
   const [layerStyles, setLayerStyles] = useState<Record<string, LayerStyle>>({});
   const [editingStyleId, setEditingStyleId] = useState<string | null>(null);
   const [overlays, setOverlays] = useState<MapOverlayLayer[]>([]);
@@ -3143,6 +3175,139 @@ export function MapViewer({
     });
   };
 
+  // Unlimited Main Folder & Sub-Folder helpers
+  const persistLayerFolders = (next: LayerFolderNode[]) => {
+    setLayerFolders(next);
+    try {
+      localStorage.setItem(LAYER_FOLDERS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota
+    }
+  };
+
+  const persistLayerFolderMap = (next: Record<string, string>) => {
+    setLayerFolderMap(next);
+    try {
+      localStorage.setItem(LAYER_FOLDER_MAP_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota
+    }
+  };
+
+  const handleCreateLayerFolder = (parentId: string | null) => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      notify('Enter a folder name.');
+      return;
+    }
+    const id = `fld-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    persistLayerFolders([...layerFolders, { id, name: trimmed, parentId }]);
+    setOpenTreeFolders((prev) => {
+      const next = new Set(prev);
+      if (parentId) next.add(parentId);
+      next.add(id);
+      return next;
+    });
+    setCreatingFolderParent(undefined);
+    setNewFolderName('');
+    notify(parentId ? `Created subfolder "${trimmed}".` : `Created main folder "${trimmed}".`);
+  };
+
+  const handleRenameLayerFolder = (folderId: string) => {
+    const trimmed = renamingFolderText.trim();
+    if (!trimmed) return;
+    persistLayerFolders(
+      layerFolders.map((f) => (f.id === folderId ? { ...f, name: trimmed } : f))
+    );
+    setRenamingFolderId(null);
+    setRenamingFolderText('');
+  };
+
+  const handleDeleteLayerFolder = (folderId: string) => {
+    const target = layerFolders.find((f) => f.id === folderId);
+    if (!target) return;
+    const fallbackParent = target.parentId;
+    // Reparent child subfolders to deleted folder's parent so nothing is lost
+    persistLayerFolders(
+      layerFolders
+        .filter((f) => f.id !== folderId)
+        .map((f) => (f.parentId === folderId ? { ...f, parentId: fallbackParent } : f))
+    );
+    // Reparent datasets in deleted folder to fallbackParent (or root)
+    const nextMap: Record<string, string> = {};
+    for (const [dsId, fId] of Object.entries(layerFolderMap)) {
+      if (fId === folderId) {
+        if (fallbackParent) nextMap[dsId] = fallbackParent;
+      } else {
+        nextMap[dsId] = fId;
+      }
+    }
+    persistLayerFolderMap(nextMap);
+    notify(`Deleted folder "${target.name}" (layers moved safely).`);
+  };
+
+  const handleAssignLayerFolder = (datasetId: string, folderId: string) => {
+    const next = { ...layerFolderMap };
+    if (!folderId) delete next[datasetId];
+    else next[datasetId] = folderId;
+    persistLayerFolderMap(next);
+    if (folderId) {
+      setOpenTreeFolders((prev) => new Set(prev).add(folderId));
+    }
+  };
+
+  const getDescendantFolderIds = (rootId: string): Set<string> => {
+    const set = new Set<string>([rootId]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const f of layerFolders) {
+        if (f.parentId && set.has(f.parentId) && !set.has(f.id)) {
+          set.add(f.id);
+          added = true;
+        }
+      }
+    }
+    return set;
+  };
+
+  const getFolderSubtreeDatasetIds = (folderId: string): string[] => {
+    const folderIds = getDescendantFolderIds(folderId);
+    return vectorDatasets
+      .filter((d) => {
+        const assigned = layerFolderMap[d.id];
+        return assigned ? folderIds.has(assigned) : false;
+      })
+      .map((d) => d.id);
+  };
+
+  const toggleFolderVisibility = (folderId: string) => {
+    const ids = getFolderSubtreeDatasetIds(folderId);
+    if (ids.length === 0) return;
+    const anyVisible = ids.some((id) => !hiddenIds.has(id));
+    setHiddenIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (anyVisible) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const allFolderOptions = useMemo(() => {
+    const opts: { id: string; label: string }[] = [];
+    const walk = (parentId: string | null, prefix: string) => {
+      for (const f of layerFolders.filter((x) => x.parentId === parentId)) {
+        const label = prefix ? `${prefix} / ${f.name}` : f.name;
+        opts.push({ id: f.id, label });
+        walk(f.id, label);
+      }
+    };
+    walk(null, '');
+    return opts;
+  }, [layerFolders]);
+
   const liveDistance = drawTool === 'line' && draftPts.length >= 2 ? polylineLengthMeters(draftPts) : 0;
   const liveArea = drawTool === 'polygon' && draftPts.length >= 3 ? polygonAreaSqMeters(draftPts) : 0;
 
@@ -4639,6 +4804,17 @@ export function MapViewer({
                 )}
                 <button
                   type="button"
+                  onClick={() => {
+                    setCreatingFolderParent(creatingFolderParent === null ? undefined : null);
+                    setNewFolderName('');
+                  }}
+                  className="text-xs font-semibold text-amber-700 hover:underline flex items-center gap-0.5"
+                  title="Create a new main folder"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" /> Folder
+                </button>
+                <button
+                  type="button"
                   onClick={() => setAddDataOpen(true)}
                   className="text-xs font-semibold text-emerald-700 hover:underline flex items-center gap-0.5"
                 >
@@ -4646,6 +4822,39 @@ export function MapViewer({
                 </button>
               </div>
             </div>
+
+            {/* Inline New Main Folder Creator */}
+            {creatingFolderParent === null && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-1.5">
+                <FolderPlus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCreateLayerFolder(null);
+                    if (e.key === 'Escape') setCreatingFolderParent(undefined);
+                  }}
+                  placeholder="Main folder name..."
+                  className="flex-1 min-w-0 rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleCreateLayerFolder(null)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold"
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreatingFolderParent(undefined)}
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {combineOpen && vectorDatasets.length >= 2 && (
               <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
@@ -4753,15 +4962,15 @@ export function MapViewer({
               </div>
             )}
 
-            {vectorDatasets.length === 0 ? (
+            {vectorDatasets.length === 0 && layerFolders.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 p-4 text-xs text-slate-500 space-y-2">
                 <p className="leading-relaxed">
-                  Click <strong>+ Add data</strong> to load Shapefiles, GeoJSON, KML, GPX, DXF, or CSV directly onto the map — or use <strong>Measure &amp; draw</strong> to sketch new features.
+                  Click <strong>+ Add data</strong> to load Shapefiles, GeoJSON, KML, GPX, DXF, or CSV directly onto the map — or click <strong>+ Folder</strong> to organize layers into nested folders.
                 </p>
               </div>
             ) : (
-              <div className="space-y-2">
-                {vectorDatasets.map((ds, idx) => {
+              (() => {
+                const renderVectorLayerCard = (ds: ParsedDataset, idx: number) => {
                   const style: LayerStyle = layerStyles[ds.id] ?? {
                     color: LAYER_COLORS[idx % LAYER_COLORS.length],
                     weight: 3,
@@ -4772,6 +4981,7 @@ export function MapViewer({
                   const isEditingStyle = editingStyleId === ds.id;
                   const isCombinedFolder = Boolean(ds.combinedFrom && ds.combinedFrom.length > 0);
                   const isFolderOpen = expandedFolders.has(ds.id);
+                  const assignedFolderId = layerFolderMap[ds.id] || '';
                   return (
                     <div
                       key={ds.id}
@@ -5002,10 +5212,236 @@ export function MapViewer({
                           </div>
                         </div>
                       )}
+
+                      {/* Move Layer into any Main Folder or Sub-Folder */}
+                      {allFolderOptions.length > 0 && (
+                        <div
+                          className="mt-1.5 pl-6 flex items-center gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Folder className="w-3 h-3 text-amber-500 shrink-0" />
+                          <select
+                            value={assignedFolderId}
+                            onChange={(e) => handleAssignLayerFolder(ds.id, e.target.value)}
+                            className="flex-1 min-w-0 rounded-md border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 focus:outline-none focus:border-sky-400"
+                            title="Move layer to folder"
+                          >
+                            <option value="">No Folder (Root)</option>
+                            {allFolderOptions.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                     </div>
                   );
-                })}
-              </div>
+                };
+
+                const renderFolderNode = (folder: LayerFolderNode, depth: number): React.ReactNode => {
+                  const isOpen = openTreeFolders.has(folder.id);
+                  const childFolders = layerFolders.filter((f) => f.parentId === folder.id);
+                  const directLayers = vectorDatasets.filter((d) => layerFolderMap[d.id] === folder.id);
+                  const subtreeIds = getFolderSubtreeDatasetIds(folder.id);
+                  const anyVisible = subtreeIds.length > 0 && subtreeIds.some((id) => !hiddenIds.has(id));
+                  const isRenaming = renamingFolderId === folder.id;
+
+                  return (
+                    <div
+                      key={folder.id}
+                      className={`rounded-xl border transition ${
+                        depth === 0
+                          ? 'border-amber-200/90 bg-amber-50/35'
+                          : 'border-sky-200/80 bg-white/80'
+                      }`}
+                    >
+                      <div className="px-2 py-2 flex items-center justify-between gap-1">
+                        <div className="flex items-center gap-1 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenTreeFolders((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(folder.id)) next.delete(folder.id);
+                                else next.add(folder.id);
+                                return next;
+                              })
+                            }
+                            className="p-0.5 rounded hover:bg-amber-100 text-slate-600 shrink-0"
+                            title={isOpen ? 'Collapse folder' : 'Expand folder'}
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+
+                          <input
+                            type="checkbox"
+                            checked={anyVisible}
+                            disabled={subtreeIds.length === 0}
+                            onChange={() => toggleFolderVisibility(folder.id)}
+                            className="rounded border-slate-300 shrink-0 disabled:opacity-40"
+                            title="Toggle visibility of all layers in this folder"
+                          />
+
+                          {isOpen ? (
+                            <FolderOpen
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                depth === 0 ? 'text-amber-600' : 'text-sky-600'
+                              }`}
+                            />
+                          ) : (
+                            <Folder
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                depth === 0 ? 'text-amber-600' : 'text-sky-600'
+                              }`}
+                            />
+                          )}
+
+                          {isRenaming ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              value={renamingFolderText}
+                              onChange={(e) => setRenamingFolderText(e.target.value)}
+                              onBlur={() => handleRenameLayerFolder(folder.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleRenameLayerFolder(folder.id);
+                                if (e.key === 'Escape') setRenamingFolderId(null);
+                              }}
+                              className="flex-1 min-w-0 rounded border border-sky-400 bg-white px-1.5 py-0.5 text-xs font-bold text-slate-900 focus:outline-none"
+                            />
+                          ) : (
+                            <span
+                              onDoubleClick={() => {
+                                setRenamingFolderId(folder.id);
+                                setRenamingFolderText(folder.name);
+                              }}
+                              className="text-xs font-bold text-slate-900 truncate cursor-pointer"
+                              title="Double-click to rename folder"
+                            >
+                              {folder.name}
+                            </span>
+                          )}
+
+                          <span className="px-1.5 py-0.2 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono text-slate-500 shrink-0">
+                            {subtreeIds.length}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenTreeFolders((prev) => new Set(prev).add(folder.id));
+                              setCreatingFolderParent(
+                                creatingFolderParent === folder.id ? undefined : folder.id
+                              );
+                              setNewFolderName('');
+                            }}
+                            className="p-1 rounded hover:bg-sky-100 text-sky-700"
+                            title="Add subfolder inside this folder"
+                          >
+                            <FolderPlus className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingFolderId(folder.id);
+                              setRenamingFolderText(folder.name);
+                            }}
+                            className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-800"
+                            title="Rename folder"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteLayerFolder(folder.id)}
+                            className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                            title="Delete folder (layers are kept)"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline New Subfolder Creator */}
+                      {creatingFolderParent === folder.id && (
+                        <div className="mx-2 mb-2 p-2 rounded-lg bg-sky-50 border border-sky-200 flex items-center gap-1.5">
+                          <FolderPlus className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                          <input
+                            type="text"
+                            autoFocus
+                            value={newFolderName}
+                            onChange={(e) => setNewFolderName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleCreateLayerFolder(folder.id);
+                              if (e.key === 'Escape') setCreatingFolderParent(undefined);
+                            }}
+                            placeholder={`Subfolder in ${folder.name}...`}
+                            className="flex-1 min-w-0 rounded border border-sky-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-sky-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleCreateLayerFolder(folder.id)}
+                            className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold"
+                          >
+                            Add
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCreatingFolderParent(undefined)}
+                            className="p-0.5 text-slate-400 hover:text-slate-700"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Folder Contents: Child Subfolders + Direct Layers */}
+                      {isOpen && (
+                        <div className="pl-3 pr-2 pb-2 space-y-1.5 border-l-2 border-amber-200/70 ml-3">
+                          {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
+                          {directLayers.map((ds) =>
+                            renderVectorLayerCard(
+                              ds,
+                              vectorDatasets.findIndex((x) => x.id === ds.id)
+                            )
+                          )}
+                          {childFolders.length === 0 && directLayers.length === 0 && (
+                            <div className="text-[10px] text-slate-400 italic py-1 px-1">
+                              Empty folder — use a layer&apos;s folder dropdown to move it here, or click + to add a subfolder.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
+                const rootFolders = layerFolders.filter((f) => f.parentId === null);
+                const validFolderIds = new Set(layerFolders.map((f) => f.id));
+                const rootLayers = vectorDatasets.filter((d) => {
+                  const fId = layerFolderMap[d.id];
+                  return !fId || !validFolderIds.has(fId);
+                });
+
+                return (
+                  <div className="space-y-2">
+                    {rootFolders.map((rf) => renderFolderNode(rf, 0))}
+                    {rootLayers.map((ds) =>
+                      renderVectorLayerCard(
+                        ds,
+                        vectorDatasets.findIndex((x) => x.id === ds.id)
+                      )
+                    )}
+                  </div>
+                );
+              })()
             )}
           </div>
         </aside>
