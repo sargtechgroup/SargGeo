@@ -4590,7 +4590,7 @@ export function MapViewer({
   return (
     <div
       ref={containerRef}
-      className="h-[100dvh] md:h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
+      className="h-[100dvh] md:h-screen w-full flex flex-col bg-white overflow-hidden relative"
     >
       {/* Inline SVG Color-Tint Filters for Custom-Colored Live Map Overlays */}
       <svg

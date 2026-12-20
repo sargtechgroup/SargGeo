@@ -27,6 +27,14 @@ import {
   SlidersHorizontal,
   Smartphone,
   Palette,
+  ChevronDown,
+  Pencil,
+  Plus,
+  Trash2,
+  RotateCcw,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Check,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -66,6 +74,21 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'api', label: 'API', desc: 'REST API & playground', icon: Code2 },
 ];
 
+interface MenuGroup {
+  id: string;
+  title: string;
+  items: TabId[];
+}
+
+const CUSTOM_MENU_STORAGE_KEY = 'my_geocenter_custom_menu_v1';
+
+const DEFAULT_MENU_GROUPS: MenuGroup[] = [
+  { id: 'grp-gis', title: 'GIS & Conversion', items: ['converter', 'formats', 'crs'] },
+  { id: 'grp-field', title: 'Field & Mapping', items: ['map', 'workbench', 'photos'] },
+  { id: 'grp-survey', title: 'Survey & Land', items: ['lsd', 'survey'] },
+  { id: 'grp-team', title: 'Team & Developer', items: ['connect', 'api'] },
+];
+
 interface OsmAuthStatus {
   configured: boolean;
   authenticated: boolean;
@@ -103,10 +126,96 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mapMenuOpen, setMapMenuOpen] = useState(false);
   const [trackingLightbox, setTrackingLightbox] = useState<{ src: string; title: string; subtitle: string } | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [menuCustomizeMode, setMenuCustomizeMode] = useState(false);
+  const [newHeaderName, setNewHeaderName] = useState('');
+  const [editingHeaderId, setEditingHeaderId] = useState<string | null>(null);
+  const [editingHeaderTitle, setEditingHeaderTitle] = useState('');
+  const [menuGroups, setMenuGroups] = useState<MenuGroup[]>(() => {
+    try {
+      const raw = localStorage.getItem(CUSTOM_MENU_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as MenuGroup[];
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_MENU_GROUPS;
+  });
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    for (const g of DEFAULT_MENU_GROUPS) init[g.id] = true;
+    return init;
+  });
   const [profileModal, setProfileModal] = useState<{ open: boolean; onboarding: boolean }>({
     open: false,
     onboarding: false,
   });
+
+  // Persist custom menu headers & item assignments
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOM_MENU_STORAGE_KEY, JSON.stringify(menuGroups));
+    } catch {
+      // ignore
+    }
+  }, [menuGroups]);
+
+  const toggleMenuGroup = (groupId: string) => {
+    setOpenGroups((prev) => ({ ...prev, [groupId]: prev[groupId] === false ? true : false }));
+  };
+
+  const handleAddCustomHeader = () => {
+    const title = newHeaderName.trim();
+    if (!title) return;
+    const id = `grp-custom-${Date.now()}`;
+    setMenuGroups((prev) => [...prev, { id, title, items: [] }]);
+    setOpenGroups((prev) => ({ ...prev, [id]: true }));
+    setNewHeaderName('');
+  };
+
+  const handleRenameHeader = (groupId: string) => {
+    const title = editingHeaderTitle.trim();
+    if (title) {
+      setMenuGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, title } : g)));
+    }
+    setEditingHeaderId(null);
+    setEditingHeaderTitle('');
+  };
+
+  const handleDeleteHeader = (groupId: string) => {
+    setMenuGroups((prev) => {
+      if (prev.length <= 1) return prev;
+      const target = prev.find((g) => g.id === groupId);
+      const rest = prev.filter((g) => g.id !== groupId);
+      if (target && target.items.length > 0 && rest[0]) {
+        rest[0] = { ...rest[0], items: [...rest[0].items, ...target.items] };
+      }
+      return rest;
+    });
+  };
+
+  const handleMoveItemToGroup = (tabId: TabId, targetGroupId: string) => {
+    setMenuGroups((prev) =>
+      prev.map((g) => {
+        const filtered = g.items.filter((id) => id !== tabId);
+        if (g.id === targetGroupId) {
+          return { ...g, items: [...filtered, tabId] };
+        }
+        return { ...g, items: filtered };
+      })
+    );
+    setOpenGroups((prev) => ({ ...prev, [targetGroupId]: true }));
+  };
+
+  const handleResetMenuGroups = () => {
+    setMenuGroups(DEFAULT_MENU_GROUPS);
+    const resetOpen: Record<string, boolean> = {};
+    for (const g of DEFAULT_MENU_GROUPS) resetOpen[g.id] = true;
+    setOpenGroups(resetOpen);
+    setEditingHeaderId(null);
+  };
 
   const allNavTabs = [
     ...NAV_TABS,
@@ -220,141 +329,487 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col topo-bg">
-      {/* iPhone & Android PWA Install Banner (hidden on full-page Map) */}
-      {activeTab !== 'map' && <InstallAppBanner />}
-
-      {/* Top Navbar (hidden on mobile when on full-page Map so the map fills the entire screen) */}
-      <header
-        className={`${
-          activeTab === 'map' ? 'hidden md:block' : ''
-        } sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80`}
+    <div className="min-h-screen flex flex-col md:flex-row topo-bg">
+      {/* Desktop / Tablet Left Sidebar with Slide-Down Menu Groups & Custom Headers */}
+      <aside
+        className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen z-40 bg-white/95 backdrop-blur-md border-r border-slate-200/80 transition-all duration-200 ${
+          sidebarCollapsed ? 'w-[72px]' : 'w-64'
+        }`}
       >
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2">
+        {/* Sidebar Brand + Collapse Toggle */}
+        <div className="h-16 px-3 flex items-center justify-between gap-2 border-b border-slate-200/80 shrink-0">
           <button
             type="button"
             onClick={() => selectTab('converter')}
-            className="flex items-center gap-2 text-left group shrink-0"
+            className="flex items-center gap-2.5 text-left group min-w-0"
+            title="My GeoCenter Home"
           >
             <img
               src="/logo.jpg"
               alt="My GeoCenter Logo"
-              className="w-9 h-9 rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition"
+              className="w-9 h-9 rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition shrink-0"
             />
-            <div className="hidden xl:block">
-              <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm">
-                My GeoCenter
+            {!sidebarCollapsed && (
+              <div className="min-w-0">
+                <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm truncate">
+                  My GeoCenter
+                </div>
+                <div className="text-[10px] font-medium text-slate-500 mt-0.5 truncate">
+                  GIS • CAD • Field GPS
+                </div>
               </div>
-              <div className="text-[10px] font-medium text-slate-500 mt-0.5">
-                GIS • CAD • Raster
-              </div>
-            </div>
-            <div className="xl:hidden">
-              <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm">
-                My GeoCenter
-              </div>
-              <div className="md:hidden text-[10px] font-semibold text-sky-600 mt-0.5">
-                {currentTabMeta.label}
-              </div>
-            </div>
+            )}
           </button>
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition shrink-0"
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
+            )}
+          </button>
+        </div>
 
-          <nav className="hidden md:flex items-center gap-0.5 sm:gap-1 min-w-0 overflow-x-auto no-scrollbar">
-            {allNavTabs.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => selectTab(tab.id)}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition ${
-                    isActive
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  {tab.label}
-                  {tab.id === 'map' && datasets.length > 0 && (
-                    <span
-                      className={`ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                        isActive ? 'bg-sky-500 text-white' : 'bg-sky-100 text-sky-700'
-                      }`}
-                    >
-                      {datasets.length}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Credits Balance Pill + Account + Mobile Menu Button */}
-          <div className="flex items-center gap-1.5 shrink-0">
+        {/* Customize Menu Toolbar (Expanded mode) */}
+        {!sidebarCollapsed && (
+          <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-1 shrink-0">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+              Navigation
+            </span>
             <button
               type="button"
-              onClick={() => openPricing()}
-              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition ${
-                account.balance <= 0.75
-                  ? 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100'
-                  : 'bg-amber-50 border-amber-200 text-amber-900 hover:border-amber-400'
+              onClick={() => {
+                setMenuCustomizeMode((v) => !v);
+                setEditingHeaderId(null);
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold transition ${
+                menuCustomizeMode
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
               }`}
-              title="View credits, usage history & pricing plans"
+              title="Customize menu headers and organize items"
             >
-              <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span className="font-mono">{account.balance.toFixed(2)}</span>
-              <span className="text-[11px] opacity-70 hidden lg:inline">/ {account.maxCredits} cr</span>
+              <SlidersHorizontal className="w-3 h-3" />
+              {menuCustomizeMode ? 'Done' : 'Headers'}
             </button>
+          </div>
+        )}
 
-            {authUser ? (
-              <div className="flex items-center gap-0.5 pl-1.5 pr-1 py-1 rounded-xl bg-sky-50 border border-sky-200">
+        {/* Add Custom Header Bar (when Customize mode is active) */}
+        {!sidebarCollapsed && menuCustomizeMode && (
+          <div className="mx-3 mb-2 p-2 rounded-xl bg-sky-50/90 border border-sky-200 space-y-1.5 shrink-0">
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={newHeaderName}
+                onChange={(e) => setNewHeaderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAddCustomHeader();
+                }}
+                placeholder="New menu header..."
+                className="flex-1 min-w-0 rounded-lg border border-sky-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={handleAddCustomHeader}
+                className="p-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white transition shrink-0"
+                title="Add custom menu header"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center justify-between text-[10px] text-sky-800">
+              <span>Rename or move items below</span>
+              <button
+                type="button"
+                onClick={handleResetMenuGroups}
+                className="inline-flex items-center gap-0.5 font-bold text-slate-500 hover:text-rose-600 transition"
+                title="Reset menu headers to default"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                Reset
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Scrollable Slide-Down Menu Groups */}
+        <nav className="flex-1 overflow-y-auto px-2.5 py-1.5 space-y-2">
+          {sidebarCollapsed ? (
+            /* Slim icon-only rail when collapsed */
+            <div className="flex flex-col items-center gap-1.5">
+              {allNavTabs.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => selectTab(tab.id)}
+                    title={`${tab.label} — ${tab.desc}`}
+                    className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition ${
+                      isActive
+                        ? 'bg-slate-900 text-white shadow-sm'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4.5 h-4.5" />
+                    {tab.id === 'map' && datasets.length > 0 && (
+                      <span className="absolute -top-1 -right-1 px-1 min-w-[16px] h-4 rounded-full bg-sky-500 text-white text-[9px] font-mono font-bold flex items-center justify-center">
+                        {datasets.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            /* Expanded Slide-Down Groups */
+            <>
+              {menuGroups.map((group) => {
+                const isOpen = openGroups[group.id] !== false;
+                const groupTabs = group.items
+                  .map((id) => allNavTabs.find((t) => t.id === id))
+                  .filter((t): t is (typeof allNavTabs)[number] => Boolean(t));
+                const hasActiveChild = groupTabs.some((t) => t.id === activeTab);
+
+                return (
+                  <div
+                    key={group.id}
+                    className="rounded-xl border border-slate-200/70 bg-slate-50/60 overflow-hidden"
+                  >
+                    {/* Main Group Header (click to slide down / collapse, or inline rename) */}
+                    <div className="flex items-center gap-1 px-2.5 py-2 bg-white/80 hover:bg-slate-100/80 transition">
+                      {editingHeaderId === group.id ? (
+                        <div className="flex-1 flex items-center gap-1 min-w-0">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingHeaderTitle}
+                            onChange={(e) => setEditingHeaderTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleRenameHeader(group.id);
+                              if (e.key === 'Escape') setEditingHeaderId(null);
+                            }}
+                            className="flex-1 min-w-0 rounded-md border border-sky-400 bg-white px-1.5 py-0.5 text-xs font-bold text-slate-900 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameHeader(group.id)}
+                            className="p-1 rounded-md bg-sky-600 text-white hover:bg-sky-700"
+                            title="Save header name"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => toggleMenuGroup(group.id)}
+                            className="flex-1 flex items-center justify-between gap-1.5 text-left min-w-0"
+                          >
+                            <span
+                              className={`text-[11px] font-extrabold uppercase tracking-wider truncate ${
+                                hasActiveChild ? 'text-sky-700' : 'text-slate-600'
+                              }`}
+                            >
+                              {group.title}
+                            </span>
+                            <ChevronDown
+                              className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform duration-200 ${
+                                isOpen ? 'rotate-0' : '-rotate-90'
+                              }`}
+                            />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingHeaderId(group.id);
+                              setEditingHeaderTitle(group.title);
+                            }}
+                            className={`p-1 rounded-md text-slate-400 hover:text-sky-600 hover:bg-sky-50 transition shrink-0 ${
+                              menuCustomizeMode ? 'opacity-100' : 'opacity-60 hover:opacity-100'
+                            }`}
+                            title="Rename menu header"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          {menuCustomizeMode && menuGroups.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteHeader(group.id)}
+                              className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition shrink-0"
+                              title="Delete header (items move to first group)"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {/* Smooth Slide-Down Associated Items */}
+                    <div
+                      className={`grid transition-all duration-200 ease-out ${
+                        isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                      }`}
+                    >
+                      <div className="overflow-hidden">
+                        <div className="p-1.5 space-y-0.5">
+                          {groupTabs.length === 0 ? (
+                            <div className="px-2 py-1.5 text-[11px] text-slate-400 italic">
+                              No items — move items here in Headers mode
+                            </div>
+                          ) : (
+                            groupTabs.map((tab) => {
+                              const Icon = tab.icon;
+                              const isActive = activeTab === tab.id;
+                              return (
+                                <div key={tab.id} className="space-y-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => selectTab(tab.id)}
+                                    className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-2.5 transition ${
+                                      isActive
+                                        ? 'bg-slate-900 text-white shadow-xs'
+                                        : 'text-slate-700 hover:bg-white hover:text-slate-900'
+                                    }`}
+                                  >
+                                    <Icon
+                                      className={`w-4 h-4 shrink-0 ${
+                                        isActive ? 'text-sky-400' : 'text-slate-400'
+                                      }`}
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="text-xs font-bold leading-tight truncate">
+                                        {tab.label}
+                                      </div>
+                                      <div
+                                        className={`text-[10px] leading-tight truncate mt-0.5 ${
+                                          isActive ? 'text-slate-300' : 'text-slate-400'
+                                        }`}
+                                      >
+                                        {tab.desc}
+                                      </div>
+                                    </div>
+                                    {tab.id === 'map' && datasets.length > 0 && (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold shrink-0 ${
+                                          isActive
+                                            ? 'bg-sky-500 text-white'
+                                            : 'bg-sky-100 text-sky-700'
+                                        }`}
+                                      >
+                                        {datasets.length}
+                                      </span>
+                                    )}
+                                  </button>
+
+                                  {menuCustomizeMode && menuGroups.length > 1 && (
+                                    <div className="px-2 pb-1 flex items-center gap-1">
+                                      <span className="text-[9px] font-bold text-slate-400 uppercase">
+                                        Group:
+                                      </span>
+                                      <select
+                                        value={group.id}
+                                        onChange={(e) => handleMoveItemToGroup(tab.id, e.target.value)}
+                                        className="flex-1 min-w-0 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 focus:outline-none focus:border-sky-400"
+                                      >
+                                        {menuGroups.map((opt) => (
+                                          <option key={opt.id} value={opt.id}>
+                                            {opt.title}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Admin Tab (if signed in as Admin and not already in a custom group) */}
+              {authUser?.isAdmin && !menuGroups.some((g) => g.items.includes('admin')) && (
                 <button
                   type="button"
-                  onClick={() => setProfileModal({ open: true, onboarding: false })}
-                  className="flex items-center gap-1 px-1 py-0.5 rounded-lg hover:bg-sky-100/80 transition"
-                  title="Edit profile & security"
+                  onClick={() => selectTab('admin')}
+                  className={`w-full px-3 py-2 rounded-xl text-left flex items-center gap-2.5 text-xs font-bold transition ${
+                    activeTab === 'admin'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-700 bg-slate-50 border border-slate-200/70 hover:bg-white'
+                  }`}
                 >
-                  <User className="w-3.5 h-3.5 text-sky-700 shrink-0" />
-                  <span className="hidden sm:inline text-xs font-semibold text-sky-900 max-w-[90px] truncate">
-                    {authUser.displayName}
-                  </span>
+                  <Shield className="w-4 h-4 text-rose-500 shrink-0" />
+                  <span>Admin Dashboard</span>
                 </button>
+              )}
+            </>
+          )}
+        </nav>
+
+        {/* Bottom Pinned Credits & Account Panel */}
+        <div className="p-2.5 border-t border-slate-200/80 space-y-2 bg-slate-50/70 shrink-0">
+          <button
+            type="button"
+            onClick={() => openPricing()}
+            className={`w-full px-2.5 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              account.balance <= 0.75
+                ? 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100'
+                : 'bg-amber-50 border-amber-200 text-amber-900 hover:border-amber-400'
+            }`}
+            title="View credits, usage history & pricing plans"
+          >
+            <Coins className="w-4 h-4 text-amber-600 shrink-0" />
+            {!sidebarCollapsed && (
+              <>
+                <span className="font-mono font-bold">{account.balance.toFixed(2)}</span>
+                <span className="text-[11px] opacity-70">/ {account.maxCredits} cr</span>
+              </>
+            )}
+          </button>
+
+          {authUser ? (
+            <div
+              className={`flex items-center ${
+                sidebarCollapsed ? 'justify-center' : 'justify-between'
+              } gap-1 px-2 py-1.5 rounded-xl bg-sky-50 border border-sky-200`}
+            >
+              <button
+                type="button"
+                onClick={() => setProfileModal({ open: true, onboarding: false })}
+                className="flex items-center gap-2 min-w-0 flex-1 text-left hover:opacity-80 transition"
+                title="Edit profile, default map center & security"
+              >
+                <div className="w-7 h-7 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
+                  <User className="w-3.5 h-3.5" />
+                </div>
+                {!sidebarCollapsed && (
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-sky-950 truncate">
+                      {authUser.displayName}
+                    </div>
+                    <div className="text-[10px] text-sky-700 truncate">Profile &amp; Map Center</div>
+                  </div>
+                )}
+              </button>
+              {!sidebarCollapsed && (
                 <button
                   type="button"
                   onClick={handleAccountLogout}
-                  className="p-1 rounded-lg hover:bg-sky-100 text-sky-700 transition"
+                  className="p-1.5 rounded-lg hover:bg-sky-100 text-sky-700 transition shrink-0"
                   title="Sign out"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setAuthModalOpen(true)}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition"
-              >
-                <User className="w-3.5 h-3.5" />
-                <span>Sign In</span>
-              </button>
-            )}
-
+              )}
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              className={`md:hidden p-2 rounded-xl border transition ${
-                mobileMenuOpen
-                  ? 'bg-slate-900 border-slate-900 text-white'
-                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-              aria-label="Open full navigation menu"
+              onClick={() => setAuthModalOpen(true)}
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+              title="Sign In"
             >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              <User className="w-3.5 h-3.5 shrink-0" />
+              {!sidebarCollapsed && <span>Sign In</span>}
             </button>
-          </div>
+          )}
         </div>
-      </header>
+      </aside>
+
+      {/* Main Content Column (Right of Sidebar on Desktop, Full Width on Mobile) */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* iPhone & Android PWA Install Banner (hidden on full-page Map) */}
+        {activeTab !== 'map' && <InstallAppBanner />}
+
+        {/* Mobile-Only Compact Top Navbar (hidden on desktop where left sidebar lives, and hidden on mobile full-page Map) */}
+        <header
+          className={`${
+            activeTab === 'map' ? 'hidden' : 'md:hidden'
+          } sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80`}
+        >
+          <div className="px-3 h-14 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => selectTab('converter')}
+              className="flex items-center gap-2 text-left group shrink-0"
+            >
+              <img
+                src="/logo.jpg"
+                alt="My GeoCenter Logo"
+                className="w-8 h-8 rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10"
+              />
+              <div>
+                <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm">
+                  My GeoCenter
+                </div>
+                <div className="text-[10px] font-semibold text-sky-600 mt-0.5">
+                  {currentTabMeta.label}
+                </div>
+              </div>
+            </button>
+
+            {/* Credits Balance Pill + Account + Mobile Menu Button */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => openPricing()}
+                className={`px-2 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition ${
+                  account.balance <= 0.75
+                    ? 'bg-rose-50 border-rose-300 text-rose-700'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span className="font-mono">{account.balance.toFixed(2)}</span>
+              </button>
+
+              {authUser ? (
+                <button
+                  type="button"
+                  onClick={() => setProfileModal({ open: true, onboarding: false })}
+                  className="p-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-700"
+                  title="Edit profile"
+                >
+                  <User className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold flex items-center gap-1"
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                className={`p-2 rounded-xl border transition ${
+                  mobileMenuOpen
+                    ? 'bg-slate-900 border-slate-900 text-white'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+                aria-label="Open full navigation menu"
+              >
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
+            </div>
+          </div>
+        </header>
 
       {/* Hero Banner & New Features Showcase (on Converter Tab) */}
       {activeTab === 'converter' && (
@@ -889,6 +1344,7 @@ export default function App() {
           </div>
         </footer>
       )}
+      </div>
 
       {/* Legal Policy Modal (Privacy Policy, Terms & Conditions, Refund Terms) */}
       {legalTab && (
