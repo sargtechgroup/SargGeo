@@ -4788,14 +4788,20 @@ export function createApiApp() {
   }
 
   async function findUserDeliverySubscription(pool: NonNullable<ReturnType<typeof getPool>>, userId: number, org: string) {
-    // 1. Owned subscription or member subscription
+    // Match owned subscription, direct member seat, OR any profile linked under the same company/organization!
     const direct = await pool.query(
       `SELECT s.*
        FROM company_module_subscriptions s
+       JOIN users u_owner ON u_owner.id = s.owner_user_id
        LEFT JOIN company_module_members m ON m.subscription_id = s.id AND m.user_id = $1
        WHERE s.module_id = 'delivery' AND s.status IN ('active', 'trial')
-         AND (s.owner_user_id = $1 OR m.user_id = $1 OR ($2 <> '' AND LOWER(TRIM(s.company_name)) = LOWER($2)))
-       ORDER BY (s.owner_user_id = $1) DESC, s.created_at DESC
+         AND (
+           s.owner_user_id = $1
+           OR m.user_id = $1
+           OR ($2 <> '' AND LOWER(TRIM(s.company_name)) = LOWER($2))
+           OR ($2 <> '' AND LOWER(TRIM(COALESCE(u_owner.organization, ''))) = LOWER($2))
+         )
+       ORDER BY (s.owner_user_id = $1) DESC, (m.user_id = $1) DESC, s.created_at DESC
        LIMIT 1`,
       [userId, org.trim()]
     );

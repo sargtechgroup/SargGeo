@@ -1965,7 +1965,13 @@ export default function App() {
           user={authUser}
           isOnboarding={profileModal.onboarding}
           onClose={() => setProfileModal({ open: false, onboarding: false })}
-          onUpdated={(updated) => setAuthUser(updated)}
+          onUpdated={(updated) => {
+            setAuthUser(updated);
+            fetch('/api/v1/modules/delivery/overview')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => setDeliveryActive(Boolean(data?.subscription)))
+              .catch(() => {});
+          }}
           onOpenDelivery={() => selectTab(deliveryActive ? 'delivery_map' : 'delivery')}
         />
       )}
@@ -2075,9 +2081,26 @@ export default function App() {
                 )}
               </div>
 
+              {/* Quick Delivery App Switcher inside Mobile Sheet (when company/account has Delivery active) */}
+              {deliveryActive && (
+                <button
+                  type="button"
+                  onClick={() => selectTab(isDeliveryMode ? 'map' : 'delivery_map')}
+                  className="w-full p-3.5 rounded-2xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold text-sm flex items-center justify-between shadow-sm active:scale-[0.98] transition"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Truck className="w-5 h-5" />
+                    <span>{isDeliveryMode ? 'Switch Back to GIS App' : 'Open Delivery & Hotshot App'}</span>
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+
               {/* All Navigation Tools as Large 2-Column Touch Cards */}
               <div className="grid grid-cols-2 gap-2.5">
-                {allNavTabs.map((tab) => {
+                {allNavTabs
+                  .filter((tab) => deliveryActive || !DELIVERY_TABS.includes(tab.id))
+                  .map((tab) => {
                   const Icon = tab.icon;
                   const isActive = activeTab === tab.id;
                   return (
@@ -2187,11 +2210,70 @@ export default function App() {
         </div>
       )}
 
-      {/* Native-Style Mobile PWA Bottom Tab Bar with Raised Middle Menu Button */}
+      {/* Native-Style Mobile PWA Bottom Tab Bar (Switches to Delivery App Dock in Delivery Mode!) */}
       <nav
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.10)] pb-[env(safe-area-inset-bottom)]"
       >
+        {isDeliveryMode ? (
+          <div className="grid grid-cols-5 h-16 items-center">
+            <button
+              type="button"
+              onClick={() => selectTab('delivery_map')}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'delivery_map' ? 'text-sky-600' : 'text-slate-500'
+              }`}
+            >
+              <MapIcon className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Map</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectTab('delivery')}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'delivery' ? 'text-sky-600' : 'text-slate-500'
+              }`}
+            >
+              <Truck className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Board</span>
+            </button>
+
+            <div className="flex flex-col items-center justify-center -mt-6">
+              <button
+                type="button"
+                onClick={() => selectTab('delivery_form')}
+                aria-label="Create New Delivery"
+                className={`w-14 h-14 rounded-full shadow-xl ring-4 ring-white flex items-center justify-center transition active:scale-95 ${
+                  activeTab === 'delivery_form' ? 'bg-slate-900 text-white' : 'bg-sky-600 text-white'
+                }`}
+              >
+                <ClipboardPlus className="w-6 h-6" />
+              </button>
+              <span className="text-[10px] font-bold text-slate-700 mt-1 leading-none">New Job</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => selectTab('company_portal')}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'company_portal' ? 'text-sky-600' : 'text-slate-500'
+              }`}
+            >
+              <Building2 className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Portal</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectTab('map')}
+              className="relative h-full flex flex-col items-center justify-center gap-1 text-slate-600 active:text-slate-900 transition"
+            >
+              <Globe2 className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">GIS</span>
+            </button>
+          </div>
+        ) : (
         <div className="grid grid-cols-5 h-16 items-center">
           {/* Slot 1: Convert */}
           <button
@@ -2280,20 +2362,32 @@ export default function App() {
             <span className="text-[11px] font-semibold leading-none">LSD</span>
           </button>
 
-          {/* Slot 5: Connect */}
-          <button
-            type="button"
-            onClick={() => selectTab('connect')}
-            className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
-              activeTab === 'connect' && !mobileMenuOpen && !mapMenuOpen
-                ? 'text-sky-600'
-                : 'text-slate-500 active:text-slate-900'
-            }`}
-          >
-            <Users className="w-5 h-5" />
-            <span className="text-[11px] font-semibold leading-none">Connect</span>
-          </button>
+          {/* Slot 5: Delivery App (if company/account has Delivery active) OR Connect */}
+          {deliveryActive ? (
+            <button
+              type="button"
+              onClick={() => selectTab('delivery_map')}
+              className="relative h-full flex flex-col items-center justify-center gap-1 text-sky-600 active:text-sky-800 transition"
+            >
+              <Truck className="w-5 h-5" />
+              <span className="text-[11px] font-bold leading-none">Delivery</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => selectTab('connect')}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'connect' && !mobileMenuOpen && !mapMenuOpen
+                  ? 'text-sky-600'
+                  : 'text-slate-500 active:text-slate-900'
+              }`}
+            >
+              <Users className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Connect</span>
+            </button>
+          )}
         </div>
+        )}
       </nav>
 
       {/* Tracking Preview Lightbox */}
