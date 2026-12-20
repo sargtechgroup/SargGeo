@@ -1913,6 +1913,256 @@ export function createApiApp() {
     }
   });
 
+  // ==================== Native Reserves (First Nations) & Crown Land Search ====================
+
+  const NRCAN_RESERVES_URL =
+    'https://proxyinternet.nrcan-rncan.gc.ca/arcgis/rest/services/CLSS-SATC/CLSS_Administrative_Boundaries/MapServer/0/query';
+  const NRCAN_PARKS_URL =
+    'https://proxyinternet.nrcan-rncan.gc.ca/arcgis/rest/services/CLSS-SATC/CLSS_Administrative_Boundaries/MapServer/1/query';
+  const AB_CROWN_RES_URL =
+    'https://geospatial.alberta.ca/titan/rest/services/cadastre/crownland_reservation/MapServer/1/query';
+  const AB_PUBLIC_REC_URL =
+    'https://geospatial.alberta.ca/titan/rest/services/base/land_use_management_10tm_nad83_aep/MapServer/22/query';
+  const AB_PLUZ_URL =
+    'https://geospatial.alberta.ca/titan/rest/services/base/land_use_management_10tm_nad83_aep/MapServer/1/query';
+
+  // XYZ -> ArcGIS MapServer /export tile proxy for Alberta Crown Land & Public Land Use Zones (since WMS is disabled on geospatial.alberta.ca)
+  function tileToMercatorBbox(z: number, x: number, y: number): string {
+    const originShift = 20037508.342789244;
+    const res = (2 * originShift) / Math.pow(2, z);
+    const xmin = -originShift + x * res;
+    const xmax = -originShift + (x + 1) * res;
+    const ymax = originShift - y * res;
+    const ymin = originShift - (y + 1) * res;
+    return `${xmin},${ymin},${xmax},${ymax}`;
+  }
+
+  app.get('/api/v1/tiles/ab-crown/:z/:x/:y.png', async (req, res) => {
+    const z = Number(req.params.z);
+    const x = Number(req.params.x);
+    const y = Number(req.params.y);
+    if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      res.status(400).end();
+      return;
+    }
+    const bbox = tileToMercatorBbox(z, x, y);
+    const url =
+      `https://geospatial.alberta.ca/titan/rest/services/cadastre/crownland_reservation/MapServer/export` +
+      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:1&transparent=true&format=png32&f=image`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.status(204).end();
+        return;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(204).end();
+    }
+  });
+
+  app.get('/api/v1/tiles/ab-public-land/:z/:x/:y.png', async (req, res) => {
+    const z = Number(req.params.z);
+    const x = Number(req.params.x);
+    const y = Number(req.params.y);
+    if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      res.status(400).end();
+      return;
+    }
+    const bbox = tileToMercatorBbox(z, x, y);
+    const url =
+      `https://geospatial.alberta.ca/titan/rest/services/base/land_use_management_10tm_nad83_aep/MapServer/export` +
+      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:1,3,22&transparent=true&format=png32&f=image`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.status(204).end();
+        return;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(204).end();
+    }
+  });
+
+  app.get('/api/v1/tiles/ab-freehold/:z/:x/:y.png', async (req, res) => {
+    const z = Number(req.params.z);
+    const x = Number(req.params.x);
+    const y = Number(req.params.y);
+    if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      res.status(400).end();
+      return;
+    }
+    const bbox = tileToMercatorBbox(z, x, y);
+    const url =
+      `https://geospatial.alberta.ca/titan/rest/services/energy/non_crown_mineral_ownership/MapServer/export` +
+      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:0,1&transparent=true&format=png32&f=image`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.status(204).end();
+        return;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(204).end();
+    }
+  });
+
+  app.get('/api/v1/land/search', async (req, res) => {
+    try {
+      const lsdQuery = String(req.query.lsd || '').trim();
+      let lat = Number(req.query.lat);
+      let lng = Number(req.query.lng);
+      let anchorLabel = '';
+
+      if (lsdQuery) {
+        const parsed = parseLsdString(lsdQuery);
+        if (parsed) {
+          const c = lsdToGps(parsed).center;
+          lat = c.lat;
+          lng = c.lng;
+          anchorLabel = parsed.normalized;
+        }
+      }
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        res.status(400).json({ error: 'Provide valid lat/lng coordinates or an LSD.' });
+        return;
+      }
+
+      const radiusKm = Math.min(50, Math.max(2, Number(req.query.radiusKm || 15)));
+      const includeReserves = req.query.includeReserves !== 'false';
+      const includeCrown = req.query.includeCrown !== 'false';
+
+      const dLat = radiusKm / 111.32;
+      const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
+      const envelope = `${lng - dLng},${lat - dLat},${lng + dLng},${lat + dLat}`;
+
+      const fetchArcGis = async (url: string): Promise<unknown[]> => {
+        const qs = new URLSearchParams({
+          where: '1=1',
+          geometry: envelope,
+          geometryType: 'esriGeometryEnvelope',
+          inSR: '4326',
+          spatialRel: 'esriSpatialRelIntersects',
+          outFields: '*',
+          outSR: '4326',
+          resultRecordCount: '150',
+          f: 'geojson',
+        });
+        try {
+          const r = await fetch(`${url}?${qs.toString()}`);
+          if (!r.ok) return [];
+          const j = (await r.json()) as { features?: unknown[] };
+          return Array.isArray(j.features) ? j.features : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const isAlberta = lat >= 48.9 && lat <= 60.2 && lng >= -120.2 && lng <= -109.9;
+
+      const [reservesRaw, parksRaw, abCrownRaw, abRecRaw, abPluzRaw] = await Promise.all([
+        includeReserves ? fetchArcGis(NRCAN_RESERVES_URL) : Promise.resolve([]),
+        includeCrown ? fetchArcGis(NRCAN_PARKS_URL) : Promise.resolve([]),
+        includeCrown && isAlberta ? fetchArcGis(AB_CROWN_RES_URL) : Promise.resolve([]),
+        includeCrown && isAlberta ? fetchArcGis(AB_PUBLIC_REC_URL) : Promise.resolve([]),
+        includeCrown && isAlberta ? fetchArcGis(AB_PLUZ_URL) : Promise.resolve([]),
+      ]);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const reserves = (reservesRaw as any[]).map((f) => {
+        const p = f.properties || {};
+        return {
+          ...f,
+          properties: {
+            Name: String(p.NAME1 || p.ENGLISH_NAME || p.ALNAME || p.ADMIN_AREA_NAME || 'First Nations Reserve').trim(),
+            Land_Type: String(p.ALTYPE || p.LAND_TYPE || 'Indigenous / Reserve Land').trim(),
+            Province: String(p.JURISDICTION || p.PROVINCE || 'Canada').trim(),
+            Source: 'NRCan CLSS Official',
+          },
+        };
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const crownLand = [
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(abCrownRaw as any[]).map((f) => {
+          const p = f.properties || {};
+          return {
+            ...f,
+            properties: {
+              Name: String(p.DISP_NUM || p.RES_NUM || p.PURPOSE || p.NAME || 'Alberta Crown Land').trim(),
+              Land_Type: String(p.RES_TYPE || p.DISP_TYPE || 'Crown Land Reservation').trim(),
+              Status: String(p.STATUS || p.DISP_STAT || 'Crown').trim(),
+              Source: 'Alberta Crown Land Official',
+            },
+          };
+        }),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(abRecRaw as any[]).map((f) => {
+          const p = f.properties || {};
+          return {
+            ...f,
+            properties: {
+              Name: String(p.NAME || p.REC_AREA_NAME || 'Public Land Recreation Area').trim(),
+              Land_Type: 'Public / Crown Land Rec Area',
+              Status: 'Public Land',
+              Source: 'Alberta Public Lands',
+            },
+          };
+        }),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(abPluzRaw as any[]).map((f) => {
+          const p = f.properties || {};
+          return {
+            ...f,
+            properties: {
+              Name: String(p.NAME || p.PLUZ_NAME || 'Public Land Use Zone').trim(),
+              Land_Type: 'Alberta Public Land Use Zone (PLUZ)',
+              Status: 'Public Crown Land',
+              Source: 'Alberta Public Lands',
+            },
+          };
+        }),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(parksRaw as any[]).map((f) => {
+          const p = f.properties || {};
+          return {
+            ...f,
+            properties: {
+              Name: String(p.NAME1 || p.ENGLISH_NAME || 'National Park / Crown').trim(),
+              Land_Type: 'National Park / Federal Crown',
+              Status: 'Protected Crown',
+              Source: 'NRCan CLSS Official',
+            },
+          };
+        }),
+      ];
+
+      res.json({
+        anchor: { label: anchorLabel || `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, radiusKm },
+        reservesCount: reserves.length,
+        crownCount: crownLand.length,
+        reserves: { type: 'FeatureCollection', features: reserves },
+        crownLand: { type: 'FeatureCollection', features: crownLand },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Land & Reserve lookup failed.',
+      });
+    }
+  });
+
   // ==================== Pipeline / Line Elevation Profile (Open-Meteo DEM) ====================
 
   app.post('/api/v1/elevation/profile', async (req, res) => {

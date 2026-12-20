@@ -113,6 +113,12 @@ const BASEMAPS = {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
     attr: 'Tiles &copy; Esri',
   },
+  elevation: {
+    label: 'Elevation / 3D Terrain',
+    desc: 'Esri World Hillshade relief map',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}',
+    attr: 'Tiles &copy; Esri World Hillshade',
+  },
   hot: {
     label: 'OSM Humanitarian',
     desc: 'High-contrast humanitarian style',
@@ -126,6 +132,91 @@ type DrawTool = 'none' | 'point' | 'line' | 'polygon';
 
 const LAYER_COLORS = ['#0284c7', '#0d9488', '#7c3aed', '#ea580c', '#db2777'];
 const PROJECT_LIBRARY_KEY = 'my_geocenter_saved_projects_v2';
+const SAVED_LOCATIONS_KEY = 'my_geocenter_saved_locations_v1';
+
+function getNasaSnowDate(): string {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+function getQuickMapOverlays(): MapOverlayLayer[] {
+  const snowDate = getNasaSnowDate();
+  return [
+    {
+      id: 'preset-elevation-relief',
+      name: 'Elevation Relief (3D Hillshade)',
+      kind: 'xyz',
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}',
+      opacity: 0.45,
+      visible: true,
+    },
+    {
+      id: 'preset-nasa-snow',
+      name: `Live Snow Cover (NASA ${snowDate})`,
+      kind: 'xyz',
+      url: `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/MODIS_Terra_NDSI_Snow_Cover/default/${snowDate}/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png`,
+      opacity: 0.65,
+      visible: true,
+    },
+    {
+      id: 'preset-native-reserves',
+      name: 'Native Reserves & Parks (Canada NRCan)',
+      kind: 'wms',
+      url: 'https://proxyinternet.nrcan-rncan.gc.ca/arcgis/services/CLSS-SATC/CLSS_Administrative_Boundaries/MapServer/WMSServer',
+      wmsLayers: '0,1',
+      opacity: 0.6,
+      visible: true,
+    },
+    {
+      id: 'preset-ab-crown',
+      name: 'Alberta Crown Land (Active)',
+      kind: 'xyz',
+      url: '/api/v1/tiles/ab-crown/{z}/{x}/{y}.png',
+      opacity: 0.65,
+      visible: true,
+    },
+    {
+      id: 'preset-ab-public-land',
+      name: 'Alberta Public Land (PLUZ & Rec)',
+      kind: 'xyz',
+      url: '/api/v1/tiles/ab-public-land/{z}/{x}/{y}.png',
+      opacity: 0.55,
+      visible: true,
+    },
+    {
+      id: 'preset-ab-freehold',
+      name: 'Alberta Freehold / Non-Crown Land',
+      kind: 'xyz',
+      url: '/api/v1/tiles/ab-freehold/{z}/{x}/{y}.png',
+      opacity: 0.55,
+      visible: true,
+    },
+    {
+      id: 'preset-us-blm',
+      name: 'US Public & Tribal Land (BLM SMA)',
+      kind: 'xyz',
+      url: 'https://gis.blm.gov/arcgis/rest/services/lands/BLM_Natl_SMA_Cached_with_PriUnk/MapServer/tile/{z}/{y}/{x}',
+      opacity: 0.5,
+      visible: true,
+    },
+  ];
+}
+
+interface SavedLsdLocation {
+  id: string;
+  normalized: string;
+  lsd?: number;
+  quarter: string;
+  section: number;
+  township: number;
+  range: number;
+  meridian: string;
+  lat: number;
+  lng: number;
+  source: string;
+  lsdResult: LsdResult;
+  savedAt: string;
+}
 
 // Geodesic Haversine distance in meters
 function haversineMeters(a: L.LatLng, b: L.LatLng): number {
@@ -311,7 +402,7 @@ export function MapViewer({
   externalElevationFocus = null,
   onExternalElevationFocused,
 }: MapViewerProps) {
-  const { spendCredits } = useCredits();
+  const { account, spendCredits, openPricing } = useCredits();
   const containerRef = useRef<HTMLDivElement>(null);
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -388,9 +479,108 @@ export function MapViewer({
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
 
-  // Floating LSD / GPS Quick-Bar state
+  // Floating LSD / GPS Quick-Bar & Saved Locations state
   const [lsdInput, setLsdInput] = useState('');
   const [activeLsd, setActiveLsd] = useState<LsdResult | null>(null);
+  const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
+  const [savedLocations, setSavedLocations] = useState<SavedLsdLocation[]>(() => {
+    try {
+      const raw = localStorage.getItem(SAVED_LOCATIONS_KEY);
+      return raw ? (JSON.parse(raw) as SavedLsdLocation[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const recordSavedLocation = (res: LsdResult, clickLat?: number, clickLng?: number) => {
+    const loc: SavedLsdLocation = {
+      id: `loc-${res.parsed.normalized}`,
+      normalized: res.parsed.normalized,
+      lsd: res.parsed.lsd,
+      quarter: res.quarterCode,
+      section: res.parsed.section,
+      township: res.parsed.township,
+      range: res.parsed.range,
+      meridian: `${res.parsed.direction}${res.parsed.meridian}`,
+      lat: clickLat ?? res.center.lat,
+      lng: clickLng ?? res.center.lng,
+      source: res.source || 'DLS / ATS',
+      lsdResult: res,
+      savedAt: new Date().toISOString(),
+    };
+    setSavedLocations((prev) => {
+      const next = [loc, ...prev.filter((x) => x.id !== loc.id)].slice(0, 50);
+      try {
+        localStorage.setItem(SAVED_LOCATIONS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+    setSelectedLocationId(loc.id);
+  };
+
+  const handleSaveLocationToLayer = (loc: SavedLsdLocation) => {
+    const res = loc.lsdResult;
+    const box = res.lsdBox ?? res.quarterBox ?? res.sectionBox;
+    const exactGeom =
+      res.lsdGeometry ??
+      (res.parsed.quarter ? res.quarterGeometry : res.sectionGeometry) ??
+      { type: 'Polygon', coordinates: boxToPolygonCoords(box) };
+    const fc = {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          geometry: exactGeom,
+          properties: {
+            Name: loc.normalized,
+            LSD: loc.normalized,
+            Quarter: loc.quarter,
+            Section: loc.section,
+            Township: loc.township,
+            Range: loc.range,
+            Meridian: loc.meridian,
+            Longitude: Number(loc.lng.toFixed(6)),
+            Latitude: Number(loc.lat.toFixed(6)),
+          },
+        },
+      ],
+    };
+    const lsdDataset: ParsedDataset = {
+      id: `lsd-layer-${Date.now()}`,
+      name: loc.normalized,
+      sourceFormat: loc.source || 'DLS / ATS LSD',
+      dataType: 'vector',
+      detectedCrs: 'EPSG:4326',
+      geojson: fc,
+      featureCount: 1,
+      geometryTypes: ['Polygon'],
+      columns: ['Name', 'LSD', 'Quarter', 'Section', 'Township', 'Range', 'Meridian', 'Longitude', 'Latitude'],
+      bbox: computeBbox(fc),
+      warnings: [],
+    };
+    setDatasets((prev) => [...prev, lsdDataset]);
+    setSelectedTableId(lsdDataset.id);
+    notify(`Saved "${loc.normalized}" to Active Layers.`);
+  };
+
+  const handleDeleteSavedLocation = (locId: string) => {
+    setSavedLocations((prev) => {
+      const next = prev.filter((x) => x.id !== locId);
+      try {
+        localStorage.setItem(SAVED_LOCATIONS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    if (selectedLocationId === locId) {
+      setSelectedLocationId(null);
+      setActiveLsd(null);
+    }
+    notify('Deleted saved location.');
+  };
 
   // Filter-only Wells & Pipelines drawer state
   const [energyOpen, setEnergyOpen] = useState(false);
@@ -420,6 +610,85 @@ export function MapViewer({
   const [shipsBusy, setShipsBusy] = useState(false);
   const [shipsAutoRefresh, setShipsAutoRefresh] = useState(false);
   const [shipsLastUpdated, setShipsLastUpdated] = useState<string | null>(null);
+  const [landBusy, setLandBusy] = useState(false);
+
+  const quickOverlays = useMemo(() => getQuickMapOverlays(), []);
+
+  const handleToggleQuickOverlay = (preset: MapOverlayLayer) => {
+    const exists = overlays.some((o) => o.id === preset.id);
+    if (exists) {
+      setOverlays((prev) => prev.filter((o) => o.id !== preset.id));
+      notify(`Hidden overlay "${preset.name}".`);
+    } else {
+      setOverlays((prev) => [...prev, preset]);
+      notify(`Enabled "${preset.name}" overlay.`);
+    }
+  };
+
+  const handleLoadLandPolygonsAroundCenter = async () => {
+    if (!mapRef.current) return;
+    const c = mapRef.current.getCenter();
+    setLandBusy(true);
+    try {
+      const resp = await fetch(
+        `/api/v1/land/search?lat=${c.lat.toFixed(5)}&lng=${c.lng.toFixed(5)}&radiusKm=20`
+      );
+      const data = await resp.json();
+      if (!resp.ok) {
+        notify(data.error || 'Could not load Reserves / Crown Land.');
+        return;
+      }
+      const added: ParsedDataset[] = [];
+      const newStyles: Record<string, LayerStyle> = {};
+      if (data.reserves?.features?.length > 0) {
+        const id = `land-reserves-${Date.now()}`;
+        added.push({
+          id,
+          name: `Native Reserves (${data.reservesCount})`,
+          sourceFormat: 'NRCan Native Reserves',
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.reserves,
+          featureCount: data.reserves.features.length,
+          geometryTypes: ['Polygon'],
+          columns: ['Name', 'Land_Type', 'Province', 'Source'],
+          bbox: computeBbox(data.reserves),
+          warnings: [],
+        });
+        newStyles[id] = { color: '#d97706', weight: 2.5, pointIcon: 'pin' };
+      }
+      if (data.crownLand?.features?.length > 0) {
+        const id = `land-crown-${Date.now() + 1}`;
+        added.push({
+          id,
+          name: `Crown & Public Land (${data.crownCount})`,
+          sourceFormat: 'Crown Land',
+          dataType: 'vector',
+          detectedCrs: 'EPSG:4326',
+          geojson: data.crownLand,
+          featureCount: data.crownLand.features.length,
+          geometryTypes: ['Polygon'],
+          columns: ['Name', 'Land_Type', 'Status', 'Source'],
+          bbox: computeBbox(data.crownLand),
+          warnings: [],
+        });
+        newStyles[id] = { color: '#16a34a', weight: 2, pointIcon: 'pin' };
+      }
+      if (added.length === 0) {
+        notify('No Native Reserves or Crown Land polygons found within 20 km of map center.');
+      } else {
+        skipNextAutoFitRef.current = true;
+        setDatasets((prev) => [...prev, ...added]);
+        setLayerStyles((prev) => ({ ...prev, ...newStyles }));
+        notify(`Loaded ${data.reservesCount} Native Reserves & ${data.crownCount} Crown Land polygons.`);
+        setOpenMenu('none');
+      }
+    } catch {
+      notify('Failed to query Reserves & Crown Land.');
+    } finally {
+      setLandBusy(false);
+    }
+  };
 
   // Selected Well / Pipeline / Feature inspector card
   const [selectedFeature, setSelectedFeature] = useState<{
@@ -563,7 +832,7 @@ export function MapViewer({
     // Right-click anywhere on map to inspect exact official ATS / DLS LSD + GPS coordinates!
     map.on('contextmenu', async (e: L.LeafletMouseEvent) => {
       const { lat, lng } = e.latlng;
-      const popup = L.popup()
+      const popup = L.popup({ offset: [0, -16] })
         .setLatLng(e.latlng)
         .setContent(
           `<div style="font-size:12px;min-width:190px">
@@ -586,7 +855,10 @@ export function MapViewer({
           <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#0f172a">GPS: ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
         </div>`
       );
-      if (rev) setActiveLsd(rev);
+      if (rev) {
+        setActiveLsd(rev);
+        recordSavedLocation(rev, lat, lng);
+      }
     });
 
     const ro = new ResizeObserver(() => map.invalidateSize());
@@ -772,39 +1044,13 @@ export function MapViewer({
     } = activeLsd;
 
     const isDarkMap = basemap === 'satellite';
-    const secColor = isDarkMap ? '#ffffff' : '#334155';
-    const qColor = isDarkMap ? '#f8fafc' : '#0369a1';
     const lsdColor = isDarkMap ? '#38bdf8' : '#0284c7';
 
-    // 1. Section outline (SEC X · TWP Y)
-    const secGeom = sectionGeometry ?? { type: 'Polygon', coordinates: boxToPolygonCoords(sb) };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const secLayer = L.geoJSON(secGeom as any, {
-      style: { color: secColor, weight: 2, dashArray: '6, 4', fillColor: secColor, fillOpacity: isDarkMap ? 0.12 : 0.05 },
-    }).addTo(lg);
-    secLayer.bindTooltip(`SEC ${parsed.section} · TWP ${parsed.township}`, {
-      permanent: true,
-      direction: 'bottom',
-      className: 'text-[11px] font-bold',
-    });
-
-    // 2. Quarter section polygon (NE/NW/SE/SW)
-    const qGeom = quarterGeometry ?? (qb ? { type: 'Polygon', coordinates: boxToPolygonCoords(qb) } : null);
-    if (qGeom) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      L.geoJSON(qGeom as any, {
-        style: { color: qColor, weight: 2, fillColor: qColor, fillOpacity: isDarkMap ? 0.16 : 0.08 },
-      })
-        .bindTooltip(quarterCode, {
-          permanent: true,
-          direction: 'center',
-          className: 'text-[11px] font-extrabold',
-        })
-        .addTo(lg);
-    }
-
-    // 3. Highlighted LSD polygon
+    // Render ONLY the exact target blue polygon (LSD when available, otherwise Quarter or Section) — no white outer outline
     const lGeom = lsdGeometry ?? (lb ? { type: 'Polygon', coordinates: boxToPolygonCoords(lb) } : null);
+    const qGeom = quarterGeometry ?? (qb ? { type: 'Polygon', coordinates: boxToPolygonCoords(qb) } : null);
+    const secGeom = sectionGeometry ?? { type: 'Polygon', coordinates: boxToPolygonCoords(sb) };
+
     if (lGeom) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       L.geoJSON(lGeom as any, {
@@ -812,7 +1058,32 @@ export function MapViewer({
       })
         .bindTooltip(`LSD ${parsed.lsd} · ${parsed.normalized}`, {
           permanent: true,
-          direction: 'center',
+          direction: 'bottom',
+          offset: [0, 8],
+          className: 'text-[11px] font-extrabold',
+        })
+        .addTo(lg);
+    } else if (qGeom && parsed.quarter) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      L.geoJSON(qGeom as any, {
+        style: { color: lsdColor, weight: 2.5, fillColor: '#38bdf8', fillOpacity: 0.24 },
+      })
+        .bindTooltip(`${quarterCode} · ${parsed.normalized}`, {
+          permanent: true,
+          direction: 'bottom',
+          offset: [0, 8],
+          className: 'text-[11px] font-extrabold',
+        })
+        .addTo(lg);
+    } else {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      L.geoJSON(secGeom as any, {
+        style: { color: lsdColor, weight: 2.5, fillColor: '#38bdf8', fillOpacity: 0.2 },
+      })
+        .bindTooltip(`SEC ${parsed.section} · TWP ${parsed.township}`, {
+          permanent: true,
+          direction: 'bottom',
+          offset: [0, 8],
           className: 'text-[11px] font-extrabold',
         })
         .addTo(lg);
@@ -844,57 +1115,16 @@ export function MapViewer({
     }
 
     setActiveLsd(res);
-    const sb = res.sectionBox;
+    recordSavedLocation(res);
+    const focusBox = res.lsdBox ?? res.quarterBox ?? res.sectionBox;
     mapRef.current.fitBounds(
       [
-        [sb.south, sb.west],
-        [sb.north, sb.east],
+        [focusBox.south, focusBox.west],
+        [focusBox.north, focusBox.east],
       ],
       { padding: [60, 60], maxZoom: 16 }
     );
-
-    // Also add the exact LSD polygon as an active layer so the user can style/export it!
-    const box = res.lsdBox ?? res.quarterBox ?? res.sectionBox;
-    const exactGeom =
-      res.lsdGeometry ??
-      (res.parsed.quarter ? res.quarterGeometry : res.sectionGeometry) ??
-      { type: 'Polygon', coordinates: boxToPolygonCoords(box) };
-    const fc = {
-      type: 'FeatureCollection' as const,
-      features: [
-        {
-          type: 'Feature' as const,
-          geometry: exactGeom,
-          properties: {
-            name: res.parsed.normalized,
-            lsd: res.parsed.lsd ?? '',
-            quarter: res.quarterCode,
-            section: res.parsed.section,
-            township: res.parsed.township,
-            range: res.parsed.range,
-            meridian: `${res.parsed.direction}${res.parsed.meridian}`,
-            longitude: Number(res.center.lng.toFixed(6)),
-            latitude: Number(res.center.lat.toFixed(6)),
-          },
-        },
-      ],
-    };
-    const lsdDataset: ParsedDataset = {
-      id: `lsd-layer-${Date.now()}`,
-      name: res.parsed.normalized,
-      sourceFormat: res.source || 'DLS / ATS LSD',
-      dataType: 'vector',
-      detectedCrs: 'EPSG:4326',
-      geojson: fc,
-      featureCount: 1,
-      geometryTypes: ['Polygon'],
-      columns: ['name', 'lsd', 'quarter', 'section', 'township', 'range', 'meridian', 'longitude', 'latitude'],
-      bbox: computeBbox(fc),
-      warnings: [],
-    };
-    setDatasets((prev) => [...prev, lsdDataset]);
-    setSelectedTableId(lsdDataset.id);
-    notify(`Located ${res.parsed.normalized} (${res.source || 'DLS'})`);
+    notify(`Saved "${res.parsed.normalized}" to Saved Locations (${res.source || 'DLS'}).`);
   };
 
   const handleLoadEnergyAround = async (e: React.FormEvent) => {
@@ -929,11 +1159,11 @@ export function MapViewer({
       params.set('lng', c.lng.toFixed(6));
     }
 
-    const ok = await spendCredits(
-      ENERGY_SEARCH_COST,
-      `Wells & Pipelines (${energyRadiusKm} km around ${raw || 'map center'})`
-    );
-    if (!ok) return;
+    // Pre-check balance without charging until results are actually found
+    if (account.balance < ENERGY_SEARCH_COST) {
+      openPricing();
+      return;
+    }
 
     setEnergyBusy(true);
     try {
@@ -988,8 +1218,13 @@ export function MapViewer({
       }
 
       if (added.length === 0) {
-        notify(`No wells or pipelines matched your filter within ${energyRadiusKm} km of ${label}.`);
+        notify(`No wells or pipelines found within ${energyRadiusKm} km of ${label} — 0 credits charged.`);
       } else {
+        const charged = await spendCredits(
+          ENERGY_SEARCH_COST,
+          `Wells & Pipelines (${energyRadiusKm} km around ${raw || 'map center'})`
+        );
+        if (!charged) return;
         setDatasets((prev) => [...prev, ...added]);
         setLayerStyles((prev) => ({ ...prev, ...newStyles }));
         setSelectedTableId(added[0].id);
@@ -1924,7 +2159,7 @@ export function MapViewer({
       />
 
       {/* Professional GIS Map Toolbar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0 z-30">
+      <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0 relative z-[600]">
         <div className="flex flex-wrap items-center gap-1.5">
           {/* New */}
           <button
@@ -2163,7 +2398,10 @@ export function MapViewer({
               Map Type
             </button>
             {openMenu === 'basemap' && (
-              <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl border border-slate-200 shadow-xl p-1.5 z-50 space-y-0.5">
+              <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl border border-slate-200 shadow-xl p-2 z-50 space-y-1 max-h-[75vh] overflow-y-auto">
+                <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Base Map Type
+                </div>
                 {(Object.keys(BASEMAPS) as BasemapKey[]).map((key) => (
                   <button
                     key={key}
@@ -2172,7 +2410,7 @@ export function MapViewer({
                       setBasemap(key);
                       setOpenMenu('none');
                     }}
-                    className={`w-full px-3 py-2 rounded-lg text-left transition flex items-center justify-between ${
+                    className={`w-full px-3 py-1.5 rounded-lg text-left transition flex items-center justify-between ${
                       basemap === key
                         ? 'bg-sky-50 text-sky-800'
                         : 'hover:bg-slate-50 text-slate-700'
@@ -2180,11 +2418,44 @@ export function MapViewer({
                   >
                     <div>
                       <div className="text-xs font-semibold">{BASEMAPS[key].label}</div>
-                      <div className="text-[11px] text-slate-500">{BASEMAPS[key].desc}</div>
+                      <div className="text-[10px] text-slate-500">{BASEMAPS[key].desc}</div>
                     </div>
                     {basemap === key && <Check className="w-4 h-4 text-sky-600 shrink-0" />}
                   </button>
                 ))}
+
+                <div className="border-t border-slate-100 my-1 pt-1.5 px-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Live Map Overlays (Free)
+                </div>
+                {quickOverlays.map((ov) => {
+                  const active = overlays.some((o) => o.id === ov.id);
+                  return (
+                    <label
+                      key={ov.id}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition ${
+                        active ? 'bg-teal-50 text-teal-900 font-semibold' : 'hover:bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      <span className="truncate">{ov.name}</span>
+                      <input
+                        type="checkbox"
+                        checked={active}
+                        onChange={() => handleToggleQuickOverlay(ov)}
+                        className="rounded border-slate-300 text-teal-600 shrink-0"
+                      />
+                    </label>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={landBusy}
+                  onClick={handleLoadLandPolygonsAroundCenter}
+                  className="w-full mt-1 py-1.5 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[11px] font-semibold transition disabled:opacity-50"
+                >
+                  {landBusy
+                    ? 'Loading Reserves & Crown Land...'
+                    : 'Load Clickable Reserves & Crown Land (20 km · Free)'}
+                </button>
               </div>
             )}
           </div>
@@ -2942,6 +3213,127 @@ export function MapViewer({
               </span>
             )}
           </form>
+
+          {/* Saved Locations (LSD & GPS) Menu */}
+          <div className="space-y-2 border-b border-slate-200 pb-3">
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                <MapPin className="w-3.5 h-3.5 text-sky-600" />
+                Saved Locations ({savedLocations.length})
+              </div>
+              {savedLocations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSavedLocations([]);
+                    setSelectedLocationId(null);
+                    setActiveLsd(null);
+                    try {
+                      localStorage.removeItem(SAVED_LOCATIONS_KEY);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="text-[10px] font-semibold text-slate-400 hover:text-rose-600"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+
+            {savedLocations.length === 0 ? (
+              <p className="text-[11px] text-slate-400 bg-white rounded-xl border border-dashed border-slate-200 p-2.5">
+                Right-click anywhere on the map or search an LSD above to save locations here.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                {savedLocations.map((loc) => {
+                  const isSel = selectedLocationId === loc.id;
+                  return (
+                    <div
+                      key={loc.id}
+                      onClick={() => {
+                        setSelectedLocationId(loc.id);
+                        setActiveLsd(loc.lsdResult);
+                        const box =
+                          loc.lsdResult.lsdBox ??
+                          loc.lsdResult.quarterBox ??
+                          loc.lsdResult.sectionBox;
+                        if (mapRef.current && box) {
+                          mapRef.current.fitBounds(
+                            [
+                              [box.south, box.west],
+                              [box.north, box.east],
+                            ],
+                            { padding: [60, 60], maxZoom: 16 }
+                          );
+                        }
+                      }}
+                      className={`rounded-xl border p-2.5 cursor-pointer transition space-y-1.5 ${
+                        isSel
+                          ? 'bg-sky-50 border-sky-400 shadow-2xs'
+                          : 'bg-white border-slate-200 hover:border-sky-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono font-bold text-xs text-sky-800 truncate">
+                          {loc.normalized}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                          {loc.quarter} · Sec {loc.section}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
+                      </div>
+                      {isSel && (
+                        <div className="space-y-1.5 pt-1 border-t border-sky-200/80">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSaveLocationToLayer(loc);
+                              }}
+                              className="flex-1 py-1 px-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1"
+                            >
+                              <Plus className="w-3 h-3" />
+                              Save to Layer
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteSavedLocation(loc.id);
+                              }}
+                              className="py-1 px-2 rounded-lg bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 text-[11px] font-semibold flex items-center gap-1"
+                              title="Delete saved location"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
+                          <a
+                            href={
+                              loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6')
+                                ? 'https://alta.registries.gov.ab.ca/spinii/logon.aspx'
+                                : 'https://apps.isc.ca/LAND2/Login'
+                            }
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="block text-center py-1 px-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[10px] font-semibold"
+                          >
+                            Check Private Land Title ({loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6') ? 'Alberta SPIN2' : 'SK ISC'}) ↗
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           <div className="space-y-2.5 flex-1">
             <div className="flex items-center justify-between gap-1">
