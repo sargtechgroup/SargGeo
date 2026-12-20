@@ -20,7 +20,7 @@ import {
 import { parseUploadedFiles, type ParsedDataset } from '../engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from '../data/sampleDatasets.ts';
 import { wktToGeometry } from '../engine/wkt.ts';
-import { estimateSurveyToolCost } from '../engine/credits.ts';
+import { LSD_MAP_LOOKUP_COST } from '../engine/credits.ts';
 import { useCredits } from '../context/CreditsContext.tsx';
 import {
   COLOR_SWATCHES,
@@ -167,14 +167,22 @@ export function AddDataModal({
     setIncludeLsd(false);
   };
 
+  const countLsdFeatures = (list: ParsedDataset[]) =>
+    list.reduce(
+      (sum, d) =>
+        sum +
+        (d.geojson?.features?.filter((f) => Boolean(f.properties?.LSD)).length || 0),
+      0
+    );
+
   const handleConfirmImportWizard = async () => {
     if (!pendingImport) return;
-    const totalFeatures = pendingImport.reduce((sum, d) => sum + (d.featureCount || 0), 0);
-    const lsdCost = estimateSurveyToolCost(Math.max(1, totalFeatures));
+    const lsdCount = countLsdFeatures(pendingImport);
+    const lsdCost = Number((lsdCount * LSD_MAP_LOOKUP_COST).toFixed(2));
     if (includeLsd) {
       const ok = await spendCredits(
         lsdCost,
-        `Map Import Auto-LSD (${pendingImport.map((d) => d.name).join(', ')} · ${totalFeatures} features)`
+        `Map Import Auto-LSD (${pendingImport.map((d) => d.name).join(', ')} · ${lsdCount} × ${LSD_MAP_LOOKUP_COST.toFixed(2)} cr)`
       );
       if (!ok) return;
       onAddDatasets(pendingImport, style);
@@ -317,7 +325,8 @@ export function AddDataModal({
 
   if (pendingImport) {
     const totalFeatures = pendingImport.reduce((sum, d) => sum + (d.featureCount || 0), 0);
-    const lsdCost = estimateSurveyToolCost(Math.max(1, totalFeatures));
+    const lsdCount = countLsdFeatures(pendingImport);
+    const lsdCost = Number((lsdCount * LSD_MAP_LOOKUP_COST).toFixed(2));
     const firstDs = pendingImport[0];
     const previewCols = (firstDs?.columns || []).filter((c) => !AUTO_LSD_KEYS.has(c)).slice(0, 5);
     const previewRows = (firstDs?.geojson?.features || []).slice(0, 5);
@@ -396,7 +405,7 @@ export function AddDataModal({
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-600 leading-relaxed">
-                    Automatically calculate &amp; attach exact Canadian ATS/DLS <strong>LSD</strong> to all {totalFeatures} features for popups, Workbench &amp; exports.
+                    Automatically calculate &amp; attach exact Canadian ATS/DLS <strong>LSD</strong> to all {lsdCount} {lsdCount === 1 ? 'feature' : 'features'} ({lsdCount} × {LSD_MAP_LOOKUP_COST.toFixed(2)} cr = <strong>{lsdCost.toFixed(2)} cr</strong>).
                   </p>
                 </button>
               </div>
@@ -432,7 +441,9 @@ export function AddDataModal({
                           ))}
                           <td className="px-2.5 py-1.5 font-mono">
                             {includeLsd ? (
-                              <span className="text-amber-800 font-bold">Included ({lsdCost.toFixed(2)} cr)</span>
+                              <span className="text-amber-800 font-bold">
+                                Included ({LSD_MAP_LOOKUP_COST.toFixed(2)} cr)
+                              </span>
                             ) : (
                               <span className="text-slate-400 italic">Excluded</span>
                             )}
