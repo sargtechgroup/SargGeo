@@ -25,6 +25,7 @@ import {
   Users,
   Menu,
   X,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -82,6 +83,7 @@ export default function App() {
   const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const [cookieSettingsOpen, setCookieSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mapMenuOpen, setMapMenuOpen] = useState(false);
   const [profileModal, setProfileModal] = useState<{ open: boolean; onboarding: boolean }>({
     open: false,
     onboarding: false,
@@ -97,6 +99,7 @@ export default function App() {
   const selectTab = (id: TabId) => {
     setActiveTab(id);
     setMobileMenuOpen(false);
+    setMapMenuOpen(false);
   };
 
   // Sync user's UUID into the browser URL (/u/<uuid>) whenever signed in
@@ -154,11 +157,15 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col topo-bg">
-      {/* iPhone & Android PWA Install Banner */}
-      <InstallAppBanner />
+      {/* iPhone & Android PWA Install Banner (hidden on full-page Map) */}
+      {activeTab !== 'map' && <InstallAppBanner />}
 
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+      {/* Top Navbar (hidden on mobile when on full-page Map so the map fills the entire screen) */}
+      <header
+        className={`${
+          activeTab === 'map' ? 'hidden md:block' : ''
+        } sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80`}
+      >
         <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2">
           <button
             type="button"
@@ -473,6 +480,12 @@ export default function App() {
             onExternalProjectOpened={() => setPendingProject(null)}
             externalElevationFocus={pendingElevationFocus}
             onExternalElevationFocused={() => setPendingElevationFocus(null)}
+            externalMenuOpen={mapMenuOpen}
+            onExternalMenuOpenChange={setMapMenuOpen}
+            onOpenAppMenu={() => {
+              setMapMenuOpen(false);
+              setMobileMenuOpen(true);
+            }}
           />
         )}
         {activeTab === 'lsd' && (
@@ -850,69 +863,112 @@ export default function App() {
         </div>
       )}
 
-      {/* Native-Style Mobile PWA Bottom Tab Bar */}
+      {/* Native-Style Mobile PWA Bottom Tab Bar with Raised Middle Menu Button */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.08)] pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.10)] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-5 h-16">
-          {(
-            [
-              { id: 'converter' as TabId, label: 'Convert', icon: ArrowLeftRight },
-              { id: 'map' as TabId, label: 'Map', icon: MapIcon },
-              { id: 'lsd' as TabId, label: 'LSD', icon: Grid2x2 },
-              { id: 'connect' as TabId, label: 'Connect', icon: Users },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTab === item.id && !mobileMenuOpen;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => selectTab(item.id)}
-                className={`relative flex flex-col items-center justify-center gap-1 transition ${
-                  isActive ? 'text-sky-600' : 'text-slate-500 active:text-slate-900'
-                }`}
-              >
-                {isActive && (
-                  <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-sky-600" />
-                )}
-                <div className="relative">
-                  <Icon className="w-5 h-5" />
-                  {item.id === 'map' && datasets.length > 0 && (
-                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-sky-600 text-white text-[9px] font-bold flex items-center justify-center">
-                      {datasets.length}
-                    </span>
-                  )}
-                </div>
-                <span className="text-[11px] font-semibold leading-none">{item.label}</span>
-              </button>
-            );
-          })}
+        <div className="grid grid-cols-5 h-16 items-center">
+          {/* Slot 1: Convert */}
+          <button
+            type="button"
+            onClick={() => selectTab('converter')}
+            className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+              activeTab === 'converter' && !mobileMenuOpen && !mapMenuOpen
+                ? 'text-sky-600'
+                : 'text-slate-500 active:text-slate-900'
+            }`}
+          >
+            <ArrowLeftRight className="w-5 h-5" />
+            <span className="text-[11px] font-semibold leading-none">Convert</span>
+          </button>
 
-          {/* Full Menu / More Button */}
-          {(() => {
-            const isOtherTab = !['converter', 'map', 'lsd', 'connect'].includes(activeTab);
-            const activeMore = mobileMenuOpen || isOtherTab;
-            return (
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen((v) => !v)}
-                className={`relative flex flex-col items-center justify-center gap-1 transition ${
-                  activeMore ? 'text-sky-600' : 'text-slate-500 active:text-slate-900'
-                }`}
-              >
-                {activeMore && (
-                  <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-sky-600" />
-                )}
-                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-                <span className="text-[11px] font-semibold leading-none">
-                  {isOtherTab && !mobileMenuOpen ? currentTabMeta.label : 'All Tools'}
+          {/* Slot 2: Map */}
+          <button
+            type="button"
+            onClick={() => selectTab('map')}
+            className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+              activeTab === 'map' && !mobileMenuOpen && !mapMenuOpen
+                ? 'text-sky-600'
+                : 'text-slate-500 active:text-slate-900'
+            }`}
+          >
+            <div className="relative">
+              <MapIcon className="w-5 h-5" />
+              {datasets.length > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-sky-600 text-white text-[9px] font-bold flex items-center justify-center">
+                  {datasets.length}
                 </span>
-              </button>
+              )}
+            </div>
+            <span className="text-[11px] font-semibold leading-none">Map</span>
+          </button>
+
+          {/* Slot 3 (MIDDLE BUTTON): Raised Center Menu & Map Options Trigger */}
+          {(() => {
+            const isMenuOpen = activeTab === 'map' ? mapMenuOpen : mobileMenuOpen;
+            return (
+              <div className="flex flex-col items-center justify-center -mt-6">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeTab === 'map') {
+                      setMobileMenuOpen(false);
+                      setMapMenuOpen((v) => !v);
+                    } else {
+                      setMapMenuOpen(false);
+                      setMobileMenuOpen((v) => !v);
+                    }
+                  }}
+                  aria-label={activeTab === 'map' ? 'Open Map Options & Menu' : 'Open All Tools Menu'}
+                  className={`w-14 h-14 rounded-full shadow-xl ring-4 ring-white flex items-center justify-center transition active:scale-95 ${
+                    isMenuOpen
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-slate-900 text-white'
+                  }`}
+                >
+                  {isMenuOpen ? (
+                    <X className="w-6 h-6" />
+                  ) : activeTab === 'map' ? (
+                    <SlidersHorizontal className="w-6 h-6 text-sky-400" />
+                  ) : (
+                    <Menu className="w-6 h-6 text-sky-400" />
+                  )}
+                </button>
+                <span className="text-[10px] font-bold text-slate-700 mt-1 leading-none">
+                  {activeTab === 'map' ? 'Options' : 'Menu'}
+                </span>
+              </div>
             );
           })()}
+
+          {/* Slot 4: LSD */}
+          <button
+            type="button"
+            onClick={() => selectTab('lsd')}
+            className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+              activeTab === 'lsd' && !mobileMenuOpen && !mapMenuOpen
+                ? 'text-sky-600'
+                : 'text-slate-500 active:text-slate-900'
+            }`}
+          >
+            <Grid2x2 className="w-5 h-5" />
+            <span className="text-[11px] font-semibold leading-none">LSD</span>
+          </button>
+
+          {/* Slot 5: Connect */}
+          <button
+            type="button"
+            onClick={() => selectTab('connect')}
+            className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+              activeTab === 'connect' && !mobileMenuOpen && !mapMenuOpen
+                ? 'text-sky-600'
+                : 'text-slate-500 active:text-slate-900'
+            }`}
+          >
+            <Users className="w-5 h-5" />
+            <span className="text-[11px] font-semibold leading-none">Connect</span>
+          </button>
         </div>
       </nav>
     </div>

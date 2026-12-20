@@ -33,6 +33,8 @@ import {
   Ship,
   RefreshCw,
   Waves,
+  SlidersHorizontal,
+  LayoutGrid,
 } from 'lucide-react';
 import {
   parseUploadedFiles,
@@ -92,6 +94,9 @@ interface MapViewerProps {
   onExternalProjectOpened?: () => void;
   externalElevationFocus?: ElevationFocusPoint | null;
   onExternalElevationFocused?: () => void;
+  externalMenuOpen?: boolean;
+  onExternalMenuOpenChange?: (open: boolean) => void;
+  onOpenAppMenu?: () => void;
 }
 
 const BASEMAPS = {
@@ -401,6 +406,9 @@ export function MapViewer({
   onExternalProjectOpened,
   externalElevationFocus = null,
   onExternalElevationFocused,
+  externalMenuOpen,
+  onExternalMenuOpenChange,
+  onOpenAppMenu,
 }: MapViewerProps) {
   const { account, spendCredits, openPricing } = useCredits();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -442,6 +450,16 @@ export function MapViewer({
   const [overlays, setOverlays] = useState<MapOverlayLayer[]>([]);
   const [selectedTableId, setSelectedTableId] = useState<string | null>(focusDatasetId);
   const [showAttributes, setShowAttributes] = useState(false);
+  const [internalMenuOpen, setInternalMenuOpen] = useState(false);
+  const [menuSection, setMenuSection] = useState<'tools' | 'basemap' | 'export' | 'save'>('tools');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const mapMenuOpen = externalMenuOpen !== undefined ? externalMenuOpen : internalMenuOpen;
+  const setMapMenuOpen = (val: boolean | ((v: boolean) => boolean)) => {
+    const next = typeof val === 'function' ? val(mapMenuOpen) : val;
+    if (onExternalMenuOpenChange) onExternalMenuOpenChange(next);
+    else setInternalMenuOpen(next);
+  };
 
   // Modals & saved project metadata
   const [addDataOpen, setAddDataOpen] = useState(false);
@@ -2134,7 +2152,7 @@ export function MapViewer({
   return (
     <div
       ref={containerRef}
-      className="h-[calc(100dvh-8rem)] md:h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
+      className="h-[100dvh] md:h-[calc(100vh-4rem)] w-full flex flex-col bg-white overflow-hidden relative"
     >
       {/* Hidden File Inputs */}
       <input
@@ -2157,338 +2175,6 @@ export function MapViewer({
           e.target.value = '';
         }}
       />
-
-      {/* Professional GIS Map Toolbar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0 relative z-[600]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* New */}
-          <button
-            type="button"
-            onClick={handleNewMap}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
-          >
-            <FilePlus className="w-3.5 h-3.5 text-slate-500" />
-            New
-          </button>
-
-          {/* Open */}
-          <button
-            type="button"
-            onClick={() => setProjectModalMode('open')}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
-            title="Open a saved map or import .geocenter.json"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
-            Open
-          </button>
-
-          {/* + Add data (Green Primary) */}
-          <button
-            type="button"
-            onClick={() => setAddDataOpen(true)}
-            className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add data
-          </button>
-
-          {/* Measure & draw */}
-          <button
-            type="button"
-            onClick={() => {
-              setMeasureOpen((v) => !v);
-              if (measureOpen) {
-                setDrawTool('none');
-                setDraftPts([]);
-              }
-            }}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
-              measureOpen
-                ? 'bg-sky-50 border-sky-400 text-sky-800'
-                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-            }`}
-          >
-            <Wrench className="w-3.5 h-3.5 text-slate-500" />
-            Measure &amp; draw
-          </button>
-
-          {/* Filter-Only Wells & Pipelines (Worldwide + Ocean) */}
-          <button
-            type="button"
-            onClick={() => {
-              if (!energyAnchor && activeLsd) setEnergyAnchor(activeLsd.parsed.normalized);
-              setCellOpen(false);
-              setShipsOpen(false);
-              setEnergyOpen((v) => !v);
-            }}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
-              energyOpen
-                ? 'bg-orange-50 border-orange-400 text-orange-800'
-                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-            }`}
-            title="Search worldwide & ocean oil/gas wells and pipelines"
-          >
-            <Flame className="w-3.5 h-3.5 text-orange-600" />
-            Wells &amp; Pipes
-          </button>
-
-          {/* Cell Towers */}
-          <button
-            type="button"
-            onClick={() => {
-              if (!cellAnchor && activeLsd) setCellAnchor(activeLsd.parsed.normalized);
-              setEnergyOpen(false);
-              setShipsOpen(false);
-              setCellOpen((v) => !v);
-            }}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
-              cellOpen
-                ? 'bg-violet-50 border-violet-400 text-violet-800'
-                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-            }`}
-            title="Search nearby cellular & communication towers"
-          >
-            <Radio className="w-3.5 h-3.5 text-violet-600" />
-            Cell Towers
-          </button>
-
-          {/* Real-Time Live Ships (AIS) */}
-          <button
-            type="button"
-            onClick={() => {
-              setEnergyOpen(false);
-              setCellOpen(false);
-              setShipsOpen((v) => !v);
-            }}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
-              shipsOpen || shipsAutoRefresh
-                ? 'bg-sky-50 border-sky-400 text-sky-800'
-                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-            }`}
-            title="Track real-time AIS ship positions, speed, heading & destination"
-          >
-            <Ship className="w-3.5 h-3.5 text-sky-600" />
-            Live Ships
-            {shipsAutoRefresh && (
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            )}
-          </button>
-
-          {/* Export Dropdown */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'export' ? 'none' : 'export'))}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
-            >
-              <Download className="w-3.5 h-3.5 text-slate-500" />
-              Export
-            </button>
-            {openMenu === 'export' && (
-              <div className="absolute left-0 mt-1.5 w-52 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
-                {[
-                  { id: 'geojson', label: 'GeoJSON (.geojson)' },
-                  { id: 'csv', label: 'Clean CSV (.csv)' },
-                  { id: 'kml', label: 'Google Earth KML (.kml)' },
-                  { id: 'kmz', label: 'Google Earth KMZ (.kmz)' },
-                  { id: 'gpx', label: 'GPS Exchange (.gpx)' },
-                  { id: 'dxf', label: 'AutoCAD DXF (.dxf)' },
-                  { id: 'xlsx', label: 'Excel Spreadsheet (.xlsx)' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handleExportVisible(opt.id)}
-                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-700 transition flex items-center justify-between"
-                  >
-                    <span>{opt.label}</span>
-                    <span className="font-mono text-[10px] text-slate-400">
-                      {MAP_EXPORT_COST.toFixed(2)} cr
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Fullscreen */}
-          <button
-            type="button"
-            onClick={handleToggleFullscreen}
-            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition"
-            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen map'}
-          >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
-
-          {/* Share */}
-          <button
-            type="button"
-            onClick={handleShare}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
-          >
-            <Share2 className="w-3.5 h-3.5 text-slate-500" />
-            Share
-          </button>
-
-          {/* Save Split Button (Ocean Blue) */}
-          <div className="relative inline-flex">
-            <button
-              type="button"
-              onClick={() => setProjectModalMode('save')}
-              className="px-3.5 py-1.5 rounded-l-lg bg-sky-700 hover:bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 transition"
-            >
-              <Save className="w-3.5 h-3.5" />
-              Save
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'save' ? 'none' : 'save'))}
-              className="px-2 py-1.5 rounded-r-lg bg-sky-700 hover:bg-sky-600 border-l border-sky-600 text-white transition"
-              title="Save options"
-            >
-              <ChevronDown className="w-3.5 h-3.5" />
-            </button>
-            {openMenu === 'save' && (
-              <div className="absolute right-0 mt-9 w-56 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu('none');
-                    setProjectModalMode('save');
-                  }}
-                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
-                >
-                  Save Map with Title &amp; Notes...
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSaveProjectWithMeta(
-                      { title: projectTitle, description: projectDescription, tags: [] },
-                      true
-                    )
-                  }
-                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
-                >
-                  Quick Download (.geocenter.json)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu('none');
-                    openProjectInputRef.current?.click();
-                  }}
-                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50"
-                >
-                  Import Project File from Disk...
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Map Type Dropdown */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'basemap' ? 'none' : 'basemap'))}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition"
-            >
-              <Eye className="w-3.5 h-3.5 text-slate-500" />
-              Map Type
-            </button>
-            {openMenu === 'basemap' && (
-              <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl border border-slate-200 shadow-xl p-2 z-50 space-y-1 max-h-[75vh] overflow-y-auto">
-                <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Base Map Type
-                </div>
-                {(Object.keys(BASEMAPS) as BasemapKey[]).map((key) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => {
-                      setBasemap(key);
-                      setOpenMenu('none');
-                    }}
-                    className={`w-full px-3 py-1.5 rounded-lg text-left transition flex items-center justify-between ${
-                      basemap === key
-                        ? 'bg-sky-50 text-sky-800'
-                        : 'hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div>
-                      <div className="text-xs font-semibold">{BASEMAPS[key].label}</div>
-                      <div className="text-[10px] text-slate-500">{BASEMAPS[key].desc}</div>
-                    </div>
-                    {basemap === key && <Check className="w-4 h-4 text-sky-600 shrink-0" />}
-                  </button>
-                ))}
-
-                <div className="border-t border-slate-100 my-1 pt-1.5 px-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Live Map Overlays (Free)
-                </div>
-                {quickOverlays.map((ov) => {
-                  const active = overlays.some((o) => o.id === ov.id);
-                  return (
-                    <label
-                      key={ov.id}
-                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition ${
-                        active ? 'bg-teal-50 text-teal-900 font-semibold' : 'hover:bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      <span className="truncate">{ov.name}</span>
-                      <input
-                        type="checkbox"
-                        checked={active}
-                        onChange={() => handleToggleQuickOverlay(ov)}
-                        className="rounded border-slate-300 text-teal-600 shrink-0"
-                      />
-                    </label>
-                  );
-                })}
-                <button
-                  type="button"
-                  disabled={landBusy}
-                  onClick={handleLoadLandPolygonsAroundCenter}
-                  className="w-full mt-1 py-1.5 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[11px] font-semibold transition disabled:opacity-50"
-                >
-                  {landBusy
-                    ? 'Loading Reserves & Crown Land...'
-                    : 'Load Clickable Reserves & Crown Land (20 km · Free)'}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Right Quick Controls */}
-        <div className="flex items-center gap-2">
-          {vectorDatasets.length === 0 && (
-            <button
-              type="button"
-              onClick={onLoadSample}
-              className="px-3 py-1.5 rounded-lg bg-sky-50 border border-sky-200 hover:border-sky-400 text-sky-700 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Load Sample
-            </button>
-          )}
-          {activeTableDataset && (
-            <button
-              type="button"
-              onClick={() => setShowAttributes((v) => !v)}
-              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition ${
-                showAttributes
-                  ? 'bg-teal-600 border-teal-600 text-white'
-                  : 'bg-white border-slate-200 text-slate-700 hover:border-teal-400'
-              }`}
-            >
-              <TableIcon className="w-3.5 h-3.5" />
-              Attributes
-            </button>
-          )}
-        </div>
-      </div>
 
       {/* Toast Notification */}
       {toast && (
@@ -3190,14 +2876,49 @@ export function MapViewer({
           )}
 
           {/* Bottom-Left Live Coordinates & Zoom HUD */}
-          <div className="absolute bottom-3 left-3 z-[400] px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[11px] pointer-events-none">
+          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px] pointer-events-none">
             {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
+          </div>
+
+          {/* Desktop Centered Bottom Middle Menu Button (Mobile uses the raised center bottom-bar button) */}
+          <div className="hidden md:flex absolute bottom-5 left-1/2 -translate-x-1/2 z-[450] items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMenuSection('tools');
+                setMapMenuOpen((v) => !v);
+              }}
+              className="px-5 py-3 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-2xl shadow-slate-900/35 ring-2 ring-white/80 flex items-center gap-2.5 transition active:scale-95"
+            >
+              <SlidersHorizontal className="w-4 h-4 text-sky-400" />
+              <span>Map Menu &amp; Options</span>
+              {(vectorDatasets.length > 0 || overlays.length > 0 || savedLocations.length > 0) && (
+                <span className="px-2 py-0.5 rounded-full bg-sky-500 text-white text-[11px] font-mono">
+                  {vectorDatasets.length + overlays.length + savedLocations.length}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
-        {/* Active Layers & Location Search Sidebar */}
-        <aside className="w-full lg:w-80 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 p-4 bg-slate-50/70 flex flex-col gap-4 overflow-y-auto max-h-60 lg:max-h-none">
-          {/* Place / Coordinate Search */}
+        {/* Slide-Over Active Layers & Saved Locations Drawer (only shown when opened from Menu) */}
+        {sidebarOpen && (
+          <aside className="absolute top-0 right-0 bottom-0 z-[500] w-full sm:w-84 bg-white/98 backdrop-blur-md shadow-2xl border-l border-slate-200 p-4 pb-24 md:pb-4 flex flex-col gap-4 overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5 -mt-1">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Layers className="w-4 h-4 text-sky-600" />
+                Layers &amp; Saved Locations
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700"
+                title="Close panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {/* Place / Coordinate Search */}
           <form onSubmit={handleLocationSearch} className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -3728,7 +3449,484 @@ export function MapViewer({
             )}
           </div>
         </aside>
+        )}
       </div>
+
+      {/* Full-View Map Options & Tools Sheet (Opened by Middle Menu Button) */}
+      {mapMenuOpen && (
+        <div
+          className="fixed inset-0 z-[680] bg-slate-900/55 backdrop-blur-xs flex flex-col justify-end md:items-center md:justify-center md:p-4"
+          onClick={() => setMapMenuOpen(false)}
+        >
+          <div
+            className="bg-white w-full md:max-w-2xl rounded-t-3xl md:rounded-3xl shadow-2xl max-h-[86dvh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Sheet Header */}
+            <div className="px-5 pt-4 pb-3 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-slate-900 text-sky-400 flex items-center justify-center shrink-0">
+                  <SlidersHorizontal className="w-4.5 h-4.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-base font-extrabold text-slate-900 leading-tight truncate">
+                    Map Options &amp; Tools
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {BASEMAPS[basemap].label} · {vectorDatasets.length} layers · {overlays.length} overlays
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onOpenAppMenu && (
+                  <button
+                    type="button"
+                    onClick={onOpenAppMenu}
+                    className="md:hidden px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    All Pages
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setMapMenuOpen(false)}
+                  className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+                  aria-label="Close map options"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Section Tabs inside the Menu */}
+            <div className="px-4 py-2.5 bg-slate-50/80 border-b border-slate-100 grid grid-cols-4 gap-1.5 shrink-0">
+              {(
+                [
+                  { id: 'tools', label: 'Tools' },
+                  { id: 'basemap', label: 'Map Type' },
+                  { id: 'save', label: 'Save / Open' },
+                  { id: 'export', label: 'Export' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setMenuSection(tab.id)}
+                  className={`py-2 px-2 rounded-xl text-xs font-bold transition ${
+                    menuSection === tab.id
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Sheet Body */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {menuSection === 'tools' && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    {/* Add Data */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        setAddDataOpen(true);
+                      }}
+                      className="p-3.5 rounded-2xl bg-emerald-700 hover:bg-emerald-600 text-white text-left flex items-start gap-2.5 shadow-sm active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                        <Plus className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Add Data</div>
+                        <div className="text-[11px] text-emerald-100 mt-0.5">Files, KML, WMS</div>
+                      </div>
+                    </button>
+
+                    {/* Map Type & Overlays */}
+                    <button
+                      type="button"
+                      onClick={() => setMenuSection('basemap')}
+                      className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 hover:border-sky-400 text-sky-950 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
+                        <Eye className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Map Type</div>
+                        <div className="text-[11px] text-sky-700 mt-0.5 truncate">
+                          {BASEMAPS[basemap].label}
+                        </div>
+                      </div>
+                    </button>
+
+                    {/* Layers & Saved Locations */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        setSidebarOpen(true);
+                      }}
+                      className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 text-sky-700 flex items-center justify-center shrink-0">
+                        <Layers className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight flex items-center gap-1.5">
+                          <span>Layers</span>
+                          <span className="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-700 text-[10px] font-mono">
+                            {vectorDatasets.length + savedLocations.length}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">Search &amp; Saved LSD</div>
+                      </div>
+                    </button>
+
+                    {/* Wells & Pipes */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!energyAnchor && activeLsd) setEnergyAnchor(activeLsd.parsed.normalized);
+                        setCellOpen(false);
+                        setShipsOpen(false);
+                        setEnergyOpen(true);
+                        setMapMenuOpen(false);
+                      }}
+                      className="p-3.5 rounded-2xl bg-orange-50/80 border border-orange-200 hover:border-orange-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-orange-600 text-white flex items-center justify-center shrink-0">
+                        <Flame className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Wells &amp; Pipes</div>
+                        <div className="text-[11px] text-orange-800 mt-0.5">Global &amp; Ocean</div>
+                      </div>
+                    </button>
+
+                    {/* Cell Towers */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!cellAnchor && activeLsd) setCellAnchor(activeLsd.parsed.normalized);
+                        setEnergyOpen(false);
+                        setShipsOpen(false);
+                        setCellOpen(true);
+                        setMapMenuOpen(false);
+                      }}
+                      className="p-3.5 rounded-2xl bg-violet-50/80 border border-violet-200 hover:border-violet-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0">
+                        <Radio className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Cell Towers</div>
+                        <div className="text-[11px] text-violet-800 mt-0.5">Free lookup</div>
+                      </div>
+                    </button>
+
+                    {/* Live Ships */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEnergyOpen(false);
+                        setCellOpen(false);
+                        setShipsOpen(true);
+                        setMapMenuOpen(false);
+                      }}
+                      className="p-3.5 rounded-2xl bg-cyan-50/80 border border-cyan-200 hover:border-cyan-400 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0">
+                        <Ship className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight flex items-center gap-1.5">
+                          <span>Live Ships</span>
+                          {shipsAutoRefresh && (
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                          )}
+                        </div>
+                        <div className="text-[11px] text-sky-800 mt-0.5">Real-time AIS · Free</div>
+                      </div>
+                    </button>
+
+                    {/* Measure & Draw */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMeasureOpen((v) => !v);
+                        if (measureOpen) {
+                          setDrawTool('none');
+                          setDraftPts([]);
+                        }
+                        setMapMenuOpen(false);
+                      }}
+                      className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                        <Wrench className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Measure</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">Points, Dist &amp; Area</div>
+                      </div>
+                    </button>
+
+                    {/* Share Map */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        handleShare();
+                      }}
+                      className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                        <Share2 className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">Share</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">Copy map link</div>
+                      </div>
+                    </button>
+
+                    {/* New Blank Map */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        handleNewMap();
+                      }}
+                      className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-rose-300 text-slate-900 text-left flex items-start gap-2.5 active:scale-[0.98] transition"
+                    >
+                      <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                        <FilePlus className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold leading-tight">New Map</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">Clear workspace</div>
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Quick Secondary Row */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {vectorDatasets.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMapMenuOpen(false);
+                          onLoadSample();
+                        }}
+                        className="flex-1 py-2.5 px-3 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        Load Sample Data
+                      </button>
+                    )}
+                    {activeTableDataset && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMapMenuOpen(false);
+                          setShowAttributes((v) => !v);
+                        }}
+                        className="flex-1 py-2.5 px-3 rounded-xl bg-teal-50 border border-teal-200 text-teal-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        <TableIcon className="w-4 h-4" />
+                        {showAttributes ? 'Hide Attributes' : 'Attribute Table'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        handleToggleFullscreen();
+                      }}
+                      className="py-2.5 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                      {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {menuSection === 'basemap' && (
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                      Base Map Type
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(Object.keys(BASEMAPS) as BasemapKey[]).map((key) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setBasemap(key)}
+                          className={`px-3.5 py-2.5 rounded-xl border text-left transition flex items-center justify-between ${
+                            basemap === key
+                              ? 'bg-sky-50 border-sky-400 text-sky-900'
+                              : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          <div>
+                            <div className="text-xs font-bold">{BASEMAPS[key].label}</div>
+                            <div className="text-[11px] text-slate-500">{BASEMAPS[key].desc}</div>
+                          </div>
+                          {basemap === key && <Check className="w-4 h-4 text-sky-600 shrink-0" />}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                      Live Map Overlays (Free)
+                    </div>
+                    <div className="space-y-1.5">
+                      {quickOverlays.map((ov) => {
+                        const active = overlays.some((o) => o.id === ov.id);
+                        return (
+                          <label
+                            key={ov.id}
+                            className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs cursor-pointer transition ${
+                              active
+                                ? 'bg-teal-50 border-teal-300 text-teal-950 font-bold'
+                                : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
+                            }`}
+                          >
+                            <span>{ov.name}</span>
+                            <input
+                              type="checkbox"
+                              checked={active}
+                              onChange={() => handleToggleQuickOverlay(ov)}
+                              className="w-4 h-4 rounded border-slate-300 text-teal-600 shrink-0"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={landBusy}
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        handleLoadLandPolygonsAroundCenter();
+                      }}
+                      className="w-full mt-2.5 py-2.5 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-bold transition disabled:opacity-50"
+                    >
+                      {landBusy
+                        ? 'Loading Reserves & Crown Land...'
+                        : 'Load Clickable Reserves & Crown Land (20 km · Free)'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {menuSection === 'save' && (
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapMenuOpen(false);
+                      setProjectModalMode('save');
+                    }}
+                    className="w-full p-3.5 rounded-2xl bg-sky-700 hover:bg-sky-600 text-white text-left flex items-center gap-3 shadow-xs"
+                  >
+                    <Save className="w-5 h-5 shrink-0" />
+                    <div>
+                      <div className="text-sm font-bold">Save Map Project with Title &amp; Notes</div>
+                      <div className="text-[11px] text-sky-100">Save to your account &amp; Workbench</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapMenuOpen(false);
+                      setProjectModalMode('open');
+                    }}
+                    className="w-full p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-center gap-3"
+                  >
+                    <FolderOpen className="w-5 h-5 text-sky-600 shrink-0" />
+                    <div>
+                      <div className="text-sm font-bold">Open Saved Map Project</div>
+                      <div className="text-[11px] text-slate-500">Browse saved projects or local files</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapMenuOpen(false);
+                      handleSaveProjectWithMeta(
+                        { title: projectTitle, description: projectDescription, tags: [] },
+                        true
+                      );
+                    }}
+                    className="w-full p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-center gap-3"
+                  >
+                    <Download className="w-5 h-5 text-slate-600 shrink-0" />
+                    <div>
+                      <div className="text-sm font-bold">Quick Download (.geocenter.json)</div>
+                      <div className="text-[11px] text-slate-500">Export full map project snapshot</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapMenuOpen(false);
+                      openProjectInputRef.current?.click();
+                    }}
+                    className="w-full p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-sky-300 text-slate-900 text-left flex items-center gap-3"
+                  >
+                    <FilePlus className="w-5 h-5 text-slate-600 shrink-0" />
+                    <div>
+                      <div className="text-sm font-bold">Import Project File from Disk</div>
+                      <div className="text-[11px] text-slate-500">Load .geocenter.json or .geojson</div>
+                    </div>
+                  </button>
+                </div>
+              )}
+
+              {menuSection === 'export' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {[
+                    { id: 'geojson', label: 'GeoJSON (.geojson)' },
+                    { id: 'csv', label: 'Clean CSV (.csv)' },
+                    { id: 'kml', label: 'Google Earth KML (.kml)' },
+                    { id: 'kmz', label: 'Google Earth KMZ (.kmz)' },
+                    { id: 'gpx', label: 'GPS Exchange (.gpx)' },
+                    { id: 'dxf', label: 'AutoCAD DXF (.dxf)' },
+                    { id: 'xlsx', label: 'Excel Spreadsheet (.xlsx)' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setMapMenuOpen(false);
+                        handleExportVisible(opt.id);
+                      }}
+                      className="px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-sky-50 hover:border-sky-300 text-left text-xs font-bold text-slate-800 transition flex items-center justify-between"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Download className="w-4 h-4 text-sky-600" />
+                        {opt.label}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {MAP_EXPORT_COST.toFixed(2)} cr
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Collapsible Attribute Table Drawer */}
       {showAttributes && activeTableDataset?.geojson && (
