@@ -190,9 +190,9 @@ function buildOverlayTintMatrix(hex: string, isHillshade = false): string {
   const full =
     clean.length === 3
       ? clean
-          .split('')
-          .map((c) => c + c)
-          .join('')
+        .split('')
+        .map((c) => c + c)
+        .join('')
       : clean;
   const num = parseInt(full, 16);
   const r = Number.isFinite(num) ? ((num >> 16) & 255) / 255 : 0;
@@ -807,23 +807,63 @@ export function MapViewer({
   const [roadsOn, setRoadsOn] = useState(false);
   const [roadsBusy, setRoadsBusy] = useState(false);
 
-  // Live GPS Breadcrumb & Field Note Recorder (On-Map Floating Rail + Save/Update/Continue Project)
+  // Live GPS Breadcrumb & Field Note Recorder (On-Map Floating Rail + Offline Recording + Save/Update/Continue Project)
+  const OFFLINE_GPS_DRAFT_KEY = 'my_geocenter_offline_gps_draft_v1';
+  const OFFLINE_SYNC_QUEUE_KEY = 'my_geocenter_offline_sync_queue_v1';
+
+  const loadOfflineGpsDraft = () => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_GPS_DRAFT_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        points?: { lat: number; lng: number; lsd?: string; time: string }[];
+        notes?: { id: string; lat: number; lng: number; lsd?: string; note: string; photoData?: string; time: string }[];
+        maxSpeedKmh?: number;
+        lastLsd?: string;
+        activeProjectId?: string | null;
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineSyncQueue, setOfflineSyncQueue] = useState<
+    { id: string; type: 'dataset' | 'project'; name: string; payload: unknown; createdAt: string }[]
+  >(() => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_SYNC_QUEUE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [offlineSyncing, setOfflineSyncing] = useState(false);
+
   const [gpsDrawerOpen, setGpsDrawerOpen] = useState(false);
   const [gpsPinBarOpen, setGpsPinBarOpen] = useState(false);
   const [gpsProjectPanelOpen, setGpsProjectPanelOpen] = useState(false);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(
+    () => loadOfflineGpsDraft()?.activeProjectId ?? null
+  );
   const [gpsNewProjectTitle, setGpsNewProjectTitle] = useState('');
   const [gpsTargetProjectId, setGpsTargetProjectId] = useState<string>('');
   const [gpsRecording, setGpsRecording] = useState(false);
-  const [gpsPoints, setGpsPoints] = useState<{ lat: number; lng: number; lsd?: string; time: string }[]>([]);
+  const [gpsPoints, setGpsPoints] = useState<{ lat: number; lng: number; lsd?: string; time: string }[]>(
+    () => loadOfflineGpsDraft()?.points ?? []
+  );
   const [gpsNotes, setGpsNotes] = useState<
     { id: string; lat: number; lng: number; lsd?: string; note: string; photoData?: string; time: string }[]
-  >([]);
+  >(() => loadOfflineGpsDraft()?.notes ?? []);
   const [gpsNoteText, setGpsNoteText] = useState('');
   const [gpsPendingPhoto, setGpsPendingPhoto] = useState<string | null>(null);
-  const [gpsLastLsd, setGpsLastLsd] = useState<string>('');
+  const [gpsLastLsd, setGpsLastLsd] = useState<string>(() => loadOfflineGpsDraft()?.lastLsd ?? '');
   const [gpsSpeedKmh, setGpsSpeedKmh] = useState<number>(0);
-  const [gpsMaxSpeedKmh, setGpsMaxSpeedKmh] = useState<number>(0);
+  const [gpsMaxSpeedKmh, setGpsMaxSpeedKmh] = useState<number>(
+    () => loadOfflineGpsDraft()?.maxSpeedKmh ?? 0
+  );
   const [gpsHeadingDeg, setGpsHeadingDeg] = useState<number | null>(null);
   const [gpsCompass, setGpsCompass] = useState<string>('');
   const [gpsSpeedLimit, setGpsSpeedLimit] = useState<{
@@ -1224,13 +1264,13 @@ export function MapViewer({
                 features: ds.geojson.features.map((f) =>
                   JSON.stringify(f.geometry?.coordinates) === targetCoords
                     ? {
-                        ...f,
-                        properties: {
-                          ...(f.properties || {}),
-                          Photo_Data: dataUrl,
-                          Photo_Added: new Date().toLocaleString(),
-                        },
-                      }
+                      ...f,
+                      properties: {
+                        ...(f.properties || {}),
+                        Photo_Data: dataUrl,
+                        Photo_Added: new Date().toLocaleString(),
+                      },
+                    }
                     : f
                 ),
               },
@@ -1268,7 +1308,7 @@ export function MapViewer({
       gpsHeartbeatRef.current = null;
     }
     if (gpsWakeLockRef.current) {
-      gpsWakeLockRef.current.release().catch(() => {});
+      gpsWakeLockRef.current.release().catch(() => { });
       gpsWakeLockRef.current = null;
     }
   };
@@ -1293,11 +1333,13 @@ export function MapViewer({
       // ignore
     }
     // Upgrade with exact official ATS polygon asynchronously when online
-    reverseLsdExact(lat, lng)
-      .then((rev) => {
-        if (rev?.parsed?.normalized) setGpsLastLsd(rev.parsed.normalized);
-      })
-      .catch(() => {});
+    if (navigator.onLine) {
+      reverseLsdExact(lat, lng)
+        .then((rev) => {
+          if (rev?.parsed?.normalized) setGpsLastLsd(rev.parsed.normalized);
+        })
+        .catch(() => { });
+    }
 
     // 2. Speed (km/h) & Direction Traveled (bearing ° + compass)
     const prevFix = lastGpsFixRef.current;
@@ -1336,29 +1378,32 @@ export function MapViewer({
 
     lastGpsFixRef.current = { lat, lng, ts: now };
 
-    // 3. Query posted Speed Limit & Road Name (throttled to every 10s or 150m)
-    const lastSL = lastSpeedLimitRef.current;
-    const movedSinceSL =
-      lastSL.ts === 0
-        ? 9999
-        : L.latLng(lastSL.lat, lastSL.lng).distanceTo(L.latLng(lat, lng));
-    if (now - lastSL.ts > 10000 || movedSinceSL > 150) {
-      lastSpeedLimitRef.current = { lat, lng, ts: now };
-      fetch(`/api/v1/roads/speed-limit?lat=${lat.toFixed(5)}&lng=${lng.toFixed(5)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { available?: boolean; speedLimitKmh?: number | null; roadName?: string; estimated?: boolean } | null) => {
-          if (data) {
-            setGpsSpeedLimit({
-              kmh: data.speedLimitKmh ?? null,
-              roadName: data.roadName || '',
-              estimated: data.estimated,
-            });
-          }
-        })
-        .catch(() => {});
+    // 3. Query posted Speed Limit & Road Name (throttled to every 10s or 150m, only when online)
+    if (navigator.onLine) {
+      const lastSL = lastSpeedLimitRef.current;
+      const movedSinceSL =
+        lastSL.ts === 0
+          ? 9999
+          : L.latLng(lastSL.lat, lastSL.lng).distanceTo(L.latLng(lat, lng));
+      if (now - lastSL.ts > 10000 || movedSinceSL > 150) {
+        lastSpeedLimitRef.current = { lat, lng, ts: now };
+        fetch(`/api/v1/roads/speed-limit?lat=${lat.toFixed(5)}&lng=${lng.toFixed(5)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { available?: boolean; speedLimitKmh?: number | null; roadName?: string; estimated?: boolean } | null) => {
+            if (data) {
+              setGpsSpeedLimit({
+                kmh: data.speedLimitKmh ?? null,
+                roadName: data.roadName || '',
+                estimated: data.estimated,
+              });
+            }
+          })
+          .catch(() => { });
+      }
     }
 
     // 4. Append breadcrumb point (every >= 4m moved, or very first point)
+    // Do NOT forcibly center/pan the map — keep the user's current map view free while showing live GPS info on the map!
     setGpsPoints((prev) => {
       const last = prev[prev.length - 1];
       if (last && L.latLng(last.lat, last.lng).distanceTo(L.latLng(lat, lng)) < 4) {
@@ -1366,8 +1411,6 @@ export function MapViewer({
       }
       return [...prev, { lat, lng, lsd: instantLsd, time: new Date().toISOString() }];
     });
-
-    mapRef.current?.panTo([lat, lng], { animate: true });
   };
 
   const handleToggleGpsRecording = () => {
@@ -1384,7 +1427,11 @@ export function MapViewer({
     setGpsRecording(true);
     lastGpsFixRef.current = null;
     lastSpeedLimitRef.current = { lat: 0, lng: 0, ts: 0 };
-    notify('Recording live GPS track, speed, heading, speed limit & auto-LSD...');
+    notify(
+      navigator.onLine
+        ? 'Recording GPS track, speed, heading, speed limit & auto-LSD...'
+        : 'Offline Satellite GPS Recording active — points, pins & auto-LSD saved locally!'
+    );
 
     // Keep phone screen awake while driving/recording when supported
     try {
@@ -1395,7 +1442,7 @@ export function MapViewer({
           .then((lock: { release: () => Promise<void> }) => {
             gpsWakeLockRef.current = lock;
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     } catch {
       // ignore
@@ -1418,7 +1465,7 @@ export function MapViewer({
     gpsHeartbeatRef.current = setInterval(() => {
       navigator.geolocation.getCurrentPosition(
         (pos) => processGpsPosition(pos),
-        () => {},
+        () => { },
         { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
       );
     }, 4000);
@@ -1429,11 +1476,19 @@ export function MapViewer({
     const center = mapRef.current?.getCenter();
     const lat = lastGps ? lastGps.lat : center?.lat ?? 53.5461;
     const lng = lastGps ? lastGps.lng : center?.lng ?? -113.4938;
-    let lsdStr = lastGps?.lsd || '';
+    let lsdStr = lastGps?.lsd || gpsLastLsd || '';
     if (!lsdStr) {
       try {
+        const local = gpsToLsd(lat, lng);
+        if (local?.parsed?.normalized) lsdStr = local.parsed.normalized;
+      } catch {
+        // ignore
+      }
+    }
+    if (navigator.onLine) {
+      try {
         const rev = await reverseLsdExact(lat, lng);
-        if (rev) lsdStr = rev.parsed.normalized;
+        if (rev?.parsed?.normalized) lsdStr = rev.parsed.normalized;
       } catch {
         // ignore
       }
@@ -1516,8 +1571,8 @@ export function MapViewer({
       gpsPoints.length === 0 && gpsNotes.length === 1 && firstPinName
         ? firstPinName
         : gpsPoints.length === 0 && gpsNotes.length > 1 && firstPinName
-        ? `${firstPinName} (+${gpsNotes.length - 1} more)`
-        : `GPS Track #${trackNum} (${timeLabel})`;
+          ? `${firstPinName} (+${gpsNotes.length - 1} more)`
+          : `GPS Track #${trackNum} (${timeLabel})`;
     return {
       id: `gps-track-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: gpsLayerName,
@@ -1533,6 +1588,123 @@ export function MapViewer({
     };
   };
 
+  const persistOfflineSyncQueue = (
+    next: { id: string; type: 'dataset' | 'project'; name: string; payload: unknown; createdAt: string }[]
+  ) => {
+    setOfflineSyncQueue(next);
+    try {
+      localStorage.setItem(OFFLINE_SYNC_QUEUE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  };
+
+  const enqueueOfflineSync = (item: {
+    id: string;
+    type: 'dataset' | 'project';
+    name: string;
+    payload: unknown;
+  }) => {
+    setOfflineSyncQueue((prev) => {
+      const next = [
+        ...prev.filter((q) => !(q.type === item.type && q.id === item.id)),
+        { ...item, createdAt: new Date().toISOString() },
+      ];
+      try {
+        localStorage.setItem(OFFLINE_SYNC_QUEUE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const flushOfflineSyncQueue = async (silent = false) => {
+    if (!navigator.onLine || !isAuthenticated) {
+      if (!silent && !navigator.onLine) {
+        notify('Still offline — your saved tracks & projects will auto-sync as soon as signal returns.');
+      }
+      return;
+    }
+    let queue: { id: string; type: 'dataset' | 'project'; name: string; payload: unknown; createdAt: string }[] = [];
+    try {
+      const raw = localStorage.getItem(OFFLINE_SYNC_QUEUE_KEY);
+      queue = raw ? JSON.parse(raw) : [];
+    } catch {
+      queue = [];
+    }
+    if (queue.length === 0) return;
+
+    setOfflineSyncing(true);
+    const remaining: typeof queue = [];
+    let syncedCount = 0;
+    for (const item of queue) {
+      try {
+        const endpoint = item.type === 'project' ? '/api/v1/maps' : '/api/v1/datasets';
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item.payload),
+        });
+        if (resp.ok) syncedCount += 1;
+        else remaining.push(item);
+      } catch {
+        remaining.push(item);
+      }
+    }
+    persistOfflineSyncQueue(remaining);
+    setOfflineSyncing(false);
+    if (syncedCount > 0) {
+      notify(
+        `Synced ${syncedCount} offline ${syncedCount === 1 ? 'track/project' : 'tracks/projects'} to your cloud account!`
+      );
+    }
+  };
+
+  // Auto-save active GPS points & photo pins locally so nothing is lost offline or on sleep/refresh
+  useEffect(() => {
+    try {
+      if (gpsPoints.length === 0 && gpsNotes.length === 0) {
+        localStorage.removeItem(OFFLINE_GPS_DRAFT_KEY);
+      } else {
+        localStorage.setItem(
+          OFFLINE_GPS_DRAFT_KEY,
+          JSON.stringify({
+            points: gpsPoints,
+            notes: gpsNotes,
+            maxSpeedKmh: gpsMaxSpeedKmh,
+            lastLsd: gpsLastLsd,
+            activeProjectId,
+          })
+        );
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [gpsPoints, gpsNotes, gpsMaxSpeedKmh, gpsLastLsd, activeProjectId]);
+
+  // Listen for network online/offline transitions & auto-sync queued offline recordings
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      flushOfflineSyncQueue(false);
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      notify('Offline mode — GPS satellite recording & photo pins continue locally and will auto-sync later.');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    if (navigator.onLine && isAuthenticated && offlineSyncQueue.length > 0) {
+      flushOfflineSyncQueue(true);
+    }
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated]);
+
   const handleSaveGpsToMap = () => {
     const ds = buildGpsTrackDataset();
     if (!ds) {
@@ -1547,21 +1719,35 @@ export function MapViewer({
     }));
     setSelectedTableId(ds.id);
     if (isAuthenticated) {
-      fetch('/api/v1/datasets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(ds),
-      }).catch(() => {});
+      if (navigator.onLine) {
+        fetch('/api/v1/datasets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(ds),
+        })
+          .then((r) => {
+            if (!r.ok) enqueueOfflineSync({ id: ds.id, type: 'dataset', name: ds.name, payload: ds });
+          })
+          .catch(() => {
+            enqueueOfflineSync({ id: ds.id, type: 'dataset', name: ds.name, payload: ds });
+          });
+      } else {
+        enqueueOfflineSync({ id: ds.id, type: 'dataset', name: ds.name, payload: ds });
+      }
     }
     // Increment track counter and clear buffer so Track #2, #3... start fresh & always save!
     gpsTrackCountRef.current += 1;
     setGpsPoints([]);
     setGpsNotes([]);
     setGpsMaxSpeedKmh(0);
-    notify(`Saved "${ds.name}" to Active Layers! Ready for next track.`);
+    notify(
+      navigator.onLine
+        ? `Saved "${ds.name}" to Active Layers! Ready for next track.`
+        : `Saved "${ds.name}" offline! Queued to auto-sync when cell signal returns.`
+    );
   };
 
-  // Save current GPS Track & Pins as a NEW Project (local + cloud PostgreSQL)
+  // Save current GPS Track & Pins as a NEW Project (local + cloud, works offline too!)
   const handleSaveGpsToNewProject = async () => {
     const ds = buildGpsTrackDataset();
     const combinedDatasets = ds ? [...datasets, ds] : [...datasets];
@@ -1572,8 +1758,11 @@ export function MapViewer({
     const title =
       gpsNewProjectTitle.trim() ||
       `Field Track Project (${new Date().toLocaleDateString()})`;
-    const ok = await spendCredits(CLOUD_SAVE_COST, `Save GPS Project: ${title}`);
-    if (!ok) return;
+    const offlineNow = !navigator.onLine;
+    if (!offlineNow) {
+      const ok = await spendCredits(CLOUD_SAVE_COST, `Save GPS Project: ${title}`);
+      if (!ok) return;
+    }
 
     if (ds) {
       skipNextAutoFitRef.current = true;
@@ -1605,11 +1794,21 @@ export function MapViewer({
     setProjectTitle(title);
 
     if (isAuthenticated) {
-      fetch('/api/v1/maps', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(project),
-      }).catch(() => {});
+      if (!offlineNow) {
+        fetch('/api/v1/maps', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(project),
+        })
+          .then((r) => {
+            if (!r.ok) enqueueOfflineSync({ id: project.id, type: 'project', name: title, payload: project });
+          })
+          .catch(() => {
+            enqueueOfflineSync({ id: project.id, type: 'project', name: title, payload: project });
+          });
+      } else {
+        enqueueOfflineSync({ id: project.id, type: 'project', name: title, payload: project });
+      }
     }
 
     gpsTrackCountRef.current += 1;
@@ -1618,10 +1817,14 @@ export function MapViewer({
     setGpsMaxSpeedKmh(0);
     setGpsNewProjectTitle('');
     setGpsProjectPanelOpen(false);
-    notify(`Saved new project "${title}" (${CLOUD_SAVE_COST.toFixed(2)} cr).`);
+    notify(
+      offlineNow
+        ? `Saved "${title}" offline! Queued to auto-sync to your account when back online.`
+        : `Saved new project "${title}" (${CLOUD_SAVE_COST.toFixed(2)} cr).`
+    );
   };
 
-  // Update an EXISTING Project in place with new/continued GPS tracks, pins & layers
+  // Update an EXISTING Project in place with new/continued GPS tracks, pins & layers (works offline too!)
   const handleUpdateExistingProject = async (targetProjId: string) => {
     const existing = savedProjects.find((p) => p.id === targetProjId);
     if (!existing) {
@@ -1662,11 +1865,21 @@ export function MapViewer({
     setActiveProjectId(updated.id);
 
     if (isAuthenticated) {
-      fetch('/api/v1/maps', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updated),
-      }).catch(() => {});
+      if (navigator.onLine) {
+        fetch('/api/v1/maps', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        })
+          .then((r) => {
+            if (!r.ok) enqueueOfflineSync({ id: updated.id, type: 'project', name: updated.title, payload: updated });
+          })
+          .catch(() => {
+            enqueueOfflineSync({ id: updated.id, type: 'project', name: updated.title, payload: updated });
+          });
+      } else {
+        enqueueOfflineSync({ id: updated.id, type: 'project', name: updated.title, payload: updated });
+      }
     }
 
     gpsTrackCountRef.current += 1;
@@ -1674,7 +1887,11 @@ export function MapViewer({
     setGpsNotes([]);
     setGpsMaxSpeedKmh(0);
     setGpsProjectPanelOpen(false);
-    notify(`Updated project "${updated.title}" with your latest tracks & points!`);
+    notify(
+      navigator.onLine
+        ? `Updated project "${updated.title}" with your latest tracks & points!`
+        : `Updated "${updated.title}" offline! Queued to auto-sync when signal returns.`
+    );
   };
 
   // Continue recording tracks & points on an existing Saved Project
@@ -1933,7 +2150,7 @@ export function MapViewer({
           return [...cloud, ...prev.filter((p) => !seen.has(p.id))];
         });
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [isAuthenticated]);
 
   // Open project triggered from Project Workbench
@@ -2008,7 +2225,7 @@ export function MapViewer({
             popup.setContent(renderHtml(val));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
   };
 
@@ -2186,24 +2403,24 @@ export function MapViewer({
         const nativeZoom = ov.url.includes('rainviewer.com')
           ? 7
           : ov.url.includes('GoogleMapsCompatible_Level8')
-          ? 8
-          : ov.url.includes('mesonet.agron.iastate.edu')
-          ? 10
-          : ov.url.includes('World_Hillshade')
-          ? 16
-          : undefined;
+            ? 8
+            : ov.url.includes('mesonet.agron.iastate.edu')
+              ? 10
+              : ov.url.includes('World_Hillshade')
+                ? 16
+                : undefined;
         lyr =
           ov.kind === 'wms'
             ? L.tileLayer.wms(ov.url, {
-                layers: ov.wmsLayers || '',
-                format: 'image/png',
-                transparent: true,
-                opacity: ov.opacity,
-              })
+              layers: ov.wmsLayers || '',
+              format: 'image/png',
+              transparent: true,
+              opacity: ov.opacity,
+            })
             : L.tileLayer(ov.url, {
-                opacity: ov.opacity,
-                ...(nativeZoom ? { maxNativeZoom: nativeZoom, maxZoom: 19 } : {}),
-              });
+              opacity: ov.opacity,
+              ...(nativeZoom ? { maxNativeZoom: nativeZoom, maxZoom: 19 } : {}),
+            });
         overlayLayersRef.current.set(ov.id, lyr);
       }
       lyr.setOpacity(ov.opacity);
@@ -2425,6 +2642,7 @@ export function MapViewer({
     if (!isAuthenticated) return;
 
     const pushLive = (liveFlag: boolean) => {
+      if (!navigator.onLine) return;
       const t = latestTelemetryRef.current;
       const lastPt = t.gpsPoints[t.gpsPoints.length - 1];
       if (!lastPt && liveFlag) return;
@@ -2452,7 +2670,7 @@ export function MapViewer({
             photoData: n.photoData,
           })),
         }),
-      }).catch(() => {});
+      }).catch(() => { });
     };
 
     if (!gpsRecording) {
@@ -2685,7 +2903,7 @@ export function MapViewer({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updatedDs),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     notify(`Saved edited line "${editingLine.layerName}" (${formatDistance(distM)}).`);
@@ -2717,10 +2935,10 @@ export function MapViewer({
         editingLine.mode === 'delete'
           ? '#ef4444'
           : editingLine.mode === 'trim'
-          ? isTrimStart
-            ? '#f59e0b'
-            : '#ec4899'
-          : '#0284c7';
+            ? isTrimStart
+              ? '#f59e0b'
+              : '#ec4899'
+            : '#0284c7';
       const icon = L.divIcon({
         className: 'bg-transparent border-0',
         html: `<div style="width:14px;height:14px;border-radius:9999px;background:${bg};border:2.5px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,0.45);cursor:${editingLine.mode === 'move' ? 'grab' : 'pointer'}"></div>`,
@@ -2856,19 +3074,62 @@ export function MapViewer({
     }
     if (gpsPoints.length > 0) {
       const cur = gpsPoints[gpsPoints.length - 1];
+      const liveLsdText = gpsLastLsd || cur.lsd || '';
+      const modeTag = isOnline ? 'LIVE GPS' : 'OFFLINE GPS';
+      const tooltipParts = [
+        modeTag,
+        gpsSpeedKmh > 0 ? `${gpsSpeedKmh} km/h` : '',
+        gpsCompass || '',
+        liveLsdText,
+      ].filter(Boolean);
+
+      // Soft accuracy halo ring around live user position on the main map
       L.circleMarker([cur.lat, cur.lng], {
-        radius: 7,
+        radius: 16,
+        color: isOnline ? '#06b6d4' : '#f59e0b',
+        weight: 1.5,
+        fillColor: isOnline ? '#06b6d4' : '#f59e0b',
+        fillOpacity: 0.18,
+        interactive: false,
+      }).addTo(gg);
+
+      const userNav = buildNavLinks(cur.lat, cur.lng);
+      L.circleMarker([cur.lat, cur.lng], {
+        radius: 8,
         color: '#ffffff',
-        weight: 2.5,
-        fillColor: '#06b6d4',
+        weight: 3,
+        fillColor: isOnline ? '#0284c7' : '#d97706',
         fillOpacity: 1,
       })
-        .bindTooltip(cur.lsd ? `GPS · ${cur.lsd}` : 'Live GPS', {
+        .bindTooltip(tooltipParts.join(' · '), {
           permanent: gpsRecording,
           direction: 'top',
-          offset: [0, -10],
-          className: 'text-[10px] font-bold',
+          offset: [0, -12],
+          className: 'text-[10px] font-extrabold',
         })
+        .bindPopup(
+          `<div class="gc-popup">
+            <div class="gc-popup-head">
+              <div class="gc-popup-title">
+                <span class="gc-popup-dot" style="background:${isOnline ? '#22c55e' : '#f59e0b'}"></span>
+                <span>Your Live GPS (${isOnline ? 'Online' : 'Offline Satellite'})</span>
+              </div>
+              <div class="gc-popup-sub">${gpsPoints.length} track pts · ${gpsNotes.length} field pins</div>
+            </div>
+            <div class="gc-popup-body">
+              <div class="gc-popup-row"><span class="gc-popup-k">Speed</span><span class="gc-popup-v">${gpsSpeedKmh} km/h${gpsSpeedLimit?.kmh ? ` (Max ${gpsSpeedLimit.kmh})` : ''}</span></div>
+              <div class="gc-popup-row"><span class="gc-popup-k">Direction</span><span class="gc-popup-v">${gpsCompass || '—'}${gpsHeadingDeg !== null ? ` (${gpsHeadingDeg}°)` : ''}</span></div>
+              ${liveLsdText ? `<div class="gc-popup-row"><span class="gc-popup-k">LSD</span><span class="gc-popup-v gc-popup-lsd">${liveLsdText}</span></div>` : ''}
+              <div class="gc-popup-row"><span class="gc-popup-k">Coordinates</span><span class="gc-popup-v">${cur.lat.toFixed(6)}, ${cur.lng.toFixed(6)}</span></div>
+              <div class="gc-popup-nav">
+                <span>NAVIGATE</span>
+                <a href="${userNav.google}" target="_blank" rel="noopener noreferrer">Google ↗</a>
+                <a href="${userNav.apple}" target="_blank" rel="noopener noreferrer">Apple ↗</a>
+                <a href="${userNav.waze}" target="_blank" rel="noopener noreferrer">Waze ↗</a>
+              </div>
+            </div>
+          </div>`
+        )
         .addTo(gg);
     }
 
@@ -2899,7 +3160,7 @@ export function MapViewer({
         )
         .addTo(gg);
     }
-  }, [gpsPoints, gpsNotes, gpsRecording]);
+  }, [gpsPoints, gpsNotes, gpsRecording, gpsSpeedKmh, gpsCompass, gpsHeadingDeg, gpsLastLsd, gpsSpeedLimit, isOnline]);
 
   // Render Measure & Draw overlay
   useEffect(() => {
@@ -3443,8 +3704,8 @@ export function MapViewer({
           const dirDeg = Number.isFinite(courseDeg)
             ? courseDeg
             : Number.isFinite(headingDeg)
-            ? headingDeg
-            : 0;
+              ? headingDeg
+              : 0;
           const shipColor = shipTypeColor(String(p.Ship_Type || ''));
 
           let trailLine: L.Polyline | undefined;
@@ -3537,8 +3798,8 @@ export function MapViewer({
             typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/')
               ? props.Photo_Data
               : isLiveCamImg(props.Live_Camera)
-              ? String(props.Live_Camera)
-              : '';
+                ? String(props.Live_Camera)
+                : '';
 
           // Deduplicate case-insensitive keys (e.g. name + Name) so popups stay crisp and clean
           const seenKeys = new Set<string>();
@@ -3591,8 +3852,8 @@ export function MapViewer({
             const navHtml =
               pLat !== null && pLng !== null && Number.isFinite(pLat) && Number.isFinite(pLng)
                 ? (() => {
-                    const nav = buildNavLinks(pLat, pLng);
-                    return `<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 12px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;font-weight:700">
+                  const nav = buildNavLinks(pLat, pLng);
+                  return `<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 12px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;font-weight:700">
                       <span style="color:#64748b;font-size:10px;text-transform:uppercase;letter-spacing:0.04em">Navigate</span>
                       <div style="display:flex;gap:8px">
                         <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Google ↗</a>
@@ -3600,7 +3861,7 @@ export function MapViewer({
                         <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
                       </div>
                     </div>`;
-                  })()
+                })()
                 : '';
 
             const accentColor = isElevLayer ? '#ea580c' : color;
@@ -3634,8 +3895,8 @@ export function MapViewer({
               typeof props.Live_Camera === 'string' && props.Live_Camera.startsWith('http')
                 ? props.Live_Camera
                 : typeof props.Details === 'string' && props.Details.startsWith('http')
-                ? props.Details
-                : '';
+                  ? props.Details
+                  : '';
             if (liveUrl) {
               setOnMapPreview({
                 title: String(props.Name || ds.name),
@@ -3655,8 +3916,8 @@ export function MapViewer({
               props.Heading_deg && props.Heading_deg !== '—'
                 ? `${props.Heading_deg}°`
                 : props.Course_deg !== undefined
-                ? `${props.Course_deg}°`
-                : '';
+                  ? `${props.Course_deg}°`
+                  : '';
             lyr.bindTooltip([shipName, spd, hdg].filter(Boolean).join(' · '), {
               direction: 'top',
               offset: [0, -10],
@@ -3811,10 +4072,10 @@ export function MapViewer({
       names.length === 1
         ? names[0]
         : names.length === 2
-        ? `${names[0]}, ${names[1]}`
-        : names.length > 2
-        ? `${names[0]} (+${names.length - 1} more)`
-        : `Map Sketch (${drawnFeatures.length})`;
+          ? `${names[0]}, ${names[1]}`
+          : names.length > 2
+            ? `${names[0]} (+${names.length - 1} more)`
+            : `Map Sketch (${drawnFeatures.length})`;
     const newLayer: ParsedDataset = {
       id: `drawn-${Date.now()}`,
       name: layerName,
@@ -3889,11 +4150,11 @@ export function MapViewer({
     const p = selectedFeature.feature.properties || {};
     const label = String(
       p.Surface_Location ||
-        p.licence_no ||
-        p.name ||
-        p.Name ||
-        p.Company ||
-        selectedFeature.layerName
+      p.licence_no ||
+      p.name ||
+      p.Name ||
+      p.Company ||
+      selectedFeature.layerName
     ).trim();
     const fc = {
       type: 'FeatureCollection' as const,
@@ -3939,7 +4200,7 @@ export function MapViewer({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ds),
-      }).catch(() => {});
+      }).catch(() => { });
     }
     notify(`Added "${ds.name}" with all attributes to your Workspace (${FEATURE_WORKSPACE_COST.toFixed(2)} cr).`);
   };
@@ -4119,9 +4380,9 @@ export function MapViewer({
   const handleToggleFullscreen = () => {
     if (!containerRef.current) return;
     if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => { });
     } else {
-      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => { });
     }
   };
 
@@ -4479,8 +4740,8 @@ export function MapViewer({
                     drawTool === 'line'
                       ? 'e.g. Fence Line, Access Road...'
                       : drawTool === 'polygon'
-                      ? 'e.g. North Parcel, Field A...'
-                      : 'e.g. Benchmark, Gate 1...'
+                        ? 'e.g. North Parcel, Field A...'
+                        : 'e.g. Benchmark, Gate 1...'
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-sky-400"
                 />
@@ -4493,11 +4754,10 @@ export function MapViewer({
                     setDrawTool('point');
                     setDraftPts([]);
                   }}
-                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
-                    drawTool === 'point'
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${drawTool === 'point'
                       ? 'bg-sky-600 border-sky-600 text-white'
                       : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
-                  }`}
+                    }`}
                 >
                   <MapPin className="w-4 h-4" />
                   Point
@@ -4508,11 +4768,10 @@ export function MapViewer({
                     setDrawTool('line');
                     setDraftPts([]);
                   }}
-                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
-                    drawTool === 'line'
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${drawTool === 'line'
                       ? 'bg-sky-600 border-sky-600 text-white'
                       : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
-                  }`}
+                    }`}
                 >
                   <Ruler className="w-4 h-4" />
                   Distance
@@ -4523,11 +4782,10 @@ export function MapViewer({
                     setDrawTool('polygon');
                     setDraftPts([]);
                   }}
-                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${
-                    drawTool === 'polygon'
+                  className={`py-2 px-2 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-1 transition ${drawTool === 'polygon'
                       ? 'bg-sky-600 border-sky-600 text-white'
                       : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-sky-50'
-                  }`}
+                    }`}
                 >
                   <Pentagon className="w-4 h-4" />
                   Area
@@ -4553,14 +4811,14 @@ export function MapViewer({
                   )}
                   {((drawTool === 'line' && draftPts.length >= 2) ||
                     (drawTool === 'polygon' && draftPts.length >= 3)) && (
-                    <button
-                      type="button"
-                      onClick={handleFinishSketch}
-                      className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
-                    >
-                      {drawTool === 'line' ? 'Save Distance on Map' : 'Save Area on Map'}
-                    </button>
-                  )}
+                      <button
+                        type="button"
+                        onClick={handleFinishSketch}
+                        className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                      >
+                        {drawTool === 'line' ? 'Save Distance on Map' : 'Save Area on Map'}
+                      </button>
+                    )}
                 </div>
               )}
 
@@ -4658,17 +4916,17 @@ export function MapViewer({
                     onChange={(e) =>
                       setEnergyProvince(
                         e.target.value as
-                          | 'AUTO'
-                          | 'AB'
-                          | 'BC'
-                          | 'SK'
-                          | 'MB'
-                          | 'ON'
-                          | 'US'
-                          | 'UK'
-                          | 'NO'
-                          | 'AU'
-                          | 'GLOBAL'
+                        | 'AUTO'
+                        | 'AB'
+                        | 'BC'
+                        | 'SK'
+                        | 'MB'
+                        | 'ON'
+                        | 'US'
+                        | 'UK'
+                        | 'NO'
+                        | 'AU'
+                        | 'GLOBAL'
                       )
                     }
                     className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium"
@@ -5035,11 +5293,10 @@ export function MapViewer({
                         prev ? { ...prev, mode: m.id, trimStartIdx: null } : null
                       )
                     }
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
-                      editingLine.mode === m.id
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${editingLine.mode === m.id
                         ? 'bg-pink-500 text-white'
                         : 'bg-white/10 hover:bg-white/20 text-slate-200'
-                    }`}
+                      }`}
                   >
                     {m.label}
                   </button>
@@ -5106,11 +5363,10 @@ export function MapViewer({
                 <button
                   type="button"
                   onClick={handleToggleGpsRecording}
-                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
-                    gpsRecording
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${gpsRecording
                       ? 'bg-rose-600 text-white'
                       : 'bg-cyan-600 text-white'
-                  }`}
+                    }`}
                   title={gpsRecording ? 'Stop GPS Recording' : 'Start Live GPS Recording'}
                 >
                   {gpsRecording ? (
@@ -5128,11 +5384,10 @@ export function MapViewer({
                     setGpsProjectPanelOpen(false);
                     setGpsPinBarOpen((v) => !v);
                   }}
-                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
-                    gpsPinBarOpen
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${gpsPinBarOpen
                       ? 'bg-amber-600 text-white'
                       : 'bg-white/95 text-amber-700'
-                  }`}
+                    }`}
                   title="Drop Pin & Note at live GPS"
                 >
                   <MapPin className="w-5 h-5" />
@@ -5160,11 +5415,10 @@ export function MapViewer({
                     }
                     setGpsProjectPanelOpen((v) => !v);
                   }}
-                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${
-                    gpsProjectPanelOpen
+                  className={`w-13 h-13 rounded-2xl shadow-xl ring-2 ring-white/90 flex flex-col items-center justify-center gap-0.5 text-[10px] font-extrabold transition active:scale-95 ${gpsProjectPanelOpen
                       ? 'bg-emerald-600 text-white'
                       : 'bg-slate-900 text-emerald-400'
-                  }`}
+                    }`}
                   title="Save to Project, Update Project, or Continue Track"
                 >
                   <Save className="w-5 h-5" />
@@ -5262,8 +5516,8 @@ export function MapViewer({
                       <b>
                         {gpsPoints.length >= 2
                           ? formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[0] +
-                            ' ' +
-                            formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[1]
+                          ' ' +
+                          formatDistance(polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)))).split(' ')[1]
                           : '0 m'}
                       </b>
                     </span>
@@ -5433,9 +5687,8 @@ export function MapViewer({
                           <div className="flex items-center justify-between gap-2">
                             <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
                               <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  tr.isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                                }`}
+                                className={`w-2 h-2 rounded-full shrink-0 ${tr.isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                  }`}
                               />
                               <span>{tr.isSelf ? 'My Phone (This Account)' : tr.displayName}</span>
                             </div>
@@ -5522,11 +5775,10 @@ export function MapViewer({
                                   handleZoomToDataset(ds);
                                   setLiveFeedDrawerOpen(false);
                                 }}
-                                className={`px-2.5 py-1 rounded-lg font-bold shrink-0 ${
-                                  alreadyLoaded
+                                className={`px-2.5 py-1 rounded-lg font-bold shrink-0 ${alreadyLoaded
                                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                     : 'bg-sky-600 hover:bg-sky-500 text-white'
-                                }`}
+                                  }`}
                               >
                                 {alreadyLoaded ? 'Zoom' : 'Show'}
                               </button>
@@ -5685,8 +5937,8 @@ export function MapViewer({
                   <div className="text-xs font-bold truncate">
                     {String(
                       selectedFeature.feature.properties?.Company ||
-                        selectedFeature.feature.properties?.name ||
-                        selectedFeature.layerName
+                      selectedFeature.feature.properties?.name ||
+                      selectedFeature.layerName
                     )}
                   </div>
                 </div>
@@ -5767,8 +6019,8 @@ export function MapViewer({
                     typeof p.Live_Camera === 'string' && p.Live_Camera.startsWith('http')
                       ? p.Live_Camera
                       : typeof p.Details === 'string' && p.Details.startsWith('http')
-                      ? p.Details
-                      : '';
+                        ? p.Details
+                        : '';
 
                   return (
                     <div className="space-y-2">
@@ -5790,7 +6042,7 @@ export function MapViewer({
                         >
                           <Camera className="w-3.5 h-3.5 text-sky-400" />
                           {liveLinkUrl.includes('/map/Cctv/') ||
-                          /\.(jpe?g|png|webp)(\?|$)/i.test(liveLinkUrl)
+                            /\.(jpe?g|png|webp)(\?|$)/i.test(liveLinkUrl)
                             ? 'View Live Highway Camera on Map'
                             : 'Open Details on Map'}
                         </button>
@@ -5857,13 +6109,13 @@ export function MapViewer({
                   {Object.entries(selectedFeature.feature.properties || {})
                     .filter(([k]) => k !== 'Photo_Data')
                     .map(([k, v]) => (
-                    <div key={k} className="py-1 flex items-start justify-between gap-2">
-                      <span className="font-semibold text-slate-500 shrink-0">{k}</span>
-                      <span className="text-slate-900 text-right break-all font-mono">
-                        {String(v ?? '—')}
-                      </span>
-                    </div>
-                  ))}
+                      <div key={k} className="py-1 flex items-start justify-between gap-2">
+                        <span className="font-semibold text-slate-500 shrink-0">{k}</span>
+                        <span className="text-slate-900 text-right break-all font-mono">
+                          {String(v ?? '—')}
+                        </span>
+                      </div>
+                    ))}
                 </div>
 
                 {/* Export Entire Info to Workspace */}
@@ -5925,17 +6177,21 @@ export function MapViewer({
             </div>
           )}
 
-          {/* Live Driving Telemetry HUD (shown on map while GPS Recording is active) */}
+          {/* Live Driving Telemetry HUD (shown on map while GPS Recording is active — never forces map centering) */}
           {gpsRecording && (
             <div className="absolute top-[5.2rem] left-1/2 -translate-x-1/2 z-[430] pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded-2xl bg-slate-950/92 backdrop-blur-md text-white shadow-xl border border-cyan-400/40 max-w-[94vw]">
+              {!isOnline && (
+                <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[9px] font-extrabold uppercase tracking-wider shrink-0">
+                  Offline GPS
+                </span>
+              )}
               {/* Live Speed */}
               <div className="flex items-baseline gap-1 pr-2 border-r border-white/15">
                 <span
-                  className={`text-lg font-mono font-black leading-none ${
-                    gpsSpeedLimit?.kmh && gpsSpeedKmh > gpsSpeedLimit.kmh + 5
+                  className={`text-lg font-mono font-black leading-none ${gpsSpeedLimit?.kmh && gpsSpeedKmh > gpsSpeedLimit.kmh + 5
                       ? 'text-rose-400'
                       : 'text-emerald-400'
-                  }`}
+                    }`}
                 >
                   {gpsSpeedKmh}
                 </span>
@@ -5973,14 +6229,50 @@ export function MapViewer({
                   {gpsLastLsd}
                 </div>
               )}
+
+              {/* Optional manual "Jump to my GPS" button — map never auto-centers unless tapped */}
+              {gpsPoints.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const last = gpsPoints[gpsPoints.length - 1];
+                    if (last) mapRef.current?.panTo([last.lat, last.lng], { animate: true });
+                  }}
+                  className="ml-0.5 p-1 rounded-lg bg-white/10 hover:bg-white/20 text-cyan-300 transition shrink-0"
+                  title="Jump map to your current GPS position"
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 
-          {/* Bottom-Left Live Coordinates, Weather & Snow Depth HUD (leaves room for GEO Dude on right) */}
+          {/* Bottom-Left Live Coordinates, Offline Status, Weather & Snow Depth HUD (leaves room for GEO Dude on right) */}
           <div className="absolute bottom-20 md:bottom-4 left-3 right-16 sm:right-44 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none">
             <div className="px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px]">
               {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
             </div>
+            {!isOnline && (
+              <div className="pointer-events-auto px-2.5 py-1 rounded-lg bg-amber-600/95 text-white text-[10px] sm:text-[11px] font-bold shadow-md flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                Offline • Satellite GPS Ready
+              </div>
+            )}
+            {offlineSyncQueue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => flushOfflineSyncQueue(false)}
+                disabled={offlineSyncing}
+                className="pointer-events-auto px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] sm:text-[11px] font-bold shadow-md transition"
+                title="Sync saved offline tracks & projects to your cloud account"
+              >
+                {offlineSyncing
+                  ? 'Syncing...'
+                  : isOnline
+                    ? `Sync Offline (${offlineSyncQueue.length})`
+                    : `Queued Offline (${offlineSyncQueue.length})`}
+              </button>
+            )}
             {weatherOn && (
               <div className="pointer-events-auto px-2.5 py-1 rounded-lg bg-slate-900/90 backdrop-blur-xs text-white text-[10px] sm:text-[11px] border border-cyan-400/50 flex items-center gap-2 shadow-md">
                 <Wind className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
@@ -6060,977 +6352,969 @@ export function MapViewer({
               </button>
             </div>
             {/* Place / Coordinate Search */}
-          <form onSubmit={handleLocationSearch} className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search place or lat, lon..."
-              className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:border-sky-400"
-            />
-            {searching && (
-              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-sky-600">
-                ...
-              </span>
-            )}
-          </form>
-
-          {/* Saved Locations (LSD & GPS) Menu */}
-          <div className="space-y-2 border-b border-slate-200 pb-3">
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-600">
-                <MapPin className="w-3.5 h-3.5 text-sky-600" />
-                Saved Locations ({savedLocations.length})
-              </div>
-              {savedLocations.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSavedLocations([]);
-                    setSelectedLocationId(null);
-                    setActiveLsd(null);
-                    try {
-                      localStorage.removeItem(SAVED_LOCATIONS_KEY);
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                  className="text-[10px] font-semibold text-slate-400 hover:text-rose-600"
-                >
-                  Clear all
-                </button>
+            <form onSubmit={handleLocationSearch} className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search place or lat, lon..."
+                className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:border-sky-400"
+              />
+              {searching && (
+                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-sky-600">
+                  ...
+                </span>
               )}
-            </div>
+            </form>
 
-            {savedLocations.length === 0 ? (
-              <p className="text-[11px] text-slate-400 bg-white rounded-xl border border-dashed border-slate-200 p-2.5">
-                Right-click anywhere on the map or search an LSD above to save locations here.
-              </p>
-            ) : (
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-                {savedLocations.map((loc) => {
-                  const isSel = selectedLocationId === loc.id;
-                  return (
-                    <div
-                      key={loc.id}
-                      onClick={() => {
-                        setSelectedLocationId(loc.id);
-                        setActiveLsd(loc.lsdResult);
-                        const box =
-                          loc.lsdResult.lsdBox ??
-                          loc.lsdResult.quarterBox ??
-                          loc.lsdResult.sectionBox;
-                        if (mapRef.current && box) {
-                          mapRef.current.fitBounds(
-                            [
-                              [box.south, box.west],
-                              [box.north, box.east],
-                            ],
-                            { padding: [60, 60], maxZoom: 16 }
-                          );
-                        }
-                      }}
-                      className={`rounded-xl border p-2.5 cursor-pointer transition space-y-1.5 ${
-                        isSel
-                          ? 'bg-sky-50 border-sky-400 shadow-2xs'
-                          : 'bg-white border-slate-200 hover:border-sky-300'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="font-mono font-bold text-xs text-sky-800 truncate">
-                          {loc.normalized}
-                        </span>
-                        <span className="text-[10px] font-mono text-slate-400 shrink-0">
-                          {loc.quarter} · Sec {loc.section}
-                        </span>
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-500">
-                        {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
-                      </div>
-                      {isSel && (
-                        <div className="space-y-1.5 pt-1 border-t border-sky-200/80">
-                          {loc.photoData && (
-                            <img
-                              src={loc.photoData}
-                              alt={loc.normalized}
-                              className="w-full h-24 object-cover rounded-lg border border-slate-200"
-                            />
-                          )}
-                          {/* One-Tap Drive to LSD Navigation */}
-                          {(() => {
-                            const nav = buildNavLinks(loc.lat, loc.lng);
-                            return (
-                              <div
-                                className="flex items-center gap-1 text-[10px]"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <a
-                                  href={nav.google}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="flex-1 py-1 px-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-bold flex items-center justify-center gap-1"
-                                >
-                                  <Navigation className="w-3 h-3 text-emerald-700" />
-                                  Drive (Google)
-                                </a>
-                                <a
-                                  href={nav.apple}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
-                                >
-                                  Apple
-                                </a>
-                                <a
-                                  href={nav.waze}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
-                                >
-                                  Waze
-                                </a>
-                              </div>
-                            );
-                          })()}
-                          {/* Attach Photo from Phone Camera or Computer */}
-                          <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, true)}
-                              className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
-                            >
-                              <Camera className="w-3 h-3 text-sky-600" />
-                              Take Photo
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, false)}
-                              className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
-                            >
-                              <ImagePlus className="w-3 h-3 text-teal-600" />
-                              Upload Photo
-                            </button>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleSaveLocationToLayer(loc);
-                              }}
-                              className="flex-1 py-1 px-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1"
-                            >
-                              <Plus className="w-3 h-3" />
-                              Save to Layer
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDeleteSavedLocation(loc.id);
-                              }}
-                              className="py-1 px-2 rounded-lg bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 text-[11px] font-semibold flex items-center gap-1"
-                              title="Delete saved location"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Delete
-                            </button>
-                          </div>
-                          <a
-                            href={
-                              loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6')
-                                ? 'https://alta.registries.gov.ab.ca/spinii/logon.aspx'
-                                : 'https://apps.isc.ca/LAND2/Login'
-                            }
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="block text-center py-1 px-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[10px] font-semibold"
-                          >
-                            Check Private Land Title ({loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6') ? 'Alberta SPIN2' : 'SK ISC'}) ↗
-                          </a>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-2.5 flex-1">
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                <Layers className="w-3.5 h-3.5" />
-                Active Layers ({vectorDatasets.length + overlays.length})
-              </div>
-              <div className="flex items-center gap-2">
-                {vectorDatasets.length >= 2 && (
+            {/* Saved Locations (LSD & GPS) Menu */}
+            <div className="space-y-2 border-b border-slate-200 pb-3">
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                  <MapPin className="w-3.5 h-3.5 text-sky-600" />
+                  Saved Locations ({savedLocations.length})
+                </div>
+                {savedLocations.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setCombineIds(new Set(vectorDatasets.map((d) => d.id)));
-                      setCombineName('Combined Layers');
-                      setCombineOpen((v) => !v);
+                      setSavedLocations([]);
+                      setSelectedLocationId(null);
+                      setActiveLsd(null);
+                      try {
+                        localStorage.removeItem(SAVED_LOCATIONS_KEY);
+                      } catch {
+                        // ignore
+                      }
                     }}
-                    className="text-xs font-semibold text-sky-700 hover:underline flex items-center gap-0.5"
-                    title="Combine multiple layers into one"
+                    className="text-[10px] font-semibold text-slate-400 hover:text-rose-600"
                   >
-                    <GitMerge className="w-3 h-3" /> Combine
+                    Clear all
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreatingFolderParent(creatingFolderParent === null ? undefined : null);
-                    setNewFolderName('');
-                  }}
-                  className="text-xs font-semibold text-amber-700 hover:underline flex items-center gap-0.5"
-                  title="Create a new main folder"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" /> Folder
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAddDataOpen(true)}
-                  className="text-xs font-semibold text-emerald-700 hover:underline flex items-center gap-0.5"
-                >
-                  <Plus className="w-3 h-3" /> Add
-                </button>
               </div>
+
+              {savedLocations.length === 0 ? (
+                <p className="text-[11px] text-slate-400 bg-white rounded-xl border border-dashed border-slate-200 p-2.5">
+                  Right-click anywhere on the map or search an LSD above to save locations here.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                  {savedLocations.map((loc) => {
+                    const isSel = selectedLocationId === loc.id;
+                    return (
+                      <div
+                        key={loc.id}
+                        onClick={() => {
+                          setSelectedLocationId(loc.id);
+                          setActiveLsd(loc.lsdResult);
+                          const box =
+                            loc.lsdResult.lsdBox ??
+                            loc.lsdResult.quarterBox ??
+                            loc.lsdResult.sectionBox;
+                          if (mapRef.current && box) {
+                            mapRef.current.fitBounds(
+                              [
+                                [box.south, box.west],
+                                [box.north, box.east],
+                              ],
+                              { padding: [60, 60], maxZoom: 16 }
+                            );
+                          }
+                        }}
+                        className={`rounded-xl border p-2.5 cursor-pointer transition space-y-1.5 ${isSel
+                            ? 'bg-sky-50 border-sky-400 shadow-2xs'
+                            : 'bg-white border-slate-200 hover:border-sky-300'
+                          }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-mono font-bold text-xs text-sky-800 truncate">
+                            {loc.normalized}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                            {loc.quarter} · Sec {loc.section}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
+                        </div>
+                        {isSel && (
+                          <div className="space-y-1.5 pt-1 border-t border-sky-200/80">
+                            {loc.photoData && (
+                              <img
+                                src={loc.photoData}
+                                alt={loc.normalized}
+                                className="w-full h-24 object-cover rounded-lg border border-slate-200"
+                              />
+                            )}
+                            {/* One-Tap Drive to LSD Navigation */}
+                            {(() => {
+                              const nav = buildNavLinks(loc.lat, loc.lng);
+                              return (
+                                <div
+                                  className="flex items-center gap-1 text-[10px]"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <a
+                                    href={nav.google}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="flex-1 py-1 px-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-bold flex items-center justify-center gap-1"
+                                  >
+                                    <Navigation className="w-3 h-3 text-emerald-700" />
+                                    Drive (Google)
+                                  </a>
+                                  <a
+                                    href={nav.apple}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
+                                  >
+                                    Apple
+                                  </a>
+                                  <a
+                                    href={nav.waze}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="py-1 px-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold"
+                                  >
+                                    Waze
+                                  </a>
+                                </div>
+                              );
+                            })()}
+                            {/* Attach Photo from Phone Camera or Computer */}
+                            <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, true)}
+                                className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                              >
+                                <Camera className="w-3 h-3 text-sky-600" />
+                                Take Photo
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => triggerPhotoAttach({ savedLocId: loc.id }, false)}
+                                className="flex-1 py-1 px-2 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-slate-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                              >
+                                <ImagePlus className="w-3 h-3 text-teal-600" />
+                                Upload Photo
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSaveLocationToLayer(loc);
+                                }}
+                                className="flex-1 py-1 px-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Save to Layer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteSavedLocation(loc.id);
+                                }}
+                                className="py-1 px-2 rounded-lg bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 text-[11px] font-semibold flex items-center gap-1"
+                                title="Delete saved location"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Delete
+                              </button>
+                            </div>
+                            <a
+                              href={
+                                loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6')
+                                  ? 'https://alta.registries.gov.ab.ca/spinii/logon.aspx'
+                                  : 'https://apps.isc.ca/LAND2/Login'
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="block text-center py-1 px-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[10px] font-semibold"
+                            >
+                              Check Private Land Title ({loc.meridian.includes('4') || loc.meridian.includes('5') || loc.meridian.includes('6') ? 'Alberta SPIN2' : 'SK ISC'}) ↗
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {/* Inline New Main Folder Creator */}
-            {creatingFolderParent === null && (
-              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-1.5">
-                <FolderPlus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <input
-                  type="text"
-                  autoFocus
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleCreateLayerFolder(null);
-                    if (e.key === 'Escape') setCreatingFolderParent(undefined);
-                  }}
-                  placeholder="Main folder name..."
-                  className="flex-1 min-w-0 rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-amber-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleCreateLayerFolder(null)}
-                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold"
-                >
-                  Add
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreatingFolderParent(undefined)}
-                  className="p-1 text-slate-400 hover:text-slate-700"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            <div className="space-y-2.5 flex-1">
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <Layers className="w-3.5 h-3.5" />
+                  Active Layers ({vectorDatasets.length + overlays.length})
+                </div>
+                <div className="flex items-center gap-2">
+                  {vectorDatasets.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCombineIds(new Set(vectorDatasets.map((d) => d.id)));
+                        setCombineName('Combined Layers');
+                        setCombineOpen((v) => !v);
+                      }}
+                      className="text-xs font-semibold text-sky-700 hover:underline flex items-center gap-0.5"
+                      title="Combine multiple layers into one"
+                    >
+                      <GitMerge className="w-3 h-3" /> Combine
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatingFolderParent(creatingFolderParent === null ? undefined : null);
+                      setNewFolderName('');
+                    }}
+                    className="text-xs font-semibold text-amber-700 hover:underline flex items-center gap-0.5"
+                    title="Create a new main folder"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" /> Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddDataOpen(true)}
+                    className="text-xs font-semibold text-emerald-700 hover:underline flex items-center gap-0.5"
+                  >
+                    <Plus className="w-3 h-3" /> Add
+                  </button>
+                </div>
               </div>
-            )}
 
-            {combineOpen && vectorDatasets.length >= 2 && (
-              <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
-                <div className="font-bold text-sky-900 flex items-center justify-between">
-                  <span className="flex items-center gap-1">
-                    <GitMerge className="w-3.5 h-3.5" /> Combine Layers
-                  </span>
-                  <button type="button" onClick={() => setCombineOpen(false)} className="text-sky-600">
+              {/* Inline New Main Folder Creator */}
+              {creatingFolderParent === null && (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-1.5">
+                  <FolderPlus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleCreateLayerFolder(null);
+                      if (e.key === 'Escape') setCreatingFolderParent(undefined);
+                    }}
+                    placeholder="Main folder name..."
+                    className="flex-1 min-w-0 rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCreateLayerFolder(null)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold"
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingFolderParent(undefined)}
+                    className="p-1 text-slate-400 hover:text-slate-700"
+                  >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <input
-                  type="text"
-                  value={combineName}
-                  onChange={(e) => setCombineName(e.target.value)}
-                  placeholder="New combined layer name"
-                  className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs"
-                />
-                <div className="space-y-1 max-h-28 overflow-y-auto">
-                  {vectorDatasets.map((ds) => (
-                    <label key={ds.id} className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={combineIds.has(ds.id)}
-                        onChange={(e) =>
-                          setCombineIds((prev) => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(ds.id);
-                            else next.delete(ds.id);
-                            return next;
-                          })
-                        }
-                        className="rounded border-slate-300"
-                      />
-                      <span className="truncate">{ds.name} ({ds.featureCount})</span>
-                    </label>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCombineLayers}
-                  className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
-                >
-                  Merge {combineIds.size} Layers{mapCombineCost > 0 ? ` (${mapCombineCost.toFixed(2)} cr)` : ''}
-                </button>
-              </div>
-            )}
+              )}
 
-            {overlays.length > 0 && (
-              <div className="space-y-1.5">
-                {overlays.map((ov) => (
-                  <div
-                    key={ov.id}
-                    className="p-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 text-xs space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="flex items-center gap-2 font-semibold text-slate-800 cursor-pointer truncate">
+              {combineOpen && vectorDatasets.length >= 2 && (
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
+                  <div className="font-bold text-sky-900 flex items-center justify-between">
+                    <span className="flex items-center gap-1">
+                      <GitMerge className="w-3.5 h-3.5" /> Combine Layers
+                    </span>
+                    <button type="button" onClick={() => setCombineOpen(false)} className="text-sky-600">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={combineName}
+                    onChange={(e) => setCombineName(e.target.value)}
+                    placeholder="New combined layer name"
+                    className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {vectorDatasets.map((ds) => (
+                      <label key={ds.id} className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
                         <input
                           type="checkbox"
-                          checked={ov.visible}
+                          checked={combineIds.has(ds.id)}
                           onChange={(e) =>
-                            setOverlays((prev) =>
-                              prev.map((x) =>
-                                x.id === ov.id ? { ...x, visible: e.target.checked } : x
-                              )
-                            )
+                            setCombineIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(ds.id);
+                              else next.delete(ds.id);
+                              return next;
+                            })
                           }
                           className="rounded border-slate-300"
                         />
-                        <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">
-                          {ov.kind}
-                        </span>
-                        <span className="truncate">{ov.name}</span>
+                        <span className="truncate">{ds.name} ({ds.featureCount})</span>
                       </label>
-                      <button
-                        type="button"
-                        onClick={() => setOverlays((prev) => prev.filter((x) => x.id !== ov.id))}
-                        className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
-                        title="Remove overlay"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="pl-6 flex items-center gap-2 text-[10px] text-slate-500">
-                      <span>Opacity</span>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={1}
-                        step={0.05}
-                        value={ov.opacity}
-                        onChange={(e) =>
-                          setOverlays((prev) =>
-                            prev.map((x) =>
-                              x.id === ov.id ? { ...x, opacity: Number(e.target.value) } : x
-                            )
-                          )
-                        }
-                        className="flex-1 h-1"
-                      />
-                      <span className="font-mono">{Math.round(ov.opacity * 100)}%</span>
-                    </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={handleCombineLayers}
+                    className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                  >
+                    Merge {combineIds.size} Layers{mapCombineCost > 0 ? ` (${mapCombineCost.toFixed(2)} cr)` : ''}
+                  </button>
+                </div>
+              )}
 
-            {vectorDatasets.length === 0 && layerFolders.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 p-4 text-xs text-slate-500 space-y-2">
-                <p className="leading-relaxed">
-                  Click <strong>+ Add data</strong> to load Shapefiles, GeoJSON, KML, GPX, DXF, or CSV directly onto the map — or click <strong>+ Folder</strong> to organize layers into nested folders.
-                </p>
-              </div>
-            ) : (
-              (() => {
-                const renderVectorLayerCard = (ds: ParsedDataset, idx: number) => {
-                  const style: LayerStyle = layerStyles[ds.id] ?? {
-                    color: LAYER_COLORS[idx % LAYER_COLORS.length],
-                    weight: 3,
-                    pointIcon: 'pin',
-                  };
-                  const color = style.color;
-                  const visible = !hiddenIds.has(ds.id);
-                  const isEditingStyle = editingStyleId === ds.id;
-                  const isCombinedFolder = Boolean(ds.combinedFrom && ds.combinedFrom.length > 0);
-                  const isFolderOpen = expandedFolders.has(ds.id);
-                  const assignedFolderId = layerFolderMap[ds.id] || '';
-                  return (
+              {overlays.length > 0 && (
+                <div className="space-y-1.5">
+                  {overlays.map((ov) => (
                     <div
-                      key={ds.id}
-                      onClick={() => setSelectedTableId(ds.id)}
-                      className={`p-2.5 rounded-xl border text-xs cursor-pointer transition ${
-                        isCombinedFolder
-                          ? activeTableDataset?.id === ds.id
-                            ? 'bg-sky-50/70 border-sky-400 shadow-xs'
-                            : 'bg-slate-50/90 border-sky-200 hover:bg-white'
-                          : activeTableDataset?.id === ds.id
-                          ? 'bg-white border-sky-300 shadow-xs'
-                          : 'bg-white/70 border-slate-200 hover:bg-white'
-                      }`}
+                      key={ov.id}
+                      className="p-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 text-xs space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {isCombinedFolder && (
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 font-semibold text-slate-800 cursor-pointer truncate">
+                          <input
+                            type="checkbox"
+                            checked={ov.visible}
+                            onChange={(e) =>
+                              setOverlays((prev) =>
+                                prev.map((x) =>
+                                  x.id === ov.id ? { ...x, visible: e.target.checked } : x
+                                )
+                              )
+                            }
+                            className="rounded border-slate-300"
+                          />
+                          <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">
+                            {ov.kind}
+                          </span>
+                          <span className="truncate">{ov.name}</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setOverlays((prev) => prev.filter((x) => x.id !== ov.id))}
+                          className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                          title="Remove overlay"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="pl-6 flex items-center gap-2 text-[10px] text-slate-500">
+                        <span>Opacity</span>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          value={ov.opacity}
+                          onChange={(e) =>
+                            setOverlays((prev) =>
+                              prev.map((x) =>
+                                x.id === ov.id ? { ...x, opacity: Number(e.target.value) } : x
+                              )
+                            )
+                          }
+                          className="flex-1 h-1"
+                        />
+                        <span className="font-mono">{Math.round(ov.opacity * 100)}%</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {vectorDatasets.length === 0 && layerFolders.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 p-4 text-xs text-slate-500 space-y-2">
+                  <p className="leading-relaxed">
+                    Click <strong>+ Add data</strong> to load Shapefiles, GeoJSON, KML, GPX, DXF, or CSV directly onto the map — or click <strong>+ Folder</strong> to organize layers into nested folders.
+                  </p>
+                </div>
+              ) : (
+                (() => {
+                  const renderVectorLayerCard = (ds: ParsedDataset, idx: number) => {
+                    const style: LayerStyle = layerStyles[ds.id] ?? {
+                      color: LAYER_COLORS[idx % LAYER_COLORS.length],
+                      weight: 3,
+                      pointIcon: 'pin',
+                    };
+                    const color = style.color;
+                    const visible = !hiddenIds.has(ds.id);
+                    const isEditingStyle = editingStyleId === ds.id;
+                    const isCombinedFolder = Boolean(ds.combinedFrom && ds.combinedFrom.length > 0);
+                    const isFolderOpen = expandedFolders.has(ds.id);
+                    const assignedFolderId = layerFolderMap[ds.id] || '';
+                    return (
+                      <div
+                        key={ds.id}
+                        onClick={() => setSelectedTableId(ds.id)}
+                        className={`p-2.5 rounded-xl border text-xs cursor-pointer transition ${isCombinedFolder
+                            ? activeTableDataset?.id === ds.id
+                              ? 'bg-sky-50/70 border-sky-400 shadow-xs'
+                              : 'bg-slate-50/90 border-sky-200 hover:bg-white'
+                            : activeTableDataset?.id === ds.id
+                              ? 'bg-white border-sky-300 shadow-xs'
+                              : 'bg-white/70 border-slate-200 hover:bg-white'
+                          }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isCombinedFolder && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedFolders((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(ds.id)) next.delete(ds.id);
+                                    else next.add(ds.id);
+                                    return next;
+                                  });
+                                }}
+                                className="p-0.5 rounded hover:bg-sky-100 text-sky-700 shrink-0"
+                                title={isFolderOpen ? 'Collapse folder' : 'Expand combined layers'}
+                              >
+                                {isFolderOpen ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <label className="flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer truncate">
+                              <input
+                                type="checkbox"
+                                checked={visible}
+                                onChange={() => toggleLayer(ds.id)}
+                                onClick={(e) => e.stopPropagation()}
+                                className="rounded border-slate-300"
+                              />
+                              {isCombinedFolder ? (
+                                isFolderOpen ? (
+                                  <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                                ) : (
+                                  <Folder className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                                )
+                              ) : (
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: color }}
+                                />
+                              )}
+                              <span className="truncate">{ds.name}</span>
+                            </label>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {(ds.geometryTypes.includes('LineString') ||
+                              ds.geometryTypes.includes('MultiLineString')) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startEditingLineLayer(ds, 0);
+                                  }}
+                                  className="p-1 rounded hover:bg-pink-50 text-slate-400 hover:text-pink-600"
+                                  title="Edit GPS trail / line (remove or add portions)"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setExpandedFolders((prev) => {
+                                setEditingStyleId(isEditingStyle ? null : ds.id);
+                              }}
+                              className={`p-1 rounded ${isEditingStyle
+                                  ? 'bg-sky-100 text-sky-700'
+                                  : 'hover:bg-sky-50 text-slate-400 hover:text-sky-600'
+                                }`}
+                              title="Change line color & marker icon"
+                            >
+                              <Palette className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleZoomToDataset(ds);
+                              }}
+                              className="p-1 rounded hover:bg-sky-50 text-slate-400 hover:text-sky-600"
+                              title="Zoom to layer"
+                            >
+                              <Crosshair className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
+                                if (isAuthenticated) {
+                                  fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, {
+                                    method: 'DELETE',
+                                  }).catch(() => { });
+                                }
+                              }}
+                              className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                              title="Remove layer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="mt-1 pl-6 text-[11px] text-slate-500 flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedFeatureLayers((prev) => {
                                   const next = new Set(prev);
                                   if (next.has(ds.id)) next.delete(ds.id);
                                   else next.add(ds.id);
                                   return next;
                                 });
                               }}
-                              className="p-0.5 rounded hover:bg-sky-100 text-sky-700 shrink-0"
-                              title={isFolderOpen ? 'Collapse folder' : 'Expand combined layers'}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-sky-800 font-semibold transition"
+                              title="Slide open to view all features in this layer"
                             >
-                              {isFolderOpen ? (
+                              {expandedFeatureLayers.has(ds.id) ? (
+                                <ChevronDown className="w-3 h-3 text-sky-600" />
+                              ) : (
+                                <ChevronRight className="w-3 h-3 text-slate-500" />
+                              )}
+                              <span>{ds.featureCount} features</span>
+                            </button>
+                            <span className="truncate text-[10px] text-slate-400">{ds.detectedCrs}</span>
+                          </div>
+                          {isCombinedFolder && (
+                            <span className="px-1.5 py-0.2 rounded-full bg-sky-100 text-sky-700 font-semibold text-[10px] shrink-0">
+                              {ds.combinedFrom!.length} layers
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Slide-Open Feature List for This Layer */}
+                        {expandedFeatureLayers.has(ds.id) && ds.geojson?.features && ds.geojson.features.length > 0 && (
+                          <div
+                            className="mt-2 ml-4 pl-2.5 border-l-2 border-sky-200 space-y-1 max-h-48 overflow-y-auto pr-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {ds.geojson.features.map((feat, fIdx) => {
+                              const fp = feat.properties || {};
+                              const label = String(
+                                fp.Name || fp.name || fp.Company || fp.LSD || `${feat.geometry?.type || 'Feature'} #${fIdx + 1}`
+                              ).trim();
+                              const sub = String(fp.LSD || fp.folder || fp.Company || feat.geometry?.type || '');
+                              return (
+                                <button
+                                  key={fIdx}
+                                  type="button"
+                                  onClick={() => {
+                                    const wgsFeat =
+                                      ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326'
+                                        ? reprojectGeoJSON(
+                                          { type: 'FeatureCollection', features: [feat] },
+                                          ds.detectedCrs,
+                                          'EPSG:4326'
+                                        ).features[0] || feat
+                                        : feat;
+                                    setSelectedFeature({
+                                      layerName: ds.name,
+                                      sourceFormat: ds.sourceFormat,
+                                      feature: wgsFeat,
+                                    });
+                                    const map = mapRef.current;
+                                    if (map && wgsFeat.geometry) {
+                                      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                                      const tmp = L.geoJSON(wgsFeat as any);
+                                      const b = tmp.getBounds();
+                                      if (b.isValid()) {
+                                        if (wgsFeat.geometry.type === 'Point') {
+                                          map.setView(b.getCenter(), Math.max(map.getZoom(), 15), { animate: true });
+                                        } else {
+                                          map.fitBounds(b, { padding: [50, 50], maxZoom: 16 });
+                                        }
+                                      }
+                                    }
+                                  }}
+                                  className="w-full px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-sky-50 border border-slate-200/80 hover:border-sky-300 text-left flex items-center justify-between gap-2 transition"
+                                >
+                                  <div className="min-w-0 flex items-center gap-1.5">
+                                    <span
+                                      className="w-2 h-2 rounded-full shrink-0"
+                                      style={{ backgroundColor: color }}
+                                    />
+                                    <span className="text-[11px] font-bold text-slate-800 truncate">
+                                      {label}
+                                    </span>
+                                  </div>
+                                  {sub && sub !== label && (
+                                    <span className="text-[10px] font-mono text-sky-700 truncate max-w-[100px] shrink-0">
+                                      {sub}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Slide-out Folder Contents for Combined Layers */}
+                        {isCombinedFolder && isFolderOpen && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-2 ml-3 pl-2.5 border-l-2 border-sky-200 space-y-1.5"
+                          >
+                            {ds.combinedFrom!.map((sub) => {
+                              const subKey = `${ds.id}::${sub.name}`;
+                              const subVisible = !hiddenSubLayers.has(subKey);
+                              return (
+                                <label
+                                  key={sub.id}
+                                  className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/90 border border-slate-200/80 text-[11px] cursor-pointer hover:border-sky-300 transition"
+                                >
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={subVisible}
+                                      onChange={() =>
+                                        setHiddenSubLayers((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(subKey)) next.delete(subKey);
+                                          else next.add(subKey);
+                                          return next;
+                                        })
+                                      }
+                                      className="rounded border-slate-300 text-sky-600"
+                                    />
+                                    <span className="font-medium text-slate-700 truncate">
+                                      {sub.name}
+                                    </span>
+                                  </span>
+                                  <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                    {sub.featureCount}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {isEditingStyle && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-2 pt-2 border-t border-slate-100 space-y-2"
+                          >
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {COLOR_SWATCHES.map((sw) => (
+                                <button
+                                  key={sw.hex}
+                                  type="button"
+                                  onClick={() =>
+                                    setLayerStyles((prev) => ({
+                                      ...prev,
+                                      [ds.id]: { ...style, color: sw.hex },
+                                    }))
+                                  }
+                                  className={`w-4 h-4 rounded-full border ${color === sw.hex ? 'border-slate-900 scale-110' : 'border-white'
+                                    }`}
+                                  style={{ backgroundColor: sw.hex }}
+                                  title={sw.name}
+                                />
+                              ))}
+                              <input
+                                type="color"
+                                value={color}
+                                onChange={(e) =>
+                                  setLayerStyles((prev) => ({
+                                    ...prev,
+                                    [ds.id]: { ...style, color: e.target.value },
+                                  }))
+                                }
+                                className="w-5 h-4 cursor-pointer border-0 p-0"
+                                title="Custom color"
+                              />
+                              <select
+                                value={style.weight}
+                                onChange={(e) =>
+                                  setLayerStyles((prev) => ({
+                                    ...prev,
+                                    [ds.id]: { ...style, weight: Number(e.target.value) },
+                                  }))
+                                }
+                                className="ml-auto rounded border border-slate-200 px-1 py-0.5 text-[10px]"
+                              >
+                                <option value={2}>2px</option>
+                                <option value={3}>3px</option>
+                                <option value={5}>5px</option>
+                              </select>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {GOOGLE_POINT_ICONS.map((ic) => (
+                                <button
+                                  key={ic.id}
+                                  type="button"
+                                  title={ic.label}
+                                  onClick={() =>
+                                    setLayerStyles((prev) => ({
+                                      ...prev,
+                                      [ds.id]: { ...style, pointIcon: ic.id },
+                                    }))
+                                  }
+                                  className={`p-1 rounded border transition ${style.pointIcon === ic.id
+                                      ? 'bg-sky-50 border-sky-400'
+                                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                                    }`}
+                                >
+                                  <span
+                                    className="inline-flex"
+                                    dangerouslySetInnerHTML={{
+                                      __html: renderMarkerSvg(ic.id, color, 16),
+                                    }}
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Move Layer into any Main Folder or Sub-Folder */}
+                        {allFolderOptions.length > 0 && (
+                          <div
+                            className="mt-1.5 pl-6 flex items-center gap-1.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <Folder className="w-3 h-3 text-amber-500 shrink-0" />
+                            <select
+                              value={assignedFolderId}
+                              onChange={(e) => handleAssignLayerFolder(ds.id, e.target.value)}
+                              className="flex-1 min-w-0 rounded-md border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 focus:outline-none focus:border-sky-400"
+                              title="Move layer to folder"
+                            >
+                              <option value="">No Folder (Root)</option>
+                              {allFolderOptions.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  const renderFolderNode = (folder: LayerFolderNode, depth: number): React.ReactNode => {
+                    const isOpen = openTreeFolders.has(folder.id);
+                    const childFolders = layerFolders.filter((f) => f.parentId === folder.id);
+                    const directLayers = vectorDatasets.filter((d) => layerFolderMap[d.id] === folder.id);
+                    const subtreeIds = getFolderSubtreeDatasetIds(folder.id);
+                    const anyVisible = subtreeIds.length > 0 && subtreeIds.some((id) => !hiddenIds.has(id));
+                    const isRenaming = renamingFolderId === folder.id;
+
+                    return (
+                      <div
+                        key={folder.id}
+                        className={`rounded-xl border transition ${depth === 0
+                            ? 'border-amber-200/90 bg-amber-50/35'
+                            : 'border-sky-200/80 bg-white/80'
+                          }`}
+                      >
+                        <div className="px-2 py-2 flex items-center justify-between gap-1">
+                          <div className="flex items-center gap-1 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenTreeFolders((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(folder.id)) next.delete(folder.id);
+                                  else next.add(folder.id);
+                                  return next;
+                                })
+                              }
+                              className="p-0.5 rounded hover:bg-amber-100 text-slate-600 shrink-0"
+                              title={isOpen ? 'Collapse folder' : 'Expand folder'}
+                            >
+                              {isOpen ? (
                                 <ChevronDown className="w-3.5 h-3.5" />
                               ) : (
                                 <ChevronRight className="w-3.5 h-3.5" />
                               )}
                             </button>
-                          )}
-                          <label className="flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer truncate">
+
                             <input
                               type="checkbox"
-                              checked={visible}
-                              onChange={() => toggleLayer(ds.id)}
-                              onClick={(e) => e.stopPropagation()}
-                              className="rounded border-slate-300"
+                              checked={anyVisible}
+                              disabled={subtreeIds.length === 0}
+                              onChange={() => toggleFolderVisibility(folder.id)}
+                              className="rounded border-slate-300 shrink-0 disabled:opacity-40"
+                              title="Toggle visibility of all layers in this folder"
                             />
-                            {isCombinedFolder ? (
-                              isFolderOpen ? (
-                                <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color }} />
-                              ) : (
-                                <Folder className="w-3.5 h-3.5 shrink-0" style={{ color }} />
-                              )
+
+                            {isOpen ? (
+                              <FolderOpen
+                                className={`w-3.5 h-3.5 shrink-0 ${depth === 0 ? 'text-amber-600' : 'text-sky-600'
+                                  }`}
+                              />
+                            ) : (
+                              <Folder
+                                className={`w-3.5 h-3.5 shrink-0 ${depth === 0 ? 'text-amber-600' : 'text-sky-600'
+                                  }`}
+                              />
+                            )}
+
+                            {isRenaming ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renamingFolderText}
+                                onChange={(e) => setRenamingFolderText(e.target.value)}
+                                onBlur={() => handleRenameLayerFolder(folder.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleRenameLayerFolder(folder.id);
+                                  if (e.key === 'Escape') setRenamingFolderId(null);
+                                }}
+                                className="flex-1 min-w-0 rounded border border-sky-400 bg-white px-1.5 py-0.5 text-xs font-bold text-slate-900 focus:outline-none"
+                              />
                             ) : (
                               <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: color }}
-                              />
+                                onDoubleClick={() => {
+                                  setRenamingFolderId(folder.id);
+                                  setRenamingFolderText(folder.name);
+                                }}
+                                className="text-xs font-bold text-slate-900 truncate cursor-pointer"
+                                title="Double-click to rename folder"
+                              >
+                                {folder.name}
+                              </span>
                             )}
-                            <span className="truncate">{ds.name}</span>
-                          </label>
-                        </div>
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          {(ds.geometryTypes.includes('LineString') ||
-                            ds.geometryTypes.includes('MultiLineString')) && (
+
+                            <span className="px-1.5 py-0.2 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono text-slate-500 shrink-0">
+                              {subtreeIds.length}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                startEditingLineLayer(ds, 0);
+                              onClick={() => {
+                                setOpenTreeFolders((prev) => new Set(prev).add(folder.id));
+                                setCreatingFolderParent(
+                                  creatingFolderParent === folder.id ? undefined : folder.id
+                                );
+                                setNewFolderName('');
                               }}
-                              className="p-1 rounded hover:bg-pink-50 text-slate-400 hover:text-pink-600"
-                              title="Edit GPS trail / line (remove or add portions)"
+                              className="p-1 rounded hover:bg-sky-100 text-sky-700"
+                              title="Add subfolder inside this folder"
                             >
-                              <Pencil className="w-3.5 h-3.5" />
+                              <FolderPlus className="w-3.5 h-3.5" />
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingStyleId(isEditingStyle ? null : ds.id);
-                            }}
-                            className={`p-1 rounded ${
-                              isEditingStyle
-                                ? 'bg-sky-100 text-sky-700'
-                                : 'hover:bg-sky-50 text-slate-400 hover:text-sky-600'
-                            }`}
-                            title="Change line color & marker icon"
-                          >
-                            <Palette className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleZoomToDataset(ds);
-                            }}
-                            className="p-1 rounded hover:bg-sky-50 text-slate-400 hover:text-sky-600"
-                            title="Zoom to layer"
-                          >
-                            <Crosshair className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
-                              if (isAuthenticated) {
-                                fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, {
-                                  method: 'DELETE',
-                                }).catch(() => {});
-                              }
-                            }}
-                            className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
-                            title="Remove layer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="mt-1 pl-6 text-[11px] text-slate-500 flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedFeatureLayers((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(ds.id)) next.delete(ds.id);
-                                else next.add(ds.id);
-                                return next;
-                              });
-                            }}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-sky-800 font-semibold transition"
-                            title="Slide open to view all features in this layer"
-                          >
-                            {expandedFeatureLayers.has(ds.id) ? (
-                              <ChevronDown className="w-3 h-3 text-sky-600" />
-                            ) : (
-                              <ChevronRight className="w-3 h-3 text-slate-500" />
-                            )}
-                            <span>{ds.featureCount} features</span>
-                          </button>
-                          <span className="truncate text-[10px] text-slate-400">{ds.detectedCrs}</span>
-                        </div>
-                        {isCombinedFolder && (
-                          <span className="px-1.5 py-0.2 rounded-full bg-sky-100 text-sky-700 font-semibold text-[10px] shrink-0">
-                            {ds.combinedFrom!.length} layers
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Slide-Open Feature List for This Layer */}
-                      {expandedFeatureLayers.has(ds.id) && ds.geojson?.features && ds.geojson.features.length > 0 && (
-                        <div
-                          className="mt-2 ml-4 pl-2.5 border-l-2 border-sky-200 space-y-1 max-h-48 overflow-y-auto pr-0.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {ds.geojson.features.map((feat, fIdx) => {
-                            const fp = feat.properties || {};
-                            const label = String(
-                              fp.Name || fp.name || fp.Company || fp.LSD || `${feat.geometry?.type || 'Feature'} #${fIdx + 1}`
-                            ).trim();
-                            const sub = String(fp.LSD || fp.folder || fp.Company || feat.geometry?.type || '');
-                            return (
-                              <button
-                                key={fIdx}
-                                type="button"
-                                onClick={() => {
-                                  const wgsFeat =
-                                    ds.detectedCrs && ds.detectedCrs !== 'EPSG:4326'
-                                      ? reprojectGeoJSON(
-                                          { type: 'FeatureCollection', features: [feat] },
-                                          ds.detectedCrs,
-                                          'EPSG:4326'
-                                        ).features[0] || feat
-                                      : feat;
-                                  setSelectedFeature({
-                                    layerName: ds.name,
-                                    sourceFormat: ds.sourceFormat,
-                                    feature: wgsFeat,
-                                  });
-                                  const map = mapRef.current;
-                                  if (map && wgsFeat.geometry) {
-                                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                                    const tmp = L.geoJSON(wgsFeat as any);
-                                    const b = tmp.getBounds();
-                                    if (b.isValid()) {
-                                      if (wgsFeat.geometry.type === 'Point') {
-                                        map.setView(b.getCenter(), Math.max(map.getZoom(), 15), { animate: true });
-                                      } else {
-                                        map.fitBounds(b, { padding: [50, 50], maxZoom: 16 });
-                                      }
-                                    }
-                                  }
-                                }}
-                                className="w-full px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-sky-50 border border-slate-200/80 hover:border-sky-300 text-left flex items-center justify-between gap-2 transition"
-                              >
-                                <div className="min-w-0 flex items-center gap-1.5">
-                                  <span
-                                    className="w-2 h-2 rounded-full shrink-0"
-                                    style={{ backgroundColor: color }}
-                                  />
-                                  <span className="text-[11px] font-bold text-slate-800 truncate">
-                                    {label}
-                                  </span>
-                                </div>
-                                {sub && sub !== label && (
-                                  <span className="text-[10px] font-mono text-sky-700 truncate max-w-[100px] shrink-0">
-                                    {sub}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {/* Slide-out Folder Contents for Combined Layers */}
-                      {isCombinedFolder && isFolderOpen && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="mt-2 ml-3 pl-2.5 border-l-2 border-sky-200 space-y-1.5"
-                        >
-                          {ds.combinedFrom!.map((sub) => {
-                            const subKey = `${ds.id}::${sub.name}`;
-                            const subVisible = !hiddenSubLayers.has(subKey);
-                            return (
-                              <label
-                                key={sub.id}
-                                className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/90 border border-slate-200/80 text-[11px] cursor-pointer hover:border-sky-300 transition"
-                              >
-                                <span className="flex items-center gap-1.5 min-w-0">
-                                  <input
-                                    type="checkbox"
-                                    checked={subVisible}
-                                    onChange={() =>
-                                      setHiddenSubLayers((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(subKey)) next.delete(subKey);
-                                        else next.add(subKey);
-                                        return next;
-                                      })
-                                    }
-                                    className="rounded border-slate-300 text-sky-600"
-                                  />
-                                  <span className="font-medium text-slate-700 truncate">
-                                    {sub.name}
-                                  </span>
-                                </span>
-                                <span className="text-[10px] font-mono text-slate-400 shrink-0">
-                                  {sub.featureCount}
-                                </span>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {isEditingStyle && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="mt-2 pt-2 border-t border-slate-100 space-y-2"
-                        >
-                          <div className="flex items-center gap-1 flex-wrap">
-                            {COLOR_SWATCHES.map((sw) => (
-                              <button
-                                key={sw.hex}
-                                type="button"
-                                onClick={() =>
-                                  setLayerStyles((prev) => ({
-                                    ...prev,
-                                    [ds.id]: { ...style, color: sw.hex },
-                                  }))
-                                }
-                                className={`w-4 h-4 rounded-full border ${
-                                  color === sw.hex ? 'border-slate-900 scale-110' : 'border-white'
-                                }`}
-                                style={{ backgroundColor: sw.hex }}
-                                title={sw.name}
-                              />
-                            ))}
-                            <input
-                              type="color"
-                              value={color}
-                              onChange={(e) =>
-                                setLayerStyles((prev) => ({
-                                  ...prev,
-                                  [ds.id]: { ...style, color: e.target.value },
-                                }))
-                              }
-                              className="w-5 h-4 cursor-pointer border-0 p-0"
-                              title="Custom color"
-                            />
-                            <select
-                              value={style.weight}
-                              onChange={(e) =>
-                                setLayerStyles((prev) => ({
-                                  ...prev,
-                                  [ds.id]: { ...style, weight: Number(e.target.value) },
-                                }))
-                              }
-                              className="ml-auto rounded border border-slate-200 px-1 py-0.5 text-[10px]"
-                            >
-                              <option value={2}>2px</option>
-                              <option value={3}>3px</option>
-                              <option value={5}>5px</option>
-                            </select>
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            {GOOGLE_POINT_ICONS.map((ic) => (
-                              <button
-                                key={ic.id}
-                                type="button"
-                                title={ic.label}
-                                onClick={() =>
-                                  setLayerStyles((prev) => ({
-                                    ...prev,
-                                    [ds.id]: { ...style, pointIcon: ic.id },
-                                  }))
-                                }
-                                className={`p-1 rounded border transition ${
-                                  style.pointIcon === ic.id
-                                    ? 'bg-sky-50 border-sky-400'
-                                    : 'bg-white border-slate-200 hover:bg-slate-50'
-                                }`}
-                              >
-                                <span
-                                  className="inline-flex"
-                                  dangerouslySetInnerHTML={{
-                                    __html: renderMarkerSvg(ic.id, color, 16),
-                                  }}
-                                />
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Move Layer into any Main Folder or Sub-Folder */}
-                      {allFolderOptions.length > 0 && (
-                        <div
-                          className="mt-1.5 pl-6 flex items-center gap-1.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Folder className="w-3 h-3 text-amber-500 shrink-0" />
-                          <select
-                            value={assignedFolderId}
-                            onChange={(e) => handleAssignLayerFolder(ds.id, e.target.value)}
-                            className="flex-1 min-w-0 rounded-md border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 focus:outline-none focus:border-sky-400"
-                            title="Move layer to folder"
-                          >
-                            <option value="">No Folder (Root)</option>
-                            {allFolderOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-                    </div>
-                  );
-                };
-
-                const renderFolderNode = (folder: LayerFolderNode, depth: number): React.ReactNode => {
-                  const isOpen = openTreeFolders.has(folder.id);
-                  const childFolders = layerFolders.filter((f) => f.parentId === folder.id);
-                  const directLayers = vectorDatasets.filter((d) => layerFolderMap[d.id] === folder.id);
-                  const subtreeIds = getFolderSubtreeDatasetIds(folder.id);
-                  const anyVisible = subtreeIds.length > 0 && subtreeIds.some((id) => !hiddenIds.has(id));
-                  const isRenaming = renamingFolderId === folder.id;
-
-                  return (
-                    <div
-                      key={folder.id}
-                      className={`rounded-xl border transition ${
-                        depth === 0
-                          ? 'border-amber-200/90 bg-amber-50/35'
-                          : 'border-sky-200/80 bg-white/80'
-                      }`}
-                    >
-                      <div className="px-2 py-2 flex items-center justify-between gap-1">
-                        <div className="flex items-center gap-1 min-w-0 flex-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenTreeFolders((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(folder.id)) next.delete(folder.id);
-                                else next.add(folder.id);
-                                return next;
-                              })
-                            }
-                            className="p-0.5 rounded hover:bg-amber-100 text-slate-600 shrink-0"
-                            title={isOpen ? 'Collapse folder' : 'Expand folder'}
-                          >
-                            {isOpen ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-
-                          <input
-                            type="checkbox"
-                            checked={anyVisible}
-                            disabled={subtreeIds.length === 0}
-                            onChange={() => toggleFolderVisibility(folder.id)}
-                            className="rounded border-slate-300 shrink-0 disabled:opacity-40"
-                            title="Toggle visibility of all layers in this folder"
-                          />
-
-                          {isOpen ? (
-                            <FolderOpen
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                depth === 0 ? 'text-amber-600' : 'text-sky-600'
-                              }`}
-                            />
-                          ) : (
-                            <Folder
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                depth === 0 ? 'text-amber-600' : 'text-sky-600'
-                              }`}
-                            />
-                          )}
-
-                          {isRenaming ? (
-                            <input
-                              type="text"
-                              autoFocus
-                              value={renamingFolderText}
-                              onChange={(e) => setRenamingFolderText(e.target.value)}
-                              onBlur={() => handleRenameLayerFolder(folder.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') handleRenameLayerFolder(folder.id);
-                                if (e.key === 'Escape') setRenamingFolderId(null);
-                              }}
-                              className="flex-1 min-w-0 rounded border border-sky-400 bg-white px-1.5 py-0.5 text-xs font-bold text-slate-900 focus:outline-none"
-                            />
-                          ) : (
-                            <span
-                              onDoubleClick={() => {
+                            <button
+                              type="button"
+                              onClick={() => {
                                 setRenamingFolderId(folder.id);
                                 setRenamingFolderText(folder.name);
                               }}
-                              className="text-xs font-bold text-slate-900 truncate cursor-pointer"
-                              title="Double-click to rename folder"
+                              className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-800"
+                              title="Rename folder"
                             >
-                              {folder.name}
-                            </span>
-                          )}
-
-                          <span className="px-1.5 py-0.2 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono text-slate-500 shrink-0">
-                            {subtreeIds.length}
-                          </span>
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteLayerFolder(folder.id)}
+                              className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                              title="Delete folder (layers are kept)"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenTreeFolders((prev) => new Set(prev).add(folder.id));
-                              setCreatingFolderParent(
-                                creatingFolderParent === folder.id ? undefined : folder.id
-                              );
-                              setNewFolderName('');
-                            }}
-                            className="p-1 rounded hover:bg-sky-100 text-sky-700"
-                            title="Add subfolder inside this folder"
-                          >
-                            <FolderPlus className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingFolderId(folder.id);
-                              setRenamingFolderText(folder.name);
-                            }}
-                            className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-800"
-                            title="Rename folder"
-                          >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteLayerFolder(folder.id)}
-                            className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
-                            title="Delete folder (layers are kept)"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
+                        {/* Inline New Subfolder Creator */}
+                        {creatingFolderParent === folder.id && (
+                          <div className="mx-2 mb-2 p-2 rounded-lg bg-sky-50 border border-sky-200 flex items-center gap-1.5">
+                            <FolderPlus className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                            <input
+                              type="text"
+                              autoFocus
+                              value={newFolderName}
+                              onChange={(e) => setNewFolderName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleCreateLayerFolder(folder.id);
+                                if (e.key === 'Escape') setCreatingFolderParent(undefined);
+                              }}
+                              placeholder={`Subfolder in ${folder.name}...`}
+                              className="flex-1 min-w-0 rounded border border-sky-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-sky-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleCreateLayerFolder(folder.id)}
+                              className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold"
+                            >
+                              Add
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCreatingFolderParent(undefined)}
+                              className="p-0.5 text-slate-400 hover:text-slate-700"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Folder Contents: Child Subfolders + Direct Layers */}
+                        {isOpen && (
+                          <div className="pl-3 pr-2 pb-2 space-y-1.5 border-l-2 border-amber-200/70 ml-3">
+                            {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
+                            {directLayers.map((ds) =>
+                              renderVectorLayerCard(
+                                ds,
+                                vectorDatasets.findIndex((x) => x.id === ds.id)
+                              )
+                            )}
+                            {childFolders.length === 0 && directLayers.length === 0 && (
+                              <div className="text-[10px] text-slate-400 italic py-1 px-1">
+                                Empty folder — use a layer&apos;s folder dropdown to move it here, or click + to add a subfolder.
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
+                    );
+                  };
 
-                      {/* Inline New Subfolder Creator */}
-                      {creatingFolderParent === folder.id && (
-                        <div className="mx-2 mb-2 p-2 rounded-lg bg-sky-50 border border-sky-200 flex items-center gap-1.5">
-                          <FolderPlus className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-                          <input
-                            type="text"
-                            autoFocus
-                            value={newFolderName}
-                            onChange={(e) => setNewFolderName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleCreateLayerFolder(folder.id);
-                              if (e.key === 'Escape') setCreatingFolderParent(undefined);
-                            }}
-                            placeholder={`Subfolder in ${folder.name}...`}
-                            className="flex-1 min-w-0 rounded border border-sky-300 bg-white px-2 py-1 text-xs focus:outline-none focus:border-sky-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleCreateLayerFolder(folder.id)}
-                            className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold"
-                          >
-                            Add
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setCreatingFolderParent(undefined)}
-                            className="p-0.5 text-slate-400 hover:text-slate-700"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      )}
+                  const rootFolders = layerFolders.filter((f) => f.parentId === null);
+                  const validFolderIds = new Set(layerFolders.map((f) => f.id));
+                  const rootLayers = vectorDatasets.filter((d) => {
+                    const fId = layerFolderMap[d.id];
+                    return !fId || !validFolderIds.has(fId);
+                  });
 
-                      {/* Folder Contents: Child Subfolders + Direct Layers */}
-                      {isOpen && (
-                        <div className="pl-3 pr-2 pb-2 space-y-1.5 border-l-2 border-amber-200/70 ml-3">
-                          {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
-                          {directLayers.map((ds) =>
-                            renderVectorLayerCard(
-                              ds,
-                              vectorDatasets.findIndex((x) => x.id === ds.id)
-                            )
-                          )}
-                          {childFolders.length === 0 && directLayers.length === 0 && (
-                            <div className="text-[10px] text-slate-400 italic py-1 px-1">
-                              Empty folder — use a layer&apos;s folder dropdown to move it here, or click + to add a subfolder.
-                            </div>
-                          )}
-                        </div>
+                  return (
+                    <div className="space-y-2">
+                      {rootFolders.map((rf) => renderFolderNode(rf, 0))}
+                      {rootLayers.map((ds) =>
+                        renderVectorLayerCard(
+                          ds,
+                          vectorDatasets.findIndex((x) => x.id === ds.id)
+                        )
                       )}
                     </div>
                   );
-                };
-
-                const rootFolders = layerFolders.filter((f) => f.parentId === null);
-                const validFolderIds = new Set(layerFolders.map((f) => f.id));
-                const rootLayers = vectorDatasets.filter((d) => {
-                  const fId = layerFolderMap[d.id];
-                  return !fId || !validFolderIds.has(fId);
-                });
-
-                return (
-                  <div className="space-y-2">
-                    {rootFolders.map((rf) => renderFolderNode(rf, 0))}
-                    {rootLayers.map((ds) =>
-                      renderVectorLayerCard(
-                        ds,
-                        vectorDatasets.findIndex((x) => x.id === ds.id)
-                      )
-                    )}
-                  </div>
-                );
-              })()
-            )}
-          </div>
-        </aside>
+                })()
+              )}
+            </div>
+          </aside>
         )}
       </div>
 
@@ -7095,11 +7379,10 @@ export function MapViewer({
                   key={tab.id}
                   type="button"
                   onClick={() => setMenuSection(tab.id)}
-                  className={`py-2 px-2 rounded-xl text-xs font-bold transition ${
-                    menuSection === tab.id
+                  className={`py-2 px-2 rounded-xl text-xs font-bold transition ${menuSection === tab.id
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'bg-white border border-slate-200 text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   {tab.label}
                 </button>
@@ -7112,18 +7395,16 @@ export function MapViewer({
                 <>
                   {/* Compressed Live Weather & Wind On/Off Strip */}
                   <div
-                    className={`rounded-2xl border transition ${
-                      weatherOn
+                    className={`rounded-2xl border transition ${weatherOn
                         ? 'bg-cyan-50/80 border-cyan-300 p-3 space-y-2.5'
                         : 'bg-slate-50 border-slate-200 px-3.5 py-2.5'
-                    }`}
+                      }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <div
-                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                            weatherOn ? 'bg-cyan-600 text-white' : 'bg-white border border-slate-200 text-cyan-700'
-                          }`}
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${weatherOn ? 'bg-cyan-600 text-white' : 'bg-white border border-slate-200 text-cyan-700'
+                            }`}
                         >
                           <Wind className="w-4 h-4" />
                         </div>
@@ -7141,11 +7422,10 @@ export function MapViewer({
                       <button
                         type="button"
                         onClick={() => handleToggleWeatherMaster(!weatherOn)}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold transition shrink-0 ${
-                          weatherOn
+                        className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold transition shrink-0 ${weatherOn
                             ? 'bg-cyan-600 text-white shadow-xs'
                             : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
-                        }`}
+                          }`}
                       >
                         {weatherOn ? 'ON' : 'OFF'}
                       </button>
@@ -7156,11 +7436,10 @@ export function MapViewer({
                         <button
                           type="button"
                           onClick={() => setWeatherWind((v) => !v)}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
-                            weatherWind
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${weatherWind
                               ? 'bg-cyan-600 border-cyan-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <Wind className="w-3.5 h-3.5 shrink-0" />
@@ -7178,11 +7457,10 @@ export function MapViewer({
                             if (next) await enableRadarOverlay();
                             else setOverlays((prev) => prev.filter((o) => o.id !== 'preset-weather-radar'));
                           }}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
-                            weatherRadar
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${weatherRadar
                               ? 'bg-sky-600 border-sky-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <CloudRain className="w-3.5 h-3.5 shrink-0" />
@@ -7196,11 +7474,10 @@ export function MapViewer({
                           type="button"
                           disabled={weatherAlertsBusy}
                           onClick={() => toggleStormAlertsLayer(!weatherAlerts)}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
-                            weatherAlerts
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${weatherAlerts
                               ? 'bg-rose-600 border-rose-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <CloudLightning className="w-3.5 h-3.5 shrink-0" />
@@ -7216,11 +7493,10 @@ export function MapViewer({
                             const snowPreset = quickOverlays.find((o) => o.id === 'preset-eccc-snow');
                             if (snowPreset) handleToggleQuickOverlay(snowPreset);
                           }}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition ${
-                            overlays.some((o) => o.id === 'preset-eccc-snow')
+                          className={`px-2.5 py-2 rounded-xl text-left border transition ${overlays.some((o) => o.id === 'preset-eccc-snow')
                               ? 'bg-indigo-600 border-indigo-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <span>❄</span>
@@ -7234,11 +7510,10 @@ export function MapViewer({
                           type="button"
                           disabled={wildfiresBusy}
                           onClick={() => toggleWildfiresLayer(!weatherWildfires)}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
-                            weatherWildfires
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${weatherWildfires
                               ? 'bg-orange-600 border-orange-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <Flame className="w-3.5 h-3.5 shrink-0" />
@@ -7252,11 +7527,10 @@ export function MapViewer({
                           type="button"
                           disabled={roadsBusy}
                           onClick={() => toggleRoadsLayer(!roadsOn)}
-                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${
-                            roadsOn
+                          className={`px-2.5 py-2 rounded-xl text-left border transition disabled:opacity-50 ${roadsOn
                               ? 'bg-amber-600 border-amber-600 text-white'
                               : 'bg-white border-slate-200 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div className="text-[11px] font-bold flex items-center gap-1.5">
                             <Camera className="w-3.5 h-3.5 shrink-0" />
@@ -7577,11 +7851,10 @@ export function MapViewer({
                           key={key}
                           type="button"
                           onClick={() => setBasemap(key)}
-                          className={`px-3.5 py-2.5 rounded-xl border text-left transition flex items-center justify-between ${
-                            basemap === key
+                          className={`px-3.5 py-2.5 rounded-xl border text-left transition flex items-center justify-between ${basemap === key
                               ? 'bg-sky-50 border-sky-400 text-sky-900'
                               : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
-                          }`}
+                            }`}
                         >
                           <div>
                             <div className="text-xs font-bold">{BASEMAPS[key].label}</div>
@@ -7613,18 +7886,17 @@ export function MapViewer({
                             style={
                               active && chosenColor
                                 ? {
-                                    borderColor: chosenColor,
-                                    backgroundColor: `${chosenColor}14`,
-                                  }
+                                  borderColor: chosenColor,
+                                  backgroundColor: `${chosenColor}14`,
+                                }
                                 : undefined
                             }
-                            className={`rounded-xl border transition ${
-                              active
+                            className={`rounded-xl border transition ${active
                                 ? chosenColor
                                   ? 'text-slate-900 font-bold'
                                   : 'bg-teal-50 border-teal-300 text-teal-950 font-bold'
                                 : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
-                            }`}
+                              }`}
                           >
                             <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-xs">
                               <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -7670,11 +7942,10 @@ export function MapViewer({
                                     key={swatch}
                                     type="button"
                                     onClick={() => handleSetOverlayColor(ov, swatch)}
-                                    className={`w-6 h-6 rounded-full border-2 transition hover:scale-110 ${
-                                      chosenColor === swatch
+                                    className={`w-6 h-6 rounded-full border-2 transition hover:scale-110 ${chosenColor === swatch
                                         ? 'border-slate-900 scale-110'
                                         : 'border-white shadow-xs'
-                                    }`}
+                                      }`}
                                     style={{ backgroundColor: swatch }}
                                     title={`Set color ${swatch}`}
                                   />
@@ -7914,7 +8185,7 @@ export function MapViewer({
           onDeleteProject={async (id) => {
             persistProjectsLibrary(savedProjects.filter((p) => p.id !== id));
             if (isAuthenticated) {
-              await fetch(`/api/v1/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+              await fetch(`/api/v1/maps/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => { });
             }
             notify('Deleted saved map project.');
           }}
