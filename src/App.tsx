@@ -21,6 +21,7 @@ import {
   Wand2,
   ArrowRight,
   Mountain,
+  Calculator,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -35,18 +36,20 @@ import { AuthModal, type GeoCenterUser } from './components/AuthModal.tsx';
 import { ProfileModal } from './components/ProfileModal.tsx';
 import { ProjectWorkbench } from './components/ProjectWorkbench.tsx';
 import { LsdConverter } from './components/LsdConverter.tsx';
+import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
 import { CookieConsentBanner } from './components/CookieConsentBanner.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
 
 const NAV_TABS: { id: TabId; label: string; icon: typeof ArrowLeftRight }[] = [
   { id: 'converter', label: 'Converter', icon: ArrowLeftRight },
   { id: 'map', label: 'Map', icon: MapIcon },
   { id: 'lsd', label: 'LSD', icon: Grid2x2 },
+  { id: 'survey', label: 'Survey', icon: Calculator },
   { id: 'workbench', label: 'Workbench', icon: FolderKanban },
   { id: 'photos', label: 'Photos', icon: Camera },
   { id: 'formats', label: 'Formats', icon: FileStack },
@@ -439,6 +442,15 @@ export default function App() {
         )}
         {activeTab === 'lsd' && (
           <LsdConverter
+            onSendToMap={(ds) => {
+              setDatasets((prev) => [...prev, ds]);
+              setMapFocusId(ds.id);
+              setActiveTab('map');
+            }}
+          />
+        )}
+        {activeTab === 'survey' && (
+          <CoordinateKingTools
             onSendToMap={(ds) => {
               setDatasets((prev) => [...prev, ds]);
               setMapFocusId(ds.id);

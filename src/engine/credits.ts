@@ -187,3 +187,10 @@ export function estimateCombineCost(layerCount: number, totalSizeBytes = 0): num
   const sizeMB = Math.max(0, totalSizeBytes / (1024 * 1024));
   return round2(0.5 + sizeMB * 0.015 + Math.max(0, layerCount - 2) * 0.1);
 }
+
+export function estimateSurveyToolCost(rowCount: number): number {
+  if (rowCount <= 25) return 0.25;
+  if (rowCount <= 150) return 0.5;
+  if (rowCount <= 500) return 0.85;
+  return 1.25;
+}
