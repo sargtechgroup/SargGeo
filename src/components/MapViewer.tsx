@@ -880,6 +880,24 @@ export function MapViewer({
       return true;
     }
   });
+  const [goOnline, setGoOnline] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('my_geocenter_go_online_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const goOnlineWatchRef = useRef<number | null>(null);
+  const goOnlineHeartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const goOnlineWakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const lastGoOnlinePosRef = useRef<{
+    lat: number;
+    lng: number;
+    speedKmh: number;
+    headingDeg: number | null;
+    compass: string;
+    lsd: string;
+  } | null>(null);
   const [liveFeedDrawerOpen, setLiveFeedDrawerOpen] = useState(false);
   const [selectedOnlineUserId, setSelectedOnlineUserId] = useState<number | null>(null);
   const [selectedOnlineUserElev, setSelectedOnlineUserElev] = useState<number | null>(null);
@@ -2806,6 +2824,231 @@ export function MapViewer({
       cancelled = true;
     };
   }, [selectedOnlineUser?.userId, selectedOnlineUser?.lat, selectedOnlineUser?.lng]);
+
+  // Go Online Mode — keeps GPS streaming live to your team/web map + survives screen lock / backgrounding!
+  const handleToggleGoOnline = async () => {
+    if (!isAuthenticated) {
+      notify('Sign in first to Go Online and broadcast your live GPS.');
+      return;
+    }
+    const next = !goOnline;
+    setGoOnline(next);
+    try {
+      localStorage.setItem('my_geocenter_go_online_v1', next ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+
+    if (next) {
+      if (!('geolocation' in navigator)) {
+        notify('GPS location is not supported in this browser.');
+        return;
+      }
+      // Request notification permission so Android/PWA can show persistent "Live GPS Online" indicator
+      try {
+        if ('Notification' in window && Notification.permission === 'default') {
+          await Notification.requestPermission();
+        }
+        if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.ready;
+          reg.showNotification('My GeoCenter • Live GPS Online', {
+            body: 'Broadcasting your live GPS, speed & LSD in the background.',
+            icon: '/icon-192.png',
+            tag: 'geocenter-live-gps',
+            silent: true,
+          }).catch(() => { });
+        }
+      } catch {
+        // ignore
+      }
+      notify('You are now ONLINE — live GPS is broadcasting & stays active while minimized!');
+    } else {
+      // Go offline: tell server isLive = false & clear notification
+      fetch('/api/v1/live/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          isLive: false,
+          shareWithApproved: shareLiveWithApproved,
+          lat: lastGoOnlinePosRef.current?.lat ?? null,
+          lng: lastGoOnlinePosRef.current?.lng ?? null,
+          speedKmh: 0,
+          headingDeg: lastGoOnlinePosRef.current?.headingDeg ?? null,
+          compass: lastGoOnlinePosRef.current?.compass ?? '',
+          lsd: lastGoOnlinePosRef.current?.lsd ?? '',
+        }),
+      }).catch(() => { });
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.ready;
+          const notifs = await reg.getNotifications({ tag: 'geocenter-live-gps' });
+          notifs.forEach((n) => n.close());
+        }
+      } catch {
+        // ignore
+      }
+      notify('You are now Offline — stopped background GPS broadcasting.');
+    }
+  };
+
+  useEffect(() => {
+    const cleanupOnlineGps = () => {
+      if (goOnlineWatchRef.current !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(goOnlineWatchRef.current);
+        goOnlineWatchRef.current = null;
+      }
+      if (goOnlineHeartbeatRef.current !== null) {
+        clearInterval(goOnlineHeartbeatRef.current);
+        goOnlineHeartbeatRef.current = null;
+      }
+      if (goOnlineWakeLockRef.current) {
+        goOnlineWakeLockRef.current.release().catch(() => { });
+        goOnlineWakeLockRef.current = null;
+      }
+    };
+
+    if (!goOnline || !isAuthenticated || !('geolocation' in navigator)) {
+      cleanupOnlineGps();
+      return;
+    }
+
+    const acquireWakeLock = () => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const wl = (navigator as any).wakeLock;
+        if (wl?.request && !goOnlineWakeLockRef.current) {
+          wl.request('screen')
+            .then((lock: { release: () => Promise<void> }) => {
+              goOnlineWakeLockRef.current = lock;
+            })
+            .catch(() => { });
+        }
+      } catch {
+        // ignore
+      }
+    };
+    acquireWakeLock();
+
+    const pushPos = (pos: GeolocationPosition, useBeacon = false) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      let lsd = '';
+      try {
+        lsd = gpsToLsd(lat, lng)?.parsed?.normalized || '';
+      } catch {
+        // ignore
+      }
+      const speedKmh =
+        typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed > 0
+          ? Math.round(pos.coords.speed * 3.6)
+          : 0;
+      const headingDeg =
+        typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+          ? Math.round(((pos.coords.heading % 360) + 360) % 360)
+          : null;
+      const compass = headingDeg !== null ? bearingToCompass(headingDeg) : '';
+
+      lastGoOnlinePosRef.current = { lat, lng, speedKmh, headingDeg, compass, lsd };
+      if (!navigator.onLine) return;
+
+      const t = latestTelemetryRef.current;
+      const payload = JSON.stringify({
+        isLive: true,
+        shareWithApproved: t.shareLiveWithApproved,
+        lat,
+        lng,
+        speedKmh: gpsRecording ? t.gpsSpeedKmh : speedKmh,
+        speedLimitKmh: t.gpsSpeedLimit?.kmh ?? null,
+        headingDeg: gpsRecording ? t.gpsHeadingDeg : headingDeg,
+        compass: gpsRecording ? t.gpsCompass : compass,
+        lsd: (gpsRecording && t.gpsLastLsd) || lsd,
+        roadName: t.gpsSpeedLimit?.roadName || '',
+        trailPoints:
+          t.gpsPoints.length > 0
+            ? t.gpsPoints.map((p) => ({ lat: p.lat, lng: p.lng, lsd: p.lsd }))
+            : [{ lat, lng, lsd }],
+        pins: t.gpsNotes.map((n) => ({
+          id: n.id,
+          lat: n.lat,
+          lng: n.lng,
+          lsd: n.lsd,
+          note: n.note,
+          photoData: n.photoData,
+        })),
+      });
+
+      if (useBeacon && navigator.sendBeacon) {
+        navigator.sendBeacon('/api/v1/live/update', new Blob([payload], { type: 'application/json' }));
+        return;
+      }
+      fetch('/api/v1/live/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: payload,
+      }).catch(() => { });
+    };
+
+    goOnlineWatchRef.current = navigator.geolocation.watchPosition(
+      (pos) => pushPos(pos, false),
+      () => { },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 20000 }
+    );
+
+    goOnlineHeartbeatRef.current = setInterval(() => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => pushPos(pos, false),
+        () => { },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+      );
+    }, 6000);
+
+    // Flush via sendBeacon when app is backgrounded/closed, and re-acquire Wake Lock when returning!
+    const flushLastViaBeacon = () => {
+      const p = lastGoOnlinePosRef.current;
+      if (!p || !navigator.onLine) return;
+      const payload = JSON.stringify({
+        isLive: true,
+        shareWithApproved: latestTelemetryRef.current.shareLiveWithApproved,
+        lat: p.lat,
+        lng: p.lng,
+        speedKmh: p.speedKmh,
+        headingDeg: p.headingDeg,
+        compass: p.compass,
+        lsd: p.lsd,
+        trailPoints:
+          latestTelemetryRef.current.gpsPoints.length > 0
+            ? latestTelemetryRef.current.gpsPoints.map((pt) => ({ lat: pt.lat, lng: pt.lng, lsd: pt.lsd }))
+            : [{ lat: p.lat, lng: p.lng, lsd: p.lsd }],
+      });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon('/api/v1/live/update', new Blob([payload], { type: 'application/json' }));
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLastViaBeacon();
+      } else {
+        goOnlineWakeLockRef.current = null;
+        acquireWakeLock();
+        navigator.geolocation.getCurrentPosition(
+          (pos) => pushPos(pos, false),
+          () => { },
+          { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+        );
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flushLastViaBeacon);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flushLastViaBeacon);
+      cleanupOnlineGps();
+    };
+  }, [goOnline, isAuthenticated, gpsRecording]);
 
   // Render remote live trails & Online Users onto map (click any online user to inspect full live telemetry)
   useEffect(() => {
@@ -5735,24 +5978,46 @@ export function MapViewer({
             </>
           )}
 
-          {/* Floating Online Users Pill on Main Map (always visible when signed in) */}
+          {/* Floating Go Online + Online Users Controls on Main Map (always visible when signed in) */}
           {isAuthenticated && !liveFeedDrawerOpen && (
-            <button
-              type="button"
-              onClick={() => setLiveFeedDrawerOpen(true)}
-              className="absolute top-[5.2rem] left-3 z-[425] px-3 py-1.5 rounded-full bg-slate-900/90 hover:bg-slate-900 backdrop-blur-md text-white shadow-lg border border-emerald-400/40 flex items-center gap-2 text-xs font-bold transition"
-              title="View online users & live GPS tracking on the map"
-            >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${liveTrackers.some((t) => t.isLive || t.isOnline)
-                    ? 'bg-emerald-400 animate-pulse'
-                    : 'bg-slate-400'
+            <div className="absolute top-[5.2rem] left-3 z-[425] flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={handleToggleGoOnline}
+                className={`px-3 py-1.5 rounded-full backdrop-blur-md shadow-lg border flex items-center gap-1.5 text-xs font-extrabold transition active:scale-95 ${goOnline
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-300/60'
+                    : 'bg-white/95 hover:bg-emerald-50 text-slate-900 border-slate-300'
                   }`}
-              />
-              <span>
-                Online Users ({liveTrackers.filter((t) => t.isLive || t.isOnline).length})
-              </span>
-            </button>
+                title={
+                  goOnline
+                    ? 'You are ONLINE — tap to stop broadcasting live GPS'
+                    : 'Go Online — broadcast your live GPS, speed & LSD even when minimized'
+                }
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${goOnline ? 'bg-white animate-pulse' : 'bg-slate-400'
+                    }`}
+                />
+                <span>{goOnline ? 'Online (Live GPS)' : 'Go Online'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLiveFeedDrawerOpen(true)}
+                className="px-3 py-1.5 rounded-full bg-slate-900/90 hover:bg-slate-900 backdrop-blur-md text-white shadow-lg border border-emerald-400/40 flex items-center gap-2 text-xs font-bold transition"
+                title="View online users & live GPS tracking on the map"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${liveTrackers.some((t) => t.isLive || t.isOnline)
+                      ? 'bg-emerald-400 animate-pulse'
+                      : 'bg-slate-400'
+                    }`}
+                />
+                <span>
+                  Online Users ({liveTrackers.filter((t) => t.isLive || t.isOnline).length})
+                </span>
+              </button>
+            </div>
           )}
 
           {/* Live Online User Telemetry Inspector Card (opens when selecting any online user on map or list) */}
