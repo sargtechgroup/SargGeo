@@ -143,6 +143,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [geoDudeOpen, setGeoDudeOpen] = useState(false);
   const [deliveryActive, setDeliveryActive] = useState(false);
+  const [consoleChooserOpen, setConsoleChooserOpen] = useState(false);
   const [heroPromoMode, setHeroPromoMode] = useState<'gis' | 'delivery'>('gis');
   const [menuCustomizeMode, setMenuCustomizeMode] = useState(false);
   const [newHeaderName, setNewHeaderName] = useState('');
@@ -1864,9 +1865,98 @@ export default function App() {
             refreshCredits();
             if (isNewAccount || !u.profileCompleted) {
               setProfileModal({ open: true, onboarding: true });
+            } else {
+              fetch('/api/v1/modules/delivery/overview')
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data) => {
+                  const hasDelivery = Boolean(data?.subscription);
+                  setDeliveryActive(hasDelivery);
+                  if (hasDelivery) setConsoleChooserOpen(true);
+                })
+                .catch(() => {});
             }
           }}
         />
+      )}
+
+      {/* Post-Login Console Chooser Modal (shown when Delivery Mode is active on the account) */}
+      {consoleChooserOpen && authUser && (
+        <div className="fixed inset-0 z-[1550] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden">
+            <div className="px-6 py-5 bg-gradient-to-r from-slate-900 to-[#0a2f4d] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/logo.jpg"
+                  alt="My GeoCenter"
+                  className="w-10 h-10 rounded-xl object-cover ring-1 ring-sky-400/60"
+                />
+                <div>
+                  <div className="text-base font-extrabold leading-tight">
+                    Welcome back, {authUser.displayName}
+                  </div>
+                  <div className="text-xs text-sky-300 mt-0.5">
+                    Choose which console you want to open
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConsoleChooserOpen(false)}
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setConsoleChooserOpen(false);
+                  setHeroPromoMode('gis');
+                  selectTab('map');
+                }}
+                className="group text-left rounded-2xl border-2 border-slate-200 hover:border-slate-900 bg-slate-50/70 hover:bg-white p-4 transition space-y-2.5"
+              >
+                <div className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-xs">
+                  <Globe2 className="w-5 h-5 text-sky-400" />
+                </div>
+                <div>
+                  <div className="text-sm font-extrabold text-slate-900 flex items-center justify-between">
+                    GeoCenter Console
+                    <ArrowRight className="w-4 h-4 text-slate-500 group-hover:translate-x-0.5 transition" />
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Full GIS Map, 66+ Format Converter, Canadian LSD, Wells, Pipelines, Weather &amp; Survey Suite.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setConsoleChooserOpen(false);
+                  selectTab('delivery_map');
+                }}
+                className="group text-left rounded-2xl border-2 border-sky-200 hover:border-sky-600 bg-sky-50/60 hover:bg-white p-4 transition space-y-2.5"
+              >
+                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs">
+                  <Truck className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="text-sm font-extrabold text-slate-900 flex items-center justify-between">
+                    Delivery Console
+                    <ArrowRight className="w-4 h-4 text-sky-600 group-hover:translate-x-0.5 transition" />
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Live Dispatch Map, Hotshot &amp; Driver Crew, KM/Hours Tracking, Company Portal &amp; Invoicing.
+                  </p>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Complete Profile & Security Modal */}
