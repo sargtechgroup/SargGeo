@@ -1108,6 +1108,7 @@ export default function App() {
                 </div>
               </div>
             ) : (
+            <>
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
               <div className="max-w-2xl space-y-3">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-50 border border-sky-200/80 text-xs font-semibold text-sky-800">
@@ -1166,7 +1167,6 @@ export default function App() {
                 </div>
               </div>
             </div>
-            )}
 
             {/* What You Get — Interactive Feature Showcase Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1518,6 +1518,8 @@ export default function App() {
                 </div>
               </div>
             </div>
+            </>
+            )}
           </div>
         </section>
       )}
@@ -1530,13 +1532,86 @@ export default function App() {
             : 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-7'
         }
       >
-        {activeTab === 'converter' && (
+        {activeTab === 'converter' && heroPromoMode === 'gis' && (
           <ConverterWorkspace
             datasets={datasets}
             setDatasets={setDatasets}
             onOpenInMap={handleOpenInMap}
             osmAuthenticated={Boolean(osmStatus?.authenticated)}
           />
+        )}
+        {activeTab === 'converter' && heroPromoMode === 'delivery' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <button
+                type="button"
+                onClick={() => selectTab(deliveryActive ? 'delivery_map' : 'delivery')}
+                className="group text-left rounded-2xl border border-sky-200 bg-white p-5 hover:border-sky-400 hover:shadow-md transition"
+              >
+                <div className="w-10 h-10 rounded-xl bg-sky-600 text-white flex items-center justify-center mb-3">
+                  <MapIcon className="w-5 h-5" />
+                </div>
+                <div className="font-extrabold text-sm text-slate-900 flex items-center justify-between">
+                  Delivery Dispatch Map
+                  <ArrowRight className="w-4 h-4 text-sky-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Enter any street address, GPS coordinate, or Canadian LSD — or click the map — and assign it live to an online driver.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectTab('delivery')}
+                className="group text-left rounded-2xl border border-indigo-200 bg-white p-5 hover:border-indigo-400 hover:shadow-md transition"
+              >
+                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center mb-3">
+                  <Truck className="w-5 h-5" />
+                </div>
+                <div className="font-extrabold text-sm text-slate-900 flex items-center justify-between">
+                  Dispatch Board &amp; Crew
+                  <ArrowRight className="w-4 h-4 text-indigo-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Add Delivery Drivers, Hotshot Personnel &amp; Dispatchers, track live KM &amp; billable hours, and print instant PDF invoices.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectTab(deliveryActive ? 'delivery_form' : 'delivery')}
+                className="group text-left rounded-2xl border border-teal-200 bg-white p-5 hover:border-teal-400 hover:shadow-md transition"
+              >
+                <div className="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center mb-3">
+                  <ClipboardPlus className="w-5 h-5" />
+                </div>
+                <div className="font-extrabold text-sm text-slate-900 flex items-center justify-between">
+                  Create Delivery Form
+                  <ArrowRight className="w-4 h-4 text-teal-600 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Dedicated delivery request form with PO/AFE #, Rush Hotshot priority, live LSD distance &amp; instant cost estimate.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectTab(deliveryActive ? 'company_portal' : 'delivery')}
+                className="group text-left rounded-2xl border border-slate-200 bg-white p-5 hover:border-sky-400 hover:shadow-md transition"
+              >
+                <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center mb-3">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div className="font-extrabold text-sm text-slate-900 flex items-center justify-between">
+                  Company Client Portal
+                  <ArrowRight className="w-4 h-4 text-slate-700 group-hover:translate-x-0.5 transition" />
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Client companies can log in to request deliveries, review old saved delivery records &amp; costs, and 1-click re-order routes.
+                </p>
+              </button>
+            </div>
+          </div>
         )}
         {activeTab === 'map' && (
           <MapViewer
