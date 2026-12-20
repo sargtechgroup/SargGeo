@@ -2029,7 +2029,7 @@ export function createApiApp() {
     const bbox = tileToMercatorBbox(z, x, y);
     const url =
       `https://mapservices.weather.noaa.gov/raster/rest/services/snow/NOHRSC_Snow_Analysis/MapServer/export` +
-      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:0,3&transparent=true&format=png32&f=image`;
+      `?bbox=${encodeURIComponent(bbox)}&bboxSR=3857&imageSR=3857&size=256,256&layers=show:3&transparent=true&format=png32&f=image`;
     try {
       const r = await fetch(url);
       if (!r.ok) {

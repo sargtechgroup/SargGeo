@@ -181,8 +181,17 @@ function getQuickMapOverlays(): MapOverlayLayer[] {
       visible: true,
     },
     {
+      id: 'preset-eccc-snow',
+      name: 'Live Snow Depth (All Canada & N. America · ECCC 2.5 km)',
+      kind: 'wms',
+      url: 'https://geo.weather.gc.ca/geomet',
+      wmsLayers: 'HRDPS.CONTINENTAL_SD',
+      opacity: 0.72,
+      visible: true,
+    },
+    {
       id: 'preset-noaa-snow',
-      name: 'Live Snow Depth (NOAA Cloud-Free · N. America)',
+      name: 'Live Snow Depth (US & S. Canada · NOAA 1 km)',
       kind: 'xyz',
       url: '/api/v1/tiles/noaa-snow/{z}/{x}/{y}.png',
       opacity: 0.72,
