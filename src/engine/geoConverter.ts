@@ -4,6 +4,26 @@ import shp from 'shpjs';
 import { reprojectGeoJSON, detectCrsFromPrj } from './crsTransform.ts';
 import { geometryToWkt, wktToGeometry } from './wkt.ts';
 import { parseLsdString, lsdToGps, gpsToLsd } from './lsdConverter.ts';
+import {
+  writeShapefileZip,
+  parseMapInfoMif,
+  writeMapInfoMifZip,
+  parseOziExplorer,
+  writeOziExplorerWpt,
+  parseTomTomItn,
+  writeTomTomItn,
+  parseTomTomOv2,
+  writeTomTomOv2,
+  parseOpenJumpJml,
+  writeOpenJumpJml,
+  parseMapMl,
+  writeMapMl,
+  parseMapfactorXml,
+  parseGeoSvg,
+  parseSrtmHgt,
+  parseSurferAsciiGrd,
+  writeSurferAsciiGrd,
+} from './extraFormats.ts';
 
 export interface GeoFeature {
   type: 'Feature';
@@ -1053,28 +1073,166 @@ export async function parseUploadedFiles(files: File[]): Promise<ParsedDataset[]
       continue;
     }
 
-    // ASCII Grid Raster (.asc)
+    // MapInfo Interchange Format (.mif + optional .mid)
+    if (ext === '.mif') {
+      const mifText = new TextDecoder().decode(item.buffer);
+      const midEntry = looseFiles.find(
+        (other) => other.name.toLowerCase().replace(/\.[^.]+$/, '') === baseName.toLowerCase() && getExtension(other.name) === '.mid'
+      );
+      const midText = midEntry ? new TextDecoder().decode(midEntry.buffer) : undefined;
+      datasets.push(summarizeVector(baseName, 'MapInfo MIF/MID', parseMapInfoMif(mifText, midText), 'EPSG:4326'));
+      continue;
+    }
+    if (ext === '.mid') continue;
+
+    // OziExplorer (.plt, .wpt, .rte)
+    if (['.plt', '.wpt', '.rte'].includes(ext)) {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, `OziExplorer (${ext.toUpperCase()})`, parseOziExplorer(text, ext), 'EPSG:4326'));
+      continue;
+    }
+
+    // TomTom Itineraries (.itn)
+    if (ext === '.itn') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'TomTom Itinerary', parseTomTomItn(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // TomTom POI Binary (.ov2)
+    if (ext === '.ov2') {
+      datasets.push(summarizeVector(baseName, 'TomTom POI (OV2)', parseTomTomOv2(item.buffer), 'EPSG:4326'));
+      continue;
+    }
+
+    // OpenJUMP JML (.jml)
+    if (ext === '.jml') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'OpenJUMP JML', parseOpenJumpJml(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // Map Markup Language (.mapml)
+    if (ext === '.mapml') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'MapML', parseMapMl(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // GeoSVG (.svg)
+    if (ext === '.svg') {
+      const text = new TextDecoder().decode(item.buffer);
+      datasets.push(summarizeVector(baseName, 'GeoSVG', parseGeoSvg(text), 'EPSG:4326'));
+      continue;
+    }
+
+    // SRTM HGT Elevation Raster (.hgt)
+    if (ext === '.hgt') {
+      const grid = parseSrtmHgt(item.buffer, item.name);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'SRTM HGT Elevation',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'application/octet-stream',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Golden Software Surfer ASCII Grid (.grd DSAA)
+    if (ext === '.grd') {
+      const text = new TextDecoder().decode(item.buffer);
+      const grid = parseSurferAsciiGrd(text);
+      if (grid) {
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'Golden Software ASCII Grid (DSAA)',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'text/plain',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+    }
+
+    // Mapfactor Navigator XML (.xml with routing_points)
+    if (ext === '.xml') {
+      const text = new TextDecoder().decode(item.buffer);
+      if (text.includes('routing_points') || text.includes('<departure') || text.includes('<destination')) {
+        datasets.push(summarizeVector(baseName, 'Mapfactor Navigator XML', parseMapfactorXml(text), 'EPSG:4326'));
+        continue;
+      }
+    }
+
+    // ASCII Grid Raster (.asc) OR TomTom POI ASCII (.asc)
     if (ext === '.asc') {
       const text = new TextDecoder().decode(item.buffer);
-      const grid = parseAsciiGrid(text);
-      datasets.push({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: baseName,
-        sourceFormat: 'Arc/Info ASCII Grid',
-        dataType: 'raster',
-        detectedCrs: 'EPSG:4326',
-        featureCount: grid.ncols * grid.nrows,
-        geometryTypes: ['Raster Grid'],
-        columns: [],
-        rasterInfo: {
-          fileName: item.name,
-          mimeType: 'text/plain',
-          width: grid.ncols,
-          height: grid.nrows,
-          asciiGrid: grid,
-        },
-        warnings: [],
-      });
+      if (/^\s*ncols\s+\d+/i.test(text)) {
+        const grid = parseAsciiGrid(text);
+        datasets.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: baseName,
+          sourceFormat: 'Arc/Info ASCII Grid',
+          dataType: 'raster',
+          detectedCrs: 'EPSG:4326',
+          featureCount: grid.ncols * grid.nrows,
+          geometryTypes: ['Raster Grid'],
+          columns: [],
+          rasterInfo: {
+            fileName: item.name,
+            mimeType: 'text/plain',
+            width: grid.ncols,
+            height: grid.nrows,
+            asciiGrid: grid,
+          },
+          warnings: [],
+        });
+        continue;
+      }
+      // Otherwise parse as TomTom POI ASCII (lon, lat, "name")
+      const { headers, rows } = parseCsvRows(text);
+      const features: GeoFeature[] = [];
+      const rawLines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith(';'));
+      for (const line of rawLines) {
+        const m = line.match(/^\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*"?([^"]*)"?/);
+        if (m) {
+          features.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [parseFloat(m[1]), parseFloat(m[2])] },
+            properties: { Name: m[3] || 'TomTom POI' },
+          });
+        }
+      }
+      if (features.length > 0) {
+        datasets.push(summarizeVector(baseName, 'TomTom POI ASCII', { type: 'FeatureCollection', features }, 'EPSG:4326'));
+        continue;
+      }
+      const { fc, warnings } = tableRowsToGeoJSON(headers, rows);
+      datasets.push(summarizeVector(baseName, 'ASCII Table', fc, 'EPSG:4326', warnings));
       continue;
     }
 
@@ -1826,6 +1984,90 @@ export async function convertDataset(
         warnings,
       };
     }
+    case 'shp': {
+      const blob = await writeShapefileZip(reprojected, dataset.name, appliedCrs);
+      return {
+        fileName: `${dataset.name}.shp.zip`,
+        mimeType: 'application/zip',
+        blob,
+        textPreview: `ESRI Shapefile ZIP archive (.shp + .shx + .dbf + .prj + .cpg)\nFeatures: ${reprojected.features.length}\nCRS: ${appliedCrs}`,
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'mif': {
+      const blob = await writeMapInfoMifZip(reprojected, dataset.name);
+      return {
+        fileName: `${dataset.name}.mif.zip`,
+        mimeType: 'application/zip',
+        blob,
+        textPreview: `MapInfo Interchange Format archive (.mif + .mid)\nFeatures: ${reprojected.features.length}`,
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'ozi': {
+      const text = writeOziExplorerWpt(reprojected);
+      return {
+        fileName: `${dataset.name}.wpt`,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs: 'EPSG:4326',
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'tomtom_itn': {
+      const text = writeTomTomItn(reprojected);
+      return {
+        fileName: `${dataset.name}.itn`,
+        mimeType: 'text/plain;charset=utf-8',
+        blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs: 'EPSG:4326',
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'tomtom_ov2': {
+      const bytes = writeTomTomOv2(reprojected);
+      return {
+        fileName: `${dataset.name}.ov2`,
+        mimeType: 'application/octet-stream',
+        blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+        textPreview: `TomTom Binary POI (.ov2)\nRecords: ${reprojected.features.length} • Size: ${bytes.byteLength} bytes`,
+        appliedCrs: 'EPSG:4326',
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'jml': {
+      const text = writeOpenJumpJml(reprojected);
+      return {
+        fileName: `${dataset.name}.jml`,
+        mimeType: 'application/xml;charset=utf-8',
+        blob: new Blob([text], { type: 'application/xml;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
+    case 'mapml': {
+      const text = writeMapMl(reprojected, dataset.name);
+      return {
+        fileName: `${dataset.name}.mapml`,
+        mimeType: 'text/mapml;charset=utf-8',
+        blob: new Blob([text], { type: 'text/mapml;charset=utf-8' }),
+        textPreview: text.slice(0, 4000),
+        appliedCrs,
+        featureCount: reprojected.features.length,
+        warnings,
+      };
+    }
     default: {
       const text = JSON.stringify(reprojected, null, 2);
       return {
@@ -1867,6 +2109,19 @@ async function convertRasterDataset(
       textPreview: text.slice(0, 4000),
       appliedCrs: options.targetCrs,
       featureCount: lines.length - 1,
+      warnings: [],
+    };
+  }
+
+  if (options.targetFormat === 'gsag' && info.asciiGrid) {
+    const text = writeSurferAsciiGrd(info.asciiGrid);
+    return {
+      fileName: `${dataset.name}.grd`,
+      mimeType: 'text/plain',
+      blob: new Blob([text], { type: 'text/plain' }),
+      textPreview: text.slice(0, 4000),
+      appliedCrs: options.targetCrs,
+      featureCount: info.asciiGrid.ncols * info.asciiGrid.nrows,
       warnings: [],
     };
   }
