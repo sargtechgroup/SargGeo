@@ -2535,11 +2535,14 @@ export function MapViewer({
         },
         onEachFeature: (feature, lyr) => {
           const props = feature.properties || {};
+          const isLiveCamImg = (u: unknown) =>
+            typeof u === 'string' &&
+            (u.includes('/map/Cctv/') || /\.(jpe?g|png|webp)(\?|$)/i.test(u));
           const photoSrc =
             typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/')
               ? props.Photo_Data
-              : typeof props.Live_Camera === 'string' && props.Live_Camera.includes('/map/Cctv/')
-              ? props.Live_Camera
+              : isLiveCamImg(props.Live_Camera)
+              ? String(props.Live_Camera)
               : '';
           const entries = Object.entries(props).filter(([k]) => k !== 'Photo_Data');
           if (entries.length > 0 || photoSrc) {
@@ -2582,7 +2585,8 @@ export function MapViewer({
                 title: String(props.Name || ds.name),
                 subtitle: [props.Province, props.Source].filter(Boolean).join(' · '),
                 url: liveUrl,
-                isImage: liveUrl.includes('/map/Cctv/'),
+                isImage:
+                  liveUrl.includes('/map/Cctv/') || /\.(jpe?g|png|webp)(\?|$)/i.test(liveUrl),
                 refreshTs: Date.now(),
               });
             }
@@ -4159,14 +4163,17 @@ export function MapViewer({
                               title: String(p.Name || selectedFeature.layerName),
                               subtitle: [p.Province, p.Source].filter(Boolean).join(' · '),
                               url: liveLinkUrl,
-                              isImage: liveLinkUrl.includes('/map/Cctv/'),
+                              isImage:
+                                liveLinkUrl.includes('/map/Cctv/') ||
+                                /\.(jpe?g|png|webp)(\?|$)/i.test(liveLinkUrl),
                               refreshTs: Date.now(),
                             })
                           }
                           className="w-full py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition"
                         >
                           <Camera className="w-3.5 h-3.5 text-sky-400" />
-                          {liveLinkUrl.includes('/map/Cctv/')
+                          {liveLinkUrl.includes('/map/Cctv/') ||
+                          /\.(jpe?g|png|webp)(\?|$)/i.test(liveLinkUrl)
                             ? 'View Live Highway Camera on Map'
                             : 'Open Details on Map'}
                         </button>

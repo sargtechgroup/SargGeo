@@ -2519,7 +2519,7 @@ export function createApiApp() {
       Accept: 'application/json, text/plain, */*',
     };
 
-    const [abCams, abInc, skCams, bcEvents] = await Promise.allSettled([
+    const [abCams, abInc, skCams, bcEvents, bcCams, calgaryCams] = await Promise.allSettled([
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       fetch('https://511.alberta.ca/map/mapIcons/Cameras', {
         headers: { ...browserHeaders, Referer: 'https://511.alberta.ca/' },
@@ -2536,7 +2536,57 @@ export function createApiApp() {
       fetch('https://api.open511.gov.bc.ca/events?status=ACTIVE&limit=120', {
         headers: browserHeaders,
       }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://www.drivebc.ca/api/webcams/', {
+        headers: browserHeaders,
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      fetch('https://data.calgary.ca/resource/k7p9-kppz.json?$limit=250', {
+        headers: browserHeaders,
+      }).then((r) => (r.ok ? (r.json() as Promise<any>) : null)),
     ]);
+
+    if (calgaryCams.status === 'fulfilled' && Array.isArray(calgaryCams.value)) {
+      for (const cam of calgaryCams.value) {
+        const coords = cam.point?.coordinates;
+        const imgUrl = cam.camera_url?.url;
+        if (!Array.isArray(coords) || coords.length < 2 || !imgUrl) continue;
+        cameraFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [Number(coords[0]), Number(coords[1])] },
+          properties: {
+            Name: cam.camera_location || cam.camera_url?.description || 'Calgary Traffic Camera',
+            Province: 'Alberta (Calgary)',
+            Quadrant: cam.quadrant || '',
+            Type: 'Traffic Camera',
+            Live_Camera: String(imgUrl),
+            Source: 'City of Calgary Open Data',
+          },
+        });
+      }
+    }
+
+    if (bcCams.status === 'fulfilled' && Array.isArray(bcCams.value)) {
+      for (const cam of bcCams.value.slice(0, 350)) {
+        const coords = cam.location?.coordinates;
+        const rel = cam.links?.imageDisplay;
+        if (!Array.isArray(coords) || coords.length < 2 || !rel) continue;
+        const fullUrl = String(rel).startsWith('http') ? String(rel) : `https://www.drivebc.ca${rel}`;
+        cameraFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [Number(coords[0]), Number(coords[1])] },
+          properties: {
+            Name: cam.name || `DriveBC Cam #${cam.id}`,
+            Province: 'British Columbia',
+            Highway: cam.highway_description || cam.highway || '',
+            Caption: String(cam.caption || '').slice(0, 180),
+            Type: 'Highway Camera',
+            Live_Camera: fullUrl,
+            Source: 'DriveBC Webcams',
+          },
+        });
+      }
+    }
 
     if (abCams.status === 'fulfilled' && Array.isArray(abCams.value?.item2)) {
       for (const item of abCams.value.item2) {
