@@ -19,6 +19,11 @@ import {
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute } from '../engine/roadRouting.ts';
+import {
+  CompanyPricingPanel,
+  DEFAULT_COMPANY_PRICING_CONFIG,
+  type CompanyPricingConfig,
+} from './CompanyPricingPanel.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -87,6 +92,7 @@ interface SubscriptionInfo {
   perUserPrice: number;
   seatLimit: number;
   status: string;
+  pricingConfig?: CompanyPricingConfig;
 }
 
 interface DeliveryModuleProps {
@@ -115,6 +121,8 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'delivered' | 'invoiced'>('all');
   const [toast, setToast] = useState<string | null>(null);
   const [showPricingSetup, setShowPricingSetup] = useState(false);
+  const [showRateCard, setShowRateCard] = useState(false);
+  const [companyPricing, setCompanyPricing] = useState<CompanyPricingConfig>(DEFAULT_COMPANY_PRICING_CONFIG);
 
   // Pricing configurator state
   const [planTier, setPlanTier] = useState<'starter' | 'fleet_pro'>('starter');
@@ -169,6 +177,19 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
         setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
         if (data.subscription?.companyName && !companyNameInput) {
           setCompanyNameInput(data.subscription.companyName);
+        }
+        if (data.subscription?.pricingConfig) {
+          const pc: CompanyPricingConfig = data.subscription.pricingConfig;
+          setCompanyPricing(pc);
+          setFlatFee(String(pc.flatFeeActive ? pc.flatFee : 0));
+          const effKmRate = pc.distanceRateActive
+            ? pc.distanceUnit === 'mile'
+              ? Math.round(pc.distanceRate * 0.621371 * 100) / 100
+              : pc.distanceRate
+            : 0;
+          setRatePerKm(String(effKmRate));
+          setRatePerHour(String(pc.hourlyRateActive ? pc.hourlyRate : 0));
+          setTaxRate(String(pc.taxRateActive ? pc.taxRate : 0));
         }
       }
     } catch {
@@ -502,6 +523,20 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
               </button>
             ) : (
               <>
+                {subscription && (
+                  <button
+                    type="button"
+                    onClick={() => setShowRateCard((v) => !v)}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
+                      showRateCard
+                        ? 'bg-sky-500 border-sky-400 text-white'
+                        : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
+                    }`}
+                  >
+                    <DollarSign className="w-3.5 h-3.5" />
+                    Company Pricing ({companyPricing.distanceUnit === 'mile' ? '/mi' : '/km'})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowPricingSetup((v) => !v)}
@@ -589,6 +624,27 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
             </div>
           )}
         </div>
+      )}
+
+      {/* Company Pricing & Rate Card Area (Per KM / Per Mile, Surcharges, Custom Pricing, Active/Off Toggles) */}
+      {user && subscription && showRateCard && (
+        <CompanyPricingPanel
+          initialConfig={companyPricing}
+          companyName={subscription.companyName}
+          onSaved={(next) => {
+            setCompanyPricing(next);
+            setFlatFee(String(next.flatFeeActive ? next.flatFee : 0));
+            const effKmRate = next.distanceRateActive
+              ? next.distanceUnit === 'mile'
+                ? Math.round(next.distanceRate * 0.621371 * 100) / 100
+                : next.distanceRate
+              : 0;
+            setRatePerKm(String(effKmRate));
+            setRatePerHour(String(next.hourlyRateActive ? next.hourlyRate : 0));
+            setTaxRate(String(next.taxRateActive ? next.taxRate : 0));
+            flash('Saved Company Pricing & Rate Card!');
+          }}
+        />
       )}
 
       {/* Pricing & Company Subscription Configurator (shown when not yet subscribed OR when user clicks Pricing) */}

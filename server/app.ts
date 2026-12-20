@@ -4767,8 +4767,63 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_company TEXT NOT NULL DEFAULT '';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_email TEXT NOT NULL DEFAULT '';
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
+      ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
     `);
     deliveryTablesReady = true;
+  }
+
+  const DEFAULT_COMPANY_PRICING = {
+    distanceUnit: 'km',
+    distanceRateActive: true,
+    distanceRate: 2.25,
+    hourlyRateActive: true,
+    hourlyRate: 95.0,
+    flatFeeActive: false,
+    flatFee: 50.0,
+    taxRateActive: true,
+    taxRate: 5.0,
+    surcharges: [
+      { id: 'fuel', name: 'Fuel Surcharge', type: 'percent', amount: 12, active: false },
+      { id: 'hotshot', name: 'Rush / Hotshot Surcharge', type: 'flat', amount: 50, active: false },
+      { id: 'afterhours', name: 'After-Hours / Weekend', type: 'flat', amount: 75, active: false },
+    ],
+    customItems: [
+      { id: 'wait', name: 'Standby / Wait Time', unit: 'per_hour', amount: 85, active: false },
+    ],
+  };
+
+  function normalizePricingConfig(raw: unknown) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const b = (raw && typeof raw === 'object' ? raw : {}) as any;
+    return {
+      distanceUnit: b.distanceUnit === 'mile' ? 'mile' : 'km',
+      distanceRateActive: b.distanceRateActive !== false,
+      distanceRate: Number.isFinite(Number(b.distanceRate)) ? Math.max(0, Number(b.distanceRate)) : 2.25,
+      hourlyRateActive: b.hourlyRateActive !== false,
+      hourlyRate: Number.isFinite(Number(b.hourlyRate)) ? Math.max(0, Number(b.hourlyRate)) : 95,
+      flatFeeActive: Boolean(b.flatFeeActive),
+      flatFee: Number.isFinite(Number(b.flatFee)) ? Math.max(0, Number(b.flatFee)) : 50,
+      taxRateActive: b.taxRateActive !== false,
+      taxRate: Number.isFinite(Number(b.taxRate)) ? Math.max(0, Number(b.taxRate)) : 5,
+      surcharges: Array.isArray(b.surcharges)
+        ? b.surcharges.slice(0, 20).map((s: Record<string, unknown>, i: number) => ({
+            id: String(s.id || `sur-${i}`),
+            name: String(s.name || 'Surcharge').slice(0, 80),
+            type: s.type === 'percent' ? 'percent' : 'flat',
+            amount: Number.isFinite(Number(s.amount)) ? Math.max(0, Number(s.amount)) : 0,
+            active: Boolean(s.active),
+          }))
+        : DEFAULT_COMPANY_PRICING.surcharges,
+      customItems: Array.isArray(b.customItems)
+        ? b.customItems.slice(0, 20).map((c: Record<string, unknown>, i: number) => ({
+            id: String(c.id || `cust-${i}`),
+            name: String(c.name || 'Custom Item').slice(0, 80),
+            unit: ['flat', 'per_km', 'per_mile', 'per_hour'].includes(String(c.unit)) ? String(c.unit) : 'flat',
+            amount: Number.isFinite(Number(c.amount)) ? Math.max(0, Number(c.amount)) : 0,
+            active: Boolean(c.active),
+          }))
+        : DEFAULT_COMPANY_PRICING.customItems,
+    };
   }
 
   function computeInvoiceTotal(
@@ -4990,6 +5045,7 @@ export function createApiApp() {
               perUserPrice: Number(sub.per_user_price || 25),
               seatLimit: Number(sub.seat_limit || 2),
               status: String(sub.status || 'active'),
+              pricingConfig: normalizePricingConfig(sub.pricing_config),
             }
           : null,
         teamMembers,
@@ -5048,6 +5104,33 @@ export function createApiApp() {
       res.json({ ok: true, subscription: sub });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to activate Delivery Module.' });
+    }
+  });
+
+  // Save Company Delivery Pricing & Rate Card (per km / mile, surcharges, custom pricing & active toggles)
+  app.put('/api/v1/modules/delivery/pricing', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const sub = await findUserDeliverySubscription(pool, user.id, String(meRow.rows[0]?.organization || ''));
+      if (!sub) {
+        res.status(403).json({ error: 'Activate the Delivery Module first to configure company pricing.' });
+        return;
+      }
+      const normalized = normalizePricingConfig(req.body?.pricingConfig || req.body);
+      await pool.query(
+        `UPDATE company_module_subscriptions SET pricing_config = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+        [sub.id, JSON.stringify(normalized)]
+      );
+      res.json({ ok: true, pricingConfig: normalized });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save company pricing.' });
     }
   });
 
@@ -5333,7 +5416,7 @@ export function createApiApp() {
 
       // List available dispatch companies so client can pick who to request from
       const subsRes = await pool.query(
-        `SELECT id, owner_user_id, company_name, plan_tier, status
+        `SELECT id, owner_user_id, company_name, plan_tier, status, pricing_config
          FROM company_module_subscriptions
          WHERE module_id = 'delivery' AND status IN ('active', 'trial')
          ORDER BY company_name ASC
@@ -5405,6 +5488,7 @@ export function createApiApp() {
         dispatchProviders: subsRes.rows.map((s) => ({
           id: Number(s.id),
           companyName: String(s.company_name || 'Dispatch Hub'),
+          pricingConfig: normalizePricingConfig(s.pricing_config),
         })),
         deliveries,
       });

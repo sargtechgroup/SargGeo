@@ -18,6 +18,11 @@ import {
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
+import {
+  calculateCompanyDeliveryQuote,
+  DEFAULT_COMPANY_PRICING_CONFIG,
+  type CompanyPricingConfig,
+} from './CompanyPricingPanel.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface PortalDelivery {
@@ -63,6 +68,7 @@ interface PortalDelivery {
 interface DispatchProvider {
   id: number;
   companyName: string;
+  pricingConfig?: CompanyPricingConfig;
 }
 
 interface CompanyDeliveryPortalProps {
@@ -194,22 +200,55 @@ export function CompanyDeliveryPortal({
     };
   }, [pickupCoords, dropoffCoords]);
 
+  const activeProviderPricing = useMemo<CompanyPricingConfig>(() => {
+    const prov =
+      providers.find((p) => String(p.id) === selectedProviderId) || providers[0];
+    return prov?.pricingConfig || DEFAULT_COMPANY_PRICING_CONFIG;
+  }, [providers, selectedProviderId]);
+
   const liveEstimate = useMemo(() => {
-    const ratePerKm = priority === 'rush' ? 2.75 : 2.25;
-    const ratePerHour = priority === 'rush' ? 115 : 95;
-    const flatFee = priority === 'rush' ? 50 : 0;
-    const taxRate = 5;
+    const pc = activeProviderPricing;
     const km = roadRoute
       ? roadRoute.distanceKm
       : pickupCoords && dropoffCoords
         ? Math.round(haversineKm(pickupCoords.lat, pickupCoords.lng, dropoffCoords.lat, dropoffCoords.lng) * 1.28 * 100) / 100
         : 0;
     const hrs = Math.max(0, parseFloat(estHours) || 0);
-    const subtotal = flatFee + km * ratePerKm + hrs * ratePerHour;
-    const tax = subtotal * (taxRate / 100);
-    const total = Math.round((subtotal + tax) * 100) / 100;
-    return { ratePerKm, ratePerHour, flatFee, taxRate, km, hrs, subtotal, tax, total, durationLabel: roadRoute?.durationLabel || '' };
-  }, [priority, pickupCoords, dropoffCoords, estHours, roadRoute]);
+    // Apply Rush surcharge automatically if priority === 'rush' and company has a rush surcharge or default +$50
+    const effectiveCfg: CompanyPricingConfig =
+      priority === 'rush'
+        ? {
+            ...pc,
+            surcharges: pc.surcharges.map((s) =>
+              /rush|hotshot/i.test(s.name) ? { ...s, active: true } : s
+            ),
+          }
+        : pc;
+    const quote = calculateCompanyDeliveryQuote(effectiveCfg, km, hrs);
+    const ratePerKm = effectiveCfg.distanceRateActive
+      ? effectiveCfg.distanceUnit === 'mile'
+        ? Math.round(effectiveCfg.distanceRate * 0.621371 * 100) / 100
+        : effectiveCfg.distanceRate
+      : 0;
+    return {
+      ratePerKm,
+      ratePerHour: effectiveCfg.hourlyRateActive ? effectiveCfg.hourlyRate : 0,
+      flatFee: Math.round((quote.flatCost + quote.surchargeTotal + quote.activeCustomLines.reduce((s, c) => s + c.amount, 0)) * 100) / 100,
+      taxRate: effectiveCfg.taxRateActive ? effectiveCfg.taxRate : 0,
+      km,
+      hrs,
+      distUnits: quote.distUnits,
+      distanceUnit: quote.distanceUnit,
+      distanceCost: quote.distanceCost,
+      hourlyCost: quote.hourlyCost,
+      activeSurchargeLines: quote.activeSurchargeLines,
+      activeCustomLines: quote.activeCustomLines,
+      subtotal: quote.subtotal,
+      tax: quote.tax,
+      total: quote.total,
+      durationLabel: roadRoute?.durationLabel || '',
+    };
+  }, [priority, pickupCoords, dropoffCoords, estHours, roadRoute, activeProviderPricing]);
 
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -667,32 +706,50 @@ export function CompanyDeliveryPortal({
               </div>
 
               <div className="space-y-2 text-xs font-mono">
-                {liveEstimate.flatFee > 0 && (
+                {activeProviderPricing.flatFeeActive && activeProviderPricing.flatFee > 0 && (
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Rush Dispatch Fee</span>
-                    <span>${liveEstimate.flatFee.toFixed(2)}</span>
+                    <span className="text-slate-400">Base Dispatch Fee</span>
+                    <span>${activeProviderPricing.flatFee.toFixed(2)}</span>
                   </div>
                 )}
-                <div className="flex justify-between">
-                  <span className="text-slate-400">
-                    Distance ({liveEstimate.km.toFixed(1)} km × ${liveEstimate.ratePerKm.toFixed(2)})
-                  </span>
-                  <span>${(liveEstimate.km * liveEstimate.ratePerKm).toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">
-                    Time ({liveEstimate.hrs.toFixed(2)} hr × ${liveEstimate.ratePerHour.toFixed(2)})
-                  </span>
-                  <span>${(liveEstimate.hrs * liveEstimate.ratePerHour).toFixed(2)}</span>
-                </div>
+                {activeProviderPricing.distanceRateActive && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">
+                      Distance ({liveEstimate.distUnits.toFixed(1)} {liveEstimate.distanceUnit} × ${activeProviderPricing.distanceRate.toFixed(2)})
+                    </span>
+                    <span>${liveEstimate.distanceCost.toFixed(2)}</span>
+                  </div>
+                )}
+                {activeProviderPricing.hourlyRateActive && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">
+                      Time ({liveEstimate.hrs.toFixed(2)} hr × ${activeProviderPricing.hourlyRate.toFixed(2)})
+                    </span>
+                    <span>${liveEstimate.hourlyCost.toFixed(2)}</span>
+                  </div>
+                )}
+                {liveEstimate.activeSurchargeLines.map((s) => (
+                  <div key={s.name} className="flex justify-between text-amber-300">
+                    <span>{s.name}</span>
+                    <span>+${s.amount.toFixed(2)}</span>
+                  </div>
+                ))}
+                {liveEstimate.activeCustomLines.map((c) => (
+                  <div key={c.name} className="flex justify-between text-sky-300">
+                    <span>{c.name}</span>
+                    <span>+${c.amount.toFixed(2)}</span>
+                  </div>
+                ))}
                 <div className="flex justify-between pt-2 border-t border-white/10">
                   <span className="text-slate-400">Subtotal</span>
                   <span>${liveEstimate.subtotal.toFixed(2)}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">GST ({liveEstimate.taxRate}%)</span>
-                  <span>${liveEstimate.tax.toFixed(2)}</span>
-                </div>
+                {activeProviderPricing.taxRateActive && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Tax ({liveEstimate.taxRate}%)</span>
+                    <span>${liveEstimate.tax.toFixed(2)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between pt-2.5 border-t border-white/20 text-base font-black text-emerald-400">
                   <span>Estimated Total</span>
                   <span>${liveEstimate.total.toFixed(2)}</span>
