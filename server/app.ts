@@ -4000,6 +4000,7 @@ export function createApiApp() {
       `SELECT u.id, u.uuid, u.email, u.display_name, u.plan_id, u.credit_balance, u.credits_used_total,
               u.max_credits, u.storage_used_bytes, u.storage_limit_bytes, u.organization, u.role_title,
               u.country, u.is_admin, u.is_active, u.created_at,
+              COALESCE(u.delivery_enabled, FALSE) AS delivery_enabled,
               s.status AS delivery_status,
               s.plan_tier AS delivery_plan_tier,
               s.seat_limit AS delivery_seat_limit,
@@ -4028,6 +4029,7 @@ export function createApiApp() {
       const targetUser = uRes.rows[0];
 
       if (!active) {
+        await pool.query(`UPDATE users SET delivery_enabled = FALSE WHERE id = $1`, [targetId]);
         await pool.query(
           `UPDATE company_module_subscriptions SET status = 'canceled', updated_at = NOW()
            WHERE owner_user_id = $1 AND module_id = 'delivery'`,
@@ -4036,6 +4038,8 @@ export function createApiApp() {
         res.json({ ok: true, active: false });
         return;
       }
+
+      await pool.query(`UPDATE users SET delivery_enabled = TRUE WHERE id = $1`, [targetId]);
 
       const planTier = b.planTier === 'fleet_pro' ? 'fleet_pro' : 'starter';
       const basePrice = planTier === 'fleet_pro' ? 149 : 49;
@@ -4670,6 +4674,8 @@ export function createApiApp() {
       );
       CREATE INDEX IF NOT EXISTS idx_deliveries_sub ON deliveries(subscription_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_deliveries_assigned ON deliveries(assigned_user_id, status);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      UPDATE users SET delivery_enabled = TRUE WHERE LOWER(email) = 'asargeant8484@gmail.com';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS po_number TEXT NOT NULL DEFAULT '';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'standard';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_company TEXT NOT NULL DEFAULT '';
@@ -4722,9 +4728,31 @@ export function createApiApp() {
       await ensureLastSeenColumn(pool);
       await ensureConnectTables();
 
-      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const meRow = await pool.query(`SELECT organization, delivery_enabled FROM users WHERE id = $1`, [user.id]);
       const myOrg = String(meRow.rows[0]?.organization || '').trim();
-      const sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+      const deliveryFlag = Boolean(meRow.rows[0]?.delivery_enabled);
+      let sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+
+      // If delivery_enabled toggle is ON in the database for this user, auto-provision their active company plan
+      if (!sub && deliveryFlag) {
+        const defaultCompany = myOrg || `${user.displayName} Dispatch`;
+        const ins = await pool.query(
+          `INSERT INTO company_module_subscriptions
+            (owner_user_id, company_name, module_id, plan_tier, base_price_monthly, per_user_price, seat_limit, status, updated_at)
+           VALUES ($1, $2, 'delivery', 'fleet_pro', 149, 20, 10, 'active', NOW())
+           ON CONFLICT (owner_user_id, module_id)
+           DO UPDATE SET status = 'active', updated_at = NOW()
+           RETURNING *`,
+          [user.id, defaultCompany]
+        );
+        sub = ins.rows[0];
+        await pool.query(
+          `INSERT INTO company_module_members (subscription_id, user_id, role)
+           VALUES ($1, $2, 'dispatcher')
+           ON CONFLICT (subscription_id, user_id) DO NOTHING`,
+          [sub.id, user.id]
+        );
+      }
 
       // Fetch online/team users eligible for live dispatch (module members + connected accounts + same company)
       const teamRes = await pool.query(
@@ -4912,7 +4940,8 @@ export function createApiApp() {
       );
       const sub = upsert.rows[0];
 
-      // Ensure owner is also in members table as dispatcher
+      // Ensure owner is also in members table as dispatcher & flip delivery_enabled = TRUE in users table
+      await pool.query(`UPDATE users SET delivery_enabled = TRUE WHERE id = $1`, [user.id]).catch(() => {});
       await pool.query(
         `INSERT INTO company_module_members (subscription_id, user_id, role)
          VALUES ($1, $2, 'dispatcher')
@@ -5004,9 +5033,31 @@ export function createApiApp() {
     }
     try {
       await ensureDeliveryModuleTables();
-      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const meRow = await pool.query(`SELECT organization, delivery_enabled FROM users WHERE id = $1`, [user.id]);
       const myOrg = String(meRow.rows[0]?.organization || '').trim();
-      const sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+      const deliveryFlag = Boolean(meRow.rows[0]?.delivery_enabled);
+      let sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+
+      // If delivery_enabled toggle is ON in the database for this user, auto-provision their active company plan
+      if (!sub && deliveryFlag) {
+        const defaultCompany = myOrg || `${user.displayName} Dispatch`;
+        const ins = await pool.query(
+          `INSERT INTO company_module_subscriptions
+            (owner_user_id, company_name, module_id, plan_tier, base_price_monthly, per_user_price, seat_limit, status, updated_at)
+           VALUES ($1, $2, 'delivery', 'fleet_pro', 149, 20, 10, 'active', NOW())
+           ON CONFLICT (owner_user_id, module_id)
+           DO UPDATE SET status = 'active', updated_at = NOW()
+           RETURNING *`,
+          [user.id, defaultCompany]
+        );
+        sub = ins.rows[0];
+        await pool.query(
+          `INSERT INTO company_module_members (subscription_id, user_id, role)
+           VALUES ($1, $2, 'dispatcher')
+           ON CONFLICT (subscription_id, user_id) DO NOTHING`,
+          [sub.id, user.id]
+        );
+      }
       if (!sub && !user.isAdmin) {
         res.status(403).json({ error: 'Activate the Delivery Module to create & dispatch deliveries.' });
         return;

@@ -56,6 +56,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS default_map_lat DOUBLE PRECISION;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS default_map_lng DOUBLE PRECISION;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS default_map_zoom INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE users SET delivery_enabled = TRUE WHERE LOWER(email) = 'asargeant8484@gmail.com';
 
 -- Grant admin access & full quota to asargeant8484@gmail.com
 UPDATE users

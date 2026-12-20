@@ -34,6 +34,7 @@ interface AdminUserRow {
   is_admin: boolean;
   is_active: boolean;
   created_at: string;
+  delivery_enabled?: boolean;
   delivery_status?: string | null;
   delivery_plan_tier?: string | null;
   delivery_seat_limit?: number | null;
@@ -277,18 +278,17 @@ export function AdminDashboard({ onDeliveryStatusChanged }: AdminDashboardProps)
                     </div>
                   </td>
                   <td className="px-4 py-3">
-                    {u.delivery_status === 'active' || u.delivery_status === 'trial' ? (
+                    {u.delivery_enabled || u.delivery_status === 'active' || u.delivery_status === 'trial' ? (
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-extrabold">
-                          <Truck className="w-3 h-3" />
-                          {u.delivery_plan_tier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'} ({u.delivery_seat_limit || 2})
-                        </span>
                         <button
                           type="button"
                           onClick={() => toggleDeliveryMode(u.id, false)}
-                          className="px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10px] font-bold"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold transition"
+                          title="Delivery Mode is ON in DB — click to toggle OFF"
                         >
-                          Disable
+                          <span className="w-2 h-2 rounded-full bg-white" />
+                          <Truck className="w-3 h-3" />
+                          ON · {u.delivery_plan_tier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'}
                         </button>
                       </div>
                     ) : (
@@ -296,16 +296,16 @@ export function AdminDashboard({ onDeliveryStatusChanged }: AdminDashboardProps)
                         <button
                           type="button"
                           onClick={() => toggleDeliveryMode(u.id, true, 'starter')}
-                          className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-bold"
-                          title="Activate Starter Delivery Mode ($49/mo)"
+                          className="px-2 py-1 rounded-full bg-slate-200 hover:bg-sky-600 hover:text-white text-slate-700 text-[10px] font-bold transition"
+                          title="Toggle Delivery Mode ON (Starter $49/mo)"
                         >
-                          + Starter
+                          OFF · + Starter
                         </button>
                         <button
                           type="button"
                           onClick={() => toggleDeliveryMode(u.id, true, 'fleet_pro')}
-                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold"
-                          title="Activate Fleet Pro Delivery Mode ($149/mo)"
+                          className="px-2 py-1 rounded-full bg-slate-900 hover:bg-sky-600 text-white text-[10px] font-bold transition"
+                          title="Toggle Delivery Mode ON (Fleet Pro $149/mo)"
                         >
                           + Fleet Pro
                         </button>
