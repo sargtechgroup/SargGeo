@@ -29,6 +29,7 @@ import {
   HazmatSdsBadges,
   type SdsSheetItem,
 } from './HazmatSdsSection.tsx';
+import { AddDeliveryTeamWizard } from './AddDeliveryTeamWizard.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -131,6 +132,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
   const [toast, setToast] = useState<string | null>(null);
   const [showPricingSetup, setShowPricingSetup] = useState(false);
   const [showRateCard, setShowRateCard] = useState(false);
+  const [teamWizardOpen, setTeamWizardOpen] = useState(false);
   const [companyPricing, setCompanyPricing] = useState<CompanyPricingConfig>(DEFAULT_COMPANY_PRICING_CONFIG);
 
   // Pricing configurator state
@@ -562,6 +564,16 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
               </button>
             ) : (
               <>
+                {subscription && (
+                  <button
+                    type="button"
+                    onClick={() => setTeamWizardOpen(true)}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm transition"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    Add Team Wizard
+                  </button>
+                )}
                 {subscription && isSubscriptionOwner && (
                   <button
                     type="button"
@@ -1033,7 +1045,7 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
 
               {/* Company Online Drivers & Add Delivery / Hotshot Personnel Panel */}
               <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                       <UserPlus className="w-4 h-4 text-sky-600" />
@@ -1043,6 +1055,14 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                       Add drivers, hotshot operators, or dispatchers by their account email or UUID.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setTeamWizardOpen(true)}
+                    className="px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 text-[11px] font-extrabold shrink-0 flex items-center gap-1 transition"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    Open Wizard
+                  </button>
                 </div>
                 <form onSubmit={handleAddMember} className="flex flex-wrap sm:flex-nowrap gap-1.5">
                   <input
@@ -1398,6 +1418,18 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
           </div>
         </>
       )}
+      {/* Step-by-Step Add Team Member Wizard */}
+      <AddDeliveryTeamWizard
+        open={teamWizardOpen}
+        companyName={subscription?.companyName || user?.organization || 'Company Dispatch'}
+        seatLimit={subscription?.seatLimit || 10}
+        existingMembers={teamMembers}
+        onClose={() => setTeamWizardOpen(false)}
+        onMembersAdded={() => {
+          flash('Team members added to Delivery Dashboard!');
+          fetchOverview(true);
+        }}
+      />
     </div>
   );
 }
