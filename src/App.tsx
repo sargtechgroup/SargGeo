@@ -57,6 +57,7 @@ import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
 import { ConnectHub } from './components/ConnectHub.tsx';
 import { DeliveryModule } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
+import { DeliveryMap } from './components/DeliveryMap.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
@@ -65,7 +66,9 @@ import { GeoDudeChat } from './components/GeoDudeChat.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery_map' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+
+const DELIVERY_TABS: TabId[] = ['delivery_map', 'delivery', 'delivery_form', 'company_portal'];
 
 const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeftRight }[] = [
   { id: 'converter', label: 'Converter', desc: '126 GIS, CAD & Raster formats', icon: ArrowLeftRight },
@@ -73,7 +76,8 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'lsd', label: 'LSD', desc: 'Canadian ATS/DLS ↔ GPS', icon: Grid2x2 },
   { id: 'survey', label: 'Survey', desc: 'WGS-84 Geodesy & UTM tools', icon: Calculator },
   { id: 'connect', label: 'Connect', desc: 'Sync & share across devices', icon: Users },
-  { id: 'delivery', label: 'Delivery Dispatch', desc: 'Live dispatch, km/hrs & invoicing', icon: Truck },
+  { id: 'delivery_map', label: 'Delivery Map', desc: 'Assign address/GPS/LSD to drivers', icon: MapIcon },
+  { id: 'delivery', label: 'Dispatch Board', desc: 'Live jobs, km/hrs & invoicing', icon: Truck },
   { id: 'delivery_form', label: 'Create Delivery', desc: 'New delivery request form + quote', icon: ClipboardPlus },
   { id: 'company_portal', label: 'Company Portal', desc: 'Client requests, history & costs', icon: Building2 },
   { id: 'workbench', label: 'Workbench', desc: 'Saved projects & folders', icon: FolderKanban },
@@ -89,12 +93,12 @@ interface MenuGroup {
   items: TabId[];
 }
 
-const CUSTOM_MENU_STORAGE_KEY = 'my_geocenter_custom_menu_v3';
+const CUSTOM_MENU_STORAGE_KEY = 'my_geocenter_custom_menu_v4';
 
 const DEFAULT_MENU_GROUPS: MenuGroup[] = [
   { id: 'grp-gis', title: 'GIS & Conversion', items: ['converter', 'formats', 'crs'] },
   { id: 'grp-field', title: 'Field & Mapping', items: ['map', 'workbench', 'photos'] },
-  { id: 'grp-modules', title: 'Modules', items: ['delivery', 'delivery_form', 'company_portal'] },
+  { id: 'grp-modules', title: 'Modules', items: ['delivery_map', 'delivery', 'delivery_form', 'company_portal'] },
   { id: 'grp-survey', title: 'Survey & Land', items: ['lsd', 'survey'] },
   { id: 'grp-team', title: 'Team & Developer', items: ['connect', 'api'] },
 ];
@@ -235,6 +239,7 @@ export default function App() {
       : []),
   ];
   const currentTabMeta = allNavTabs.find((t) => t.id === activeTab) || NAV_TABS[0];
+  const isDeliveryMode = DELIVERY_TABS.includes(activeTab);
   const selectTab = (id: TabId) => {
     setActiveTab(id);
     setMobileMenuOpen(false);
@@ -353,16 +358,22 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row topo-bg">
-      {/* Desktop / Tablet Left Sidebar with Slide-Down Menu Groups & Custom Headers */}
+    <div className={`min-h-screen flex flex-col md:flex-row ${isDeliveryMode ? 'bg-slate-950 text-slate-100' : 'topo-bg'}`}>
+      {/* Desktop / Tablet Left Sidebar (Transforms completely into Dark Fleet Command Center in Delivery Mode!) */}
       <aside
-        className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen z-40 bg-white/95 backdrop-blur-md border-r border-slate-200/80 transition-all duration-200 ${
+        className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen z-40 backdrop-blur-md border-r transition-all duration-200 ${
           sidebarCollapsed ? 'w-[72px]' : 'w-64'
+        } ${
+          isDeliveryMode
+            ? 'bg-slate-950 border-emerald-500/30 text-white'
+            : 'bg-white/95 border-slate-200/80 text-slate-900'
         }`}
       >
         {/* Sidebar Brand + Collapse Toggle */}
         <div
-          className={`px-3 flex items-center border-b border-slate-200/80 shrink-0 ${
+          className={`px-3 flex items-center border-b shrink-0 ${
+            isDeliveryMode ? 'border-white/10' : 'border-slate-200/80'
+          } ${
             sidebarCollapsed
               ? 'flex-col justify-center gap-2 py-3'
               : 'h-16 justify-between gap-2'
@@ -370,24 +381,26 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => selectTab('converter')}
+            onClick={() => selectTab(isDeliveryMode ? 'delivery_map' : 'converter')}
             className={`flex items-center gap-2.5 text-left group ${
               sidebarCollapsed ? 'justify-center' : 'min-w-0'
             }`}
-            title="My GeoCenter Home"
+            title={isDeliveryMode ? 'My GeoCenter Delivery Mode' : 'My GeoCenter Home'}
           >
             <img
               src="/logo.jpg"
               alt="My GeoCenter Logo"
-              className="w-9 h-9 aspect-square rounded-xl object-cover shadow-md shadow-sky-900/20 ring-1 ring-slate-900/10 group-hover:scale-105 transition shrink-0"
+              className={`w-9 h-9 aspect-square rounded-xl object-cover shadow-md ring-1 group-hover:scale-105 transition shrink-0 ${
+                isDeliveryMode ? 'ring-emerald-400/60' : 'ring-slate-900/10'
+              }`}
             />
             {!sidebarCollapsed && (
               <div className="min-w-0">
-                <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm truncate">
-                  My GeoCenter
+                <div className={`font-extrabold tracking-tight leading-none text-sm truncate ${isDeliveryMode ? 'text-white' : 'text-slate-900'}`}>
+                  {isDeliveryMode ? 'GeoCenter Dispatch' : 'My GeoCenter'}
                 </div>
-                <div className="text-[10px] font-medium text-slate-500 mt-0.5 truncate">
-                  GIS • CAD • Field GPS
+                <div className={`text-[10px] font-bold mt-0.5 truncate ${isDeliveryMode ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {isDeliveryMode ? 'DELIVERY MODE ACTIVE' : 'GIS • CAD • Field GPS'}
                 </div>
               </div>
             )}
@@ -395,7 +408,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSidebarCollapsed((v) => !v)}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition shrink-0"
+            className={`p-1.5 rounded-lg transition shrink-0 ${
+              isDeliveryMode
+                ? 'text-slate-400 hover:text-white hover:bg-white/10'
+                : 'text-slate-400 hover:text-slate-800 hover:bg-slate-100'
+            }`}
             title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {sidebarCollapsed ? (
@@ -406,8 +423,43 @@ export default function App() {
           </button>
         </div>
 
-        {/* Customize Menu Toolbar (Expanded mode) */}
+        {/* Mode Switcher: GIS Mode <-> Delivery Mode */}
         {!sidebarCollapsed && (
+          <div className={`px-3 pt-2.5 pb-1.5 shrink-0`}>
+            <div className={`grid grid-cols-2 p-1 rounded-xl border text-[11px] font-extrabold ${
+              isDeliveryMode
+                ? 'bg-slate-900 border-white/15'
+                : 'bg-slate-100 border-slate-200'
+            }`}>
+              <button
+                type="button"
+                onClick={() => selectTab('map')}
+                className={`py-1.5 rounded-lg transition ${
+                  !isDeliveryMode
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                GIS Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => selectTab('delivery_map')}
+                className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
+                  isDeliveryMode
+                    ? 'bg-emerald-500 text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Truck className="w-3 h-3" />
+                Delivery
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Customize Menu Toolbar (GIS Mode Expanded) */}
+        {!sidebarCollapsed && !isDeliveryMode && (
           <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-1 shrink-0">
             <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
               Navigation
@@ -469,9 +521,60 @@ export default function App() {
           </div>
         )}
 
-        {/* Scrollable Slide-Down Menu Groups */}
+        {/* Scrollable Navigation (Dedicated Delivery Command Suite in Delivery Mode, or Custom Slide-Down Groups in GIS Mode) */}
         <nav className="flex-1 overflow-y-auto px-2.5 py-1.5 space-y-2">
-          {sidebarCollapsed ? (
+          {isDeliveryMode ? (
+            <div className="space-y-1.5 pt-1">
+              {!sidebarCollapsed && (
+                <div className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">
+                  Delivery Command Center
+                </div>
+              )}
+              {DELIVERY_TABS.map((tid) => {
+                const tab = allNavTabs.find((t) => t.id === tid);
+                if (!tab) return null;
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => selectTab(tab.id)}
+                    title={`${tab.label} — ${tab.desc}`}
+                    className={`w-full rounded-xl transition flex items-center ${
+                      sidebarCollapsed ? 'justify-center h-11' : 'px-3 py-2.5 gap-2.5 text-left'
+                    } ${
+                      isActive
+                        ? 'bg-emerald-500 text-slate-950 font-extrabold shadow-md'
+                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    <Icon className={`w-4.5 h-4.5 shrink-0 ${isActive ? 'text-slate-950' : 'text-emerald-400'}`} />
+                    {!sidebarCollapsed && (
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold leading-tight truncate">{tab.label}</div>
+                        <div className={`text-[10px] leading-tight truncate mt-0.5 ${isActive ? 'text-slate-900/80' : 'text-slate-400'}`}>
+                          {tab.desc}
+                        </div>
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+
+              {!sidebarCollapsed && (
+                <div className="pt-3 mt-3 border-t border-white/10 px-1">
+                  <button
+                    type="button"
+                    onClick={() => selectTab('map')}
+                    className="w-full py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                  >
+                    ← Back to GIS Mode
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : sidebarCollapsed ? (
             /* Slim icon-only rail when collapsed */
             <div className="flex flex-col items-center gap-1.5">
               {allNavTabs.map((tab) => {
@@ -794,7 +897,7 @@ export default function App() {
       {/* Main Content Column (Right of Sidebar on Desktop, Full Width on Mobile) */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* iPhone & Android PWA Install Banner (hidden on full-page Map) */}
-        {activeTab !== 'map' && <InstallAppBanner />}
+        {activeTab !== 'map' && activeTab !== 'delivery_map' && <InstallAppBanner />}
 
         {/* Mobile-Only Compact Top Navbar (hidden on desktop where left sidebar lives, and hidden on mobile full-page Map) */}
         <header
@@ -1294,7 +1397,7 @@ export default function App() {
       {/* Main Content */}
       <main
         className={
-          activeTab === 'map'
+          activeTab === 'map' || activeTab === 'delivery_map'
             ? 'flex-1 w-full flex flex-col'
             : 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-7'
         }
@@ -1354,6 +1457,12 @@ export default function App() {
               setMapFocusId(ds.id);
               setActiveTab('map');
             }}
+          />
+        )}
+        {activeTab === 'delivery_map' && (
+          <DeliveryMap
+            user={authUser}
+            onOpenAuth={() => setAuthModalOpen(true)}
           />
         )}
         {activeTab === 'delivery' && (
@@ -1449,7 +1558,7 @@ export default function App() {
       </main>
 
       {/* Footer (hidden on full-page Map Viewer) */}
-      {activeTab !== 'map' && (
+      {activeTab !== 'map' && activeTab !== 'delivery_map' && (
         <footer className="border-t border-slate-200 bg-white mt-12 pb-20 md:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
             <div className="flex items-center gap-2">

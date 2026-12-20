@@ -1,0 +1,746 @@
+import { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import {
+  Truck,
+  Search,
+  MapPin,
+  Users,
+  Send,
+  Crosshair,
+  RefreshCw,
+  Navigation,
+  CheckCircle2,
+  Package,
+} from 'lucide-react';
+import { gpsToLsd, lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
+import type { GeoCenterUser } from './AuthModal.tsx';
+
+interface TeamMember {
+  userId: number;
+  uuid: string;
+  displayName: string;
+  email: string;
+  role: string;
+  isLive: boolean;
+  isOnline: boolean;
+  lat: number | null;
+  lng: number | null;
+  speedKmh: number;
+  lsd: string;
+  compass: string;
+}
+
+interface DeliveryJob {
+  id: number;
+  invoiceNumber: string;
+  customerName: string;
+  assignedUserId: number | null;
+  assignedName: string;
+  assignedLat: number | null;
+  assignedLng: number | null;
+  assignedSpeedKmh: number;
+  pickupAddress: string;
+  pickupLsd: string;
+  pickupLat: number | null;
+  pickupLng: number | null;
+  dropoffAddress: string;
+  dropoffLsd: string;
+  dropoffLat: number | null;
+  dropoffLng: number | null;
+  itemDescription: string;
+  status: string;
+  trackedKm: number;
+  invoiceTotal: number;
+}
+
+interface DeliveryMapProps {
+  user: GeoCenterUser | null;
+  onOpenAuth: () => void;
+}
+
+interface ResolvedLocation {
+  label: string;
+  lat: number;
+  lng: number;
+  lsd: string;
+}
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layersRef = useRef<L.FeatureGroup | null>(null);
+  const draftRef = useRef<L.FeatureGroup | null>(null);
+
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+  const [clickMode, setClickMode] = useState<'none' | 'pickup' | 'dropoff'>('none');
+
+  // Address / GPS / LSD search inputs
+  const [pickupQuery, setPickupQuery] = useState('');
+  const [dropoffQuery, setDropoffQuery] = useState('');
+  const [pickupLoc, setPickupLoc] = useState<ResolvedLocation | null>(null);
+  const [dropoffLoc, setDropoffLoc] = useState<ResolvedLocation | null>(null);
+  const [searching, setSearching] = useState<'pickup' | 'dropoff' | null>(null);
+
+  // Quick dispatch assignment fields
+  const [customerName, setCustomerName] = useState('');
+  const [itemDescription, setItemDescription] = useState('');
+  const [selectedDriverId, setSelectedDriverId] = useState<string>('');
+  const [assigning, setAssigning] = useState(false);
+
+  const clickModeRef = useRef(clickMode);
+  clickModeRef.current = clickMode;
+
+  const flash = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  const fetchDispatchData = async () => {
+    if (!user) return;
+    try {
+      const r = await fetch('/api/v1/modules/delivery/overview');
+      if (r.ok) {
+        const data = await r.json();
+        setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
+        setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
+      }
+    } catch {
+      // ignore offline
+    }
+  };
+
+  useEffect(() => {
+    fetchDispatchData();
+    if (!user) return;
+    const id = setInterval(fetchDispatchData, 5000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
+  // Resolve any Address, GPS pair ("53.5461, -113.4938"), or Canadian LSD ("8-5-53-24-W4")
+  const resolveLocationInput = async (raw: string, which: 'pickup' | 'dropoff') => {
+    const q = raw.trim();
+    if (!q) return;
+    setSearching(which);
+    try {
+      // 1. Check GPS coordinates (lat, lng)
+      const gpsMatch = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (gpsMatch) {
+        const lat = parseFloat(gpsMatch[1]);
+        const lng = parseFloat(gpsMatch[2]);
+        if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+          let lsd = '';
+          try { lsd = gpsToLsd(lat, lng)?.parsed?.normalized || ''; } catch { /* ignore */ }
+          const loc: ResolvedLocation = {
+            label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+            lat,
+            lng,
+            lsd,
+          };
+          if (which === 'pickup') setPickupLoc(loc);
+          else setDropoffLoc(loc);
+          mapRef.current?.setView([lat, lng], 13, { animate: true });
+          flash(`Pinned ${which} GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})${lsd ? ` • ${lsd}` : ''}`);
+          return;
+        }
+      }
+
+      // 2. Check Canadian LSD
+      const parsedLsd = parseLsdString(q);
+      if (parsedLsd) {
+        const res = lsdToGps(parsedLsd);
+        const loc: ResolvedLocation = {
+          label: parsedLsd.normalized,
+          lat: res.center.lat,
+          lng: res.center.lng,
+          lsd: parsedLsd.normalized,
+        };
+        if (which === 'pickup') setPickupLoc(loc);
+        else setDropoffLoc(loc);
+        mapRef.current?.setView([loc.lat, loc.lng], 13, { animate: true });
+        flash(`Pinned ${which} LSD ${parsedLsd.normalized}`);
+        return;
+      }
+
+      // 3. Geocode street address via OpenStreetMap Nominatim
+      const resp = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`
+      );
+      if (resp.ok) {
+        const arr = (await resp.json()) as { lat: string; lon: string; display_name: string }[];
+        if (arr[0]) {
+          const lat = parseFloat(arr[0].lat);
+          const lng = parseFloat(arr[0].lon);
+          let lsd = '';
+          try { lsd = gpsToLsd(lat, lng)?.parsed?.normalized || ''; } catch { /* ignore */ }
+          const shortLabel = arr[0].display_name.split(',').slice(0, 3).join(', ');
+          const loc: ResolvedLocation = { label: shortLabel, lat, lng, lsd };
+          if (which === 'pickup') {
+            setPickupLoc(loc);
+            setPickupQuery(shortLabel);
+          } else {
+            setDropoffLoc(loc);
+            setDropoffQuery(shortLabel);
+          }
+          mapRef.current?.setView([lat, lng], 14, { animate: true });
+          flash(`Geocoded ${which}: ${shortLabel}`);
+          return;
+        }
+      }
+      flash(`Could not locate "${q}" — try a full address, GPS (lat, lng), or LSD.`);
+    } finally {
+      setSearching(null);
+    }
+  };
+
+  // Initialize Leaflet Map
+  useEffect(() => {
+    if (!mapContainerRef.current || mapRef.current) return;
+    const initLat = user?.defaultMapLat ?? 53.5461;
+    const initLng = user?.defaultMapLng ?? -113.4938;
+    const initZoom = user?.defaultMapZoom ?? 10;
+
+    const map = L.map(mapContainerRef.current, {
+      center: [initLat, initLng],
+      zoom: initZoom,
+      zoomControl: true,
+    });
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© OpenStreetMap contributors',
+      maxZoom: 19,
+    }).addTo(map);
+
+    layersRef.current = L.featureGroup().addTo(map);
+    draftRef.current = L.featureGroup().addTo(map);
+    mapRef.current = map;
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const mode = clickModeRef.current;
+      if (mode === 'none') return;
+      const { lat, lng } = e.latlng;
+      let lsd = '';
+      try { lsd = gpsToLsd(lat, lng)?.parsed?.normalized || ''; } catch { /* ignore */ }
+      const loc: ResolvedLocation = {
+        label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+        lat,
+        lng,
+        lsd,
+      };
+      if (mode === 'pickup') {
+        setPickupLoc(loc);
+        setPickupQuery(lsd ? `${lsd} (${lat.toFixed(4)}, ${lng.toFixed(4)})` : loc.label);
+      } else {
+        setDropoffLoc(loc);
+        setDropoffQuery(lsd ? `${lsd} (${lat.toFixed(4)}, ${lng.toFixed(4)})` : loc.label);
+      }
+      setClickMode('none');
+      flash(`Dropped ${mode} pin on map${lsd ? ` (${lsd})` : ''}`);
+    });
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Render Drivers & Active Deliveries onto Map
+  useEffect(() => {
+    const g = layersRef.current;
+    if (!g) return;
+    g.clearLayers();
+
+    // 1. Render Online & Tracked Drivers
+    for (const m of teamMembers) {
+      if (m.lat === null || m.lng === null) continue;
+      const color = m.isOnline ? '#10b981' : '#64748b';
+      if (m.isOnline) {
+        L.circleMarker([m.lat, m.lng], {
+          radius: 18,
+          color,
+          weight: 1.5,
+          fillColor: color,
+          fillOpacity: 0.18,
+          interactive: false,
+        }).addTo(g);
+      }
+      L.circleMarker([m.lat, m.lng], {
+        radius: 9,
+        color: '#ffffff',
+        weight: 3,
+        fillColor: color,
+        fillOpacity: 1,
+      })
+        .bindTooltip(
+          `${m.isOnline ? '● ' : ''}${m.displayName} · ${m.speedKmh} km/h${m.lsd ? ` · ${m.lsd}` : ''}`,
+          { permanent: m.isOnline, direction: 'top', offset: [0, -12], className: 'text-[10px] font-extrabold' }
+        )
+        .on('click', () => {
+          setSelectedDriverId(String(m.userId));
+          flash(`Selected driver ${m.displayName} for assignment`);
+        })
+        .addTo(g);
+    }
+
+    // 2. Render Active / Pending Delivery Routes (Pickup -> Dropoff + Driver -> Dropoff)
+    for (const d of deliveries) {
+      if (d.status === 'canceled' || d.status === 'invoiced') continue;
+      if (d.pickupLat !== null && d.pickupLng !== null) {
+        L.circleMarker([d.pickupLat, d.pickupLng], {
+          radius: 7,
+          color: '#ffffff',
+          weight: 2,
+          fillColor: '#0284c7',
+          fillOpacity: 1,
+        })
+          .bindPopup(`<b>Pickup (${d.invoiceNumber})</b><br/>${d.customerName}<br/>${d.pickupAddress || d.pickupLsd}`)
+          .addTo(g);
+      }
+      if (d.dropoffLat !== null && d.dropoffLng !== null) {
+        L.circleMarker([d.dropoffLat, d.dropoffLng], {
+          radius: 8,
+          color: '#ffffff',
+          weight: 2.5,
+          fillColor: d.status === 'pending' ? '#f59e0b' : '#ec4899',
+          fillOpacity: 1,
+        })
+          .bindTooltip(`${d.invoiceNumber} • ${d.customerName}`, { direction: 'top', offset: [0, -10] })
+          .bindPopup(
+            `<b>Dropoff (${d.invoiceNumber})</b><br/>Customer: ${d.customerName}<br/>Driver: ${d.assignedName || 'Unassigned'}<br/>${d.dropoffAddress || d.dropoffLsd}`
+          )
+          .addTo(g);
+      }
+      if (d.pickupLat !== null && d.pickupLng !== null && d.dropoffLat !== null && d.dropoffLng !== null) {
+        L.polyline(
+          [
+            [d.pickupLat, d.pickupLng],
+            [d.dropoffLat, d.dropoffLng],
+          ],
+          { color: d.status === 'pending' ? '#f59e0b' : '#0284c7', weight: 3, dashArray: '6 6', opacity: 0.8 }
+        ).addTo(g);
+      }
+    }
+  }, [teamMembers, deliveries]);
+
+  // Render Draft Pickup / Dropoff Pins being assigned
+  useEffect(() => {
+    const dg = draftRef.current;
+    if (!dg) return;
+    dg.clearLayers();
+    if (pickupLoc) {
+      L.circleMarker([pickupLoc.lat, pickupLoc.lng], {
+        radius: 9,
+        color: '#ffffff',
+        weight: 3,
+        fillColor: '#0ea5e9',
+        fillOpacity: 1,
+      })
+        .bindTooltip(`NEW PICKUP: ${pickupLoc.label}`, { permanent: true, direction: 'top', offset: [0, -12] })
+        .addTo(dg);
+    }
+    if (dropoffLoc) {
+      L.circleMarker([dropoffLoc.lat, dropoffLoc.lng], {
+        radius: 9,
+        color: '#ffffff',
+        weight: 3,
+        fillColor: '#10b981',
+        fillOpacity: 1,
+      })
+        .bindTooltip(`NEW DROPOFF: ${dropoffLoc.label}`, { permanent: true, direction: 'top', offset: [0, -12] })
+        .addTo(dg);
+    }
+    if (pickupLoc && dropoffLoc) {
+      L.polyline(
+        [
+          [pickupLoc.lat, pickupLoc.lng],
+          [dropoffLoc.lat, dropoffLoc.lng],
+        ],
+        { color: '#10b981', weight: 4, opacity: 0.9 }
+      ).addTo(dg);
+    }
+  }, [pickupLoc, dropoffLoc]);
+
+  const handleAssignNewLocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    if (!dropoffLoc && !pickupLoc) {
+      flash('Enter an address/GPS/LSD or click the map to pin a location first.');
+      return;
+    }
+    setAssigning(true);
+    try {
+      const estKm =
+        pickupLoc && dropoffLoc
+          ? Math.round(haversineKm(pickupLoc.lat, pickupLoc.lng, dropoffLoc.lat, dropoffLoc.lng) * 1.25 * 100) / 100
+          : 0;
+      const resp = await fetch('/api/v1/modules/delivery/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: customerName.trim() || dropoffLoc?.label || pickupLoc?.label || 'Direct Dispatch',
+          itemDescription: itemDescription.trim() || 'Dispatched from Live Delivery Map',
+          assignedUserId: selectedDriverId ? Number(selectedDriverId) : user.id,
+          pickupAddress: pickupLoc?.label || '',
+          pickupLsd: pickupLoc?.lsd || '',
+          pickupLat: pickupLoc?.lat ?? null,
+          pickupLng: pickupLoc?.lng ?? null,
+          dropoffAddress: dropoffLoc?.label || pickupLoc?.label || '',
+          dropoffLsd: dropoffLoc?.lsd || pickupLoc?.lsd || '',
+          dropoffLat: dropoffLoc?.lat ?? pickupLoc?.lat ?? null,
+          dropoffLng: dropoffLoc?.lng ?? pickupLoc?.lng ?? null,
+          trackedKm: estKm,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        flash(data.error || 'Could not assign delivery.');
+        return;
+      }
+      setCustomerName('');
+      setItemDescription('');
+      setPickupLoc(null);
+      setDropoffLoc(null);
+      setPickupQuery('');
+      setDropoffQuery('');
+      flash(`Dispatched ${data.invoiceNumber} directly to driver!`);
+      fetchDispatchData();
+    } finally {
+      setAssigning(false);
+    }
+  };
+
+  const handleAssignPendingJob = async (jobId: number, driverId: number) => {
+    const resp = await fetch(`/api/v1/modules/delivery/jobs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignedUserId: driverId, status: 'dispatched' }),
+    });
+    if (resp.ok) {
+      flash('Assigned & live-dispatched to driver!');
+      fetchDispatchData();
+    }
+  };
+
+  const pendingJobs = deliveries.filter((d) => d.status === 'pending' || !d.assignedUserId);
+
+  return (
+    <div className="h-[100dvh] md:h-screen w-full flex flex-col lg:flex-row bg-slate-950 text-white overflow-hidden relative">
+      {toast && (
+        <div className="fixed top-4 right-4 z-[900] px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold shadow-2xl">
+          {toast}
+        </div>
+      )}
+
+      {/* Left Dispatch Control Column (Address / GPS / LSD Pinning + Live Driver Assignment) */}
+      <div className="w-full lg:w-[390px] shrink-0 bg-slate-900 border-b lg:border-b-0 lg:border-r border-white/10 flex flex-col max-h-[46vh] lg:max-h-full overflow-y-auto">
+        <div className="p-4 border-b border-white/10 flex items-center justify-between gap-2 bg-slate-950/60">
+          <div>
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              Delivery Dispatch Map
+            </div>
+            <h2 className="text-sm font-extrabold text-white">Assign Address, GPS or LSD to Drivers</h2>
+          </div>
+          <button
+            type="button"
+            onClick={fetchDispatchData}
+            className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200"
+            title="Refresh live drivers & deliveries"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Assign New Location to Driver Form */}
+        <form onSubmit={handleAssignNewLocation} className="p-4 space-y-3 border-b border-white/10">
+          {/* Pickup Address / GPS / LSD */}
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-sky-300 flex items-center justify-between">
+              <span>1. Pickup (Address, GPS or LSD)</span>
+              <button
+                type="button"
+                onClick={() => setClickMode(clickMode === 'pickup' ? 'none' : 'pickup')}
+                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                  clickMode === 'pickup' ? 'bg-sky-500 text-white' : 'bg-white/10 text-sky-300 hover:bg-white/20'
+                }`}
+              >
+                {clickMode === 'pickup' ? 'Click Map Now...' : 'Pick on Map'}
+              </button>
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={pickupQuery}
+                onChange={(e) => setPickupQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    resolveLocationInput(pickupQuery, 'pickup');
+                  }
+                }}
+                placeholder="Address, 53.546,-113.493, or 8-5-53-24-W4"
+                className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="button"
+                onClick={() => resolveLocationInput(pickupQuery, 'pickup')}
+                disabled={searching === 'pickup'}
+                className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shrink-0"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {pickupLoc && (
+              <div className="text-[10px] font-mono text-sky-300 flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                <span className="truncate">{pickupLoc.label}{pickupLoc.lsd ? ` • ${pickupLoc.lsd}` : ''}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Dropoff Address / GPS / LSD */}
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 flex items-center justify-between">
+              <span>2. Dropoff (Address, GPS or LSD)</span>
+              <button
+                type="button"
+                onClick={() => setClickMode(clickMode === 'dropoff' ? 'none' : 'dropoff')}
+                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                  clickMode === 'dropoff' ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 text-emerald-300 hover:bg-white/20'
+                }`}
+              >
+                {clickMode === 'dropoff' ? 'Click Map Now...' : 'Pick on Map'}
+              </button>
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={dropoffQuery}
+                onChange={(e) => setDropoffQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    resolveLocationInput(dropoffQuery, 'dropoff');
+                  }
+                }}
+                placeholder="Address, 53.578,-113.381, or 11-18-53-23-W4"
+                className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+              />
+              <button
+                type="button"
+                onClick={() => resolveLocationInput(dropoffQuery, 'dropoff')}
+                disabled={searching === 'dropoff'}
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {dropoffLoc && (
+              <div className="text-[10px] font-mono text-emerald-300 flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                <span className="truncate">{dropoffLoc.label}{dropoffLoc.lsd ? ` • ${dropoffLoc.lsd}` : ''}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={customerName}
+              onChange={(e) => setCustomerName(e.target.value)}
+              placeholder="Customer / Site Name"
+              className="rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+            />
+            <input
+              type="text"
+              value={itemDescription}
+              onChange={(e) => setItemDescription(e.target.value)}
+              placeholder="Load / Job Note"
+              className="rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+            />
+          </div>
+
+          {/* Assign Driver / Team Member */}
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              3. Assign Directly to Online Driver / Team Member
+            </label>
+            <select
+              value={selectedDriverId}
+              onChange={(e) => setSelectedDriverId(e.target.value)}
+              className="w-full rounded-lg bg-slate-950 border border-white/15 px-2.5 py-2 text-xs font-semibold text-white"
+            >
+              <option value="">Assign to Myself ({user?.displayName || 'Dispatcher'})</option>
+              {teamMembers.map((m) => (
+                <option key={m.userId} value={m.userId}>
+                  {m.isOnline ? '● ONLINE — ' : '○ Offline — '}
+                  {m.displayName} ({m.role})
+                  {m.speedKmh > 0 ? ` • ${m.speedKmh} km/h` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="submit"
+            disabled={assigning}
+            className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {assigning ? 'Dispatching...' : 'Assign Location & Live Dispatch'}
+          </button>
+        </form>
+
+        {/* Incoming Company Requests Queue (1-click Assign to Driver) */}
+        {pendingJobs.length > 0 && (
+          <div className="p-4 border-b border-white/10 space-y-2">
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+              <Package className="w-3.5 h-3.5" />
+              Incoming Company Requests ({pendingJobs.length})
+            </div>
+            {pendingJobs.map((job) => (
+              <div key={job.id} className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2 font-bold">
+                  <span className="truncate">{job.customerName}</span>
+                  <span className="font-mono text-amber-300 text-[10px]">{job.invoiceNumber}</span>
+                </div>
+                <div className="text-[10px] text-slate-300 truncate">
+                  Dropoff: {job.dropoffAddress || job.dropoffLsd || '—'}
+                </div>
+                <div className="flex gap-1.5">
+                  <select
+                    defaultValue=""
+                    onChange={(e) => {
+                      if (e.target.value) handleAssignPendingJob(job.id, Number(e.target.value));
+                    }}
+                    className="flex-1 rounded-lg bg-slate-950 border border-white/20 px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="">Assign to Driver...</option>
+                    {teamMembers.map((m) => (
+                      <option key={m.userId} value={m.userId}>
+                        {m.isOnline ? '● ' : '○ '}{m.displayName}
+                      </option>
+                    ))}
+                  </select>
+                  {job.dropoffLat !== null && job.dropoffLng !== null && (
+                    <button
+                      type="button"
+                      onClick={() => mapRef.current?.setView([job.dropoffLat!, job.dropoffLng!], 14, { animate: true })}
+                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                      title="Locate on map"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Online Drivers & Fleet Roster */}
+        <div className="p-4 space-y-2 flex-1">
+          <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+            <span className="flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-emerald-400" />
+              Drivers &amp; Team ({teamMembers.length})
+            </span>
+            <span className="text-emerald-400">{teamMembers.filter((m) => m.isOnline).length} online</span>
+          </div>
+          {teamMembers.map((m) => (
+            <div
+              key={m.userId}
+              className="p-2.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-2 text-xs"
+            >
+              <div className="min-w-0">
+                <div className="font-bold text-white flex items-center gap-1.5 truncate">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      m.isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                    }`}
+                  />
+                  <span className="truncate">{m.displayName}</span>
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 truncate">
+                  {m.isOnline ? `${m.speedKmh} km/h` : 'Offline'}
+                  {m.lsd ? ` • ${m.lsd}` : ''}
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedDriverId(String(m.userId));
+                    flash(`Selected ${m.displayName} for dispatch`);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold"
+                >
+                  Select
+                </button>
+                {m.lat !== null && m.lng !== null && (
+                  <button
+                    type="button"
+                    onClick={() => mapRef.current?.setView([m.lat!, m.lng!], 14, { animate: true })}
+                    className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-sky-300"
+                    title="Locate driver on map"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Right Full-Screen Live Delivery Map */}
+      <div className="flex-1 relative min-h-[360px]">
+        <div ref={mapContainerRef} className="w-full h-full z-0" />
+
+        {clickMode !== 'none' && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[450] px-4 py-2 rounded-full bg-slate-950/95 border border-emerald-400 text-white text-xs font-extrabold shadow-xl flex items-center gap-2">
+            <Navigation className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Click anywhere on the map to place the {clickMode.toUpperCase()} pin</span>
+            <button
+              type="button"
+              onClick={() => setClickMode('none')}
+              className="ml-1 px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-[10px]"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {/* Map Legend Overlay */}
+        <div className="absolute bottom-4 left-3 z-[420] px-3 py-1.5 rounded-xl bg-slate-950/90 backdrop-blur border border-white/15 text-[11px] text-white flex flex-wrap items-center gap-3 shadow-lg">
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Online Driver</span>
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-sky-500" /> Pickup</span>
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-pink-500" /> Active Dropoff</span>
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-amber-500" /> Pending Request</span>
+        </div>
+
+        {/* Top-Right Active Deliveries Counter */}
+        <div className="absolute top-3 right-3 z-[420] px-3 py-1.5 rounded-xl bg-slate-950/90 backdrop-blur border border-emerald-400/40 text-xs font-extrabold text-emerald-300 flex items-center gap-2 shadow-lg">
+          <Truck className="w-4 h-4" />
+          <span>{deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status)).length} Active Deliveries</span>
+        </div>
+      </div>
+    </div>
+  );
+}
