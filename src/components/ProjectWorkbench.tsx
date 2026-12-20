@@ -14,12 +14,17 @@ import {
   UserCheck,
   HardDrive,
   Mountain,
+  Compass,
+  Navigation,
+  X,
 } from 'lucide-react';
-import { combineVectorDatasets, type ParsedDataset } from '../engine/geoConverter.ts';
+import { combineVectorDatasets, type ParsedDataset, type GeoFeature } from '../engine/geoConverter.ts';
 import {
   computeFeatureCollectionLengthMeters,
   formatPipelineDistance,
 } from '../engine/elevation.ts';
+import { latLonToUtm } from '../engine/coordinateKing.ts';
+import { buildNavLinks } from '../engine/fieldTools.ts';
 import { ElevationProfileModal } from './ElevationProfileModal.tsx';
 import { useCredits } from '../context/CreditsContext.tsx';
 import { CLOUD_SAVE_COST, estimateCombineCost } from '../engine/credits.ts';
@@ -39,6 +44,49 @@ interface ProjectWorkbenchProps {
 }
 
 const PROJECT_LIBRARY_KEY = 'my_geocenter_saved_projects_v2';
+
+function formatDms(deg: number, isLat: boolean): string {
+  const dir = isLat ? (deg >= 0 ? 'N' : 'S') : deg >= 0 ? 'E' : 'W';
+  const abs = Math.abs(deg);
+  const d = Math.floor(abs);
+  const mFloat = (abs - d) * 60;
+  const m = Math.floor(mFloat);
+  const s = (mFloat - m) * 60;
+  return `${d}° ${String(m).padStart(2, '0')}' ${s.toFixed(2).padStart(5, '0')}" ${dir}`;
+}
+
+function extractFeatureVertices(feature?: GeoFeature): { lat: number; lng: number; z?: number }[] {
+  if (!feature?.geometry?.coordinates) return [];
+  const g = feature.geometry;
+  const out: { lat: number; lng: number; z?: number }[] = [];
+  const pushCoord = (c: unknown) => {
+    if (Array.isArray(c) && c.length >= 2 && typeof c[0] === 'number' && typeof c[1] === 'number') {
+      out.push({
+        lng: c[0],
+        lat: c[1],
+        z: typeof c[2] === 'number' && Number.isFinite(c[2]) ? c[2] : undefined,
+      });
+    }
+  };
+  if (g.type === 'Point') {
+    pushCoord(g.coordinates);
+  } else if (g.type === 'LineString' || g.type === 'MultiPoint') {
+    for (const c of g.coordinates as unknown[]) pushCoord(c);
+  } else if (g.type === 'Polygon' || g.type === 'MultiLineString') {
+    for (const ring of g.coordinates as unknown[][]) {
+      if (Array.isArray(ring)) for (const c of ring) pushCoord(c);
+    }
+  } else if (g.type === 'MultiPolygon') {
+    for (const poly of g.coordinates as unknown[][][]) {
+      if (Array.isArray(poly)) {
+        for (const ring of poly) {
+          if (Array.isArray(ring)) for (const c of ring) pushCoord(c);
+        }
+      }
+    }
+  }
+  return out;
+}
 
 export function ProjectWorkbench({
   user,
@@ -64,6 +112,82 @@ export function ProjectWorkbench({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedUuid, setCopiedUuid] = useState(false);
   const [elevationDataset, setElevationDataset] = useState<ParsedDataset | null>(null);
+  const [inspectedDatasetId, setInspectedDatasetId] = useState<string | null>(null);
+  const [inspectedFeatureIdx, setInspectedFeatureIdx] = useState(0);
+  const [liveElevations, setLiveElevations] = useState<Record<string, number>>({});
+  const [copiedGeodata, setCopiedGeodata] = useState(false);
+
+  const inspectedDataset = datasets.find((d) => d.id === inspectedDatasetId) || null;
+  const inspectedFeatures = inspectedDataset?.geojson?.features || [];
+  const inspectedFeature = inspectedFeatures[inspectedFeatureIdx] || inspectedFeatures[0] || undefined;
+  const inspectedVertices = extractFeatureVertices(inspectedFeature);
+  const primaryVertex = inspectedVertices[0] || (inspectedDataset?.bbox
+    ? {
+        lat: (inspectedDataset.bbox[1] + inspectedDataset.bbox[3]) / 2,
+        lng: (inspectedDataset.bbox[0] + inspectedDataset.bbox[2]) / 2,
+      }
+    : null);
+
+  // Fetch live DEM terrain elevation for inspected workspace item vertices
+  useEffect(() => {
+    if (!inspectedDataset || !primaryVertex) return;
+    const sample = inspectedVertices.length > 0 ? inspectedVertices.slice(0, 25) : [primaryVertex];
+    const missing = sample.filter(
+      (pt) => liveElevations[`${pt.lat.toFixed(5)},${pt.lng.toFixed(5)}`] === undefined
+    );
+    if (missing.length === 0) return;
+
+    const lats = missing.map((p) => p.lat.toFixed(5)).join(',');
+    const lngs = missing.map((p) => p.lng.toFixed(5)).join(',');
+    fetch(`https://api.open-meteo.com/v1/elevation?latitude=${lats}&longitude=${lngs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { elevation?: number[] } | null) => {
+        if (!data?.elevation) return;
+        setLiveElevations((prev) => {
+          const next = { ...prev };
+          missing.forEach((pt, i) => {
+            const val = data.elevation?.[i];
+            if (typeof val === 'number' && Number.isFinite(val)) {
+              next[`${pt.lat.toFixed(5)},${pt.lng.toFixed(5)}`] = val;
+            }
+          });
+          return next;
+        });
+      })
+      .catch(() => {});
+  }, [inspectedDatasetId, inspectedFeatureIdx, inspectedDataset?.id]);
+
+  const handleRemoveWorkspaceDataset = (ds: ParsedDataset) => {
+    setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
+    setSelectedForCombine((prev) => {
+      const next = new Set(prev);
+      next.delete(ds.id);
+      return next;
+    });
+    if (inspectedDatasetId === ds.id) setInspectedDatasetId(null);
+    if (user && /^\d+$/.test(ds.id)) {
+      fetch(`/api/v1/datasets/${ds.id}`, { method: 'DELETE' }).catch(() => {});
+    }
+    notify(`Removed "${ds.name}" from workspace.`);
+  };
+
+  const handleRemoveSelectedDatasets = () => {
+    if (selectedForCombine.size === 0) return;
+    const toRemove = datasets.filter((d) => selectedForCombine.has(d.id));
+    setDatasets((prev) => prev.filter((d) => !selectedForCombine.has(d.id)));
+    if (inspectedDatasetId && selectedForCombine.has(inspectedDatasetId)) {
+      setInspectedDatasetId(null);
+    }
+    if (user) {
+      for (const ds of toRemove) {
+        if (/^\d+$/.test(ds.id)) {
+          fetch(`/api/v1/datasets/${ds.id}`, { method: 'DELETE' }).catch(() => {});
+        }
+      }
+    }
+    setSelectedForCombine(new Set());
+    notify(`Removed ${toRemove.length} ${toRemove.length === 1 ? 'layer' : 'layers'} from workspace.`);
+  };
 
   const notify = (msg: string) => {
     setStatusMsg(msg);
@@ -371,18 +495,31 @@ export function ProjectWorkbench({
 
           {/* Workspace Datasets List */}
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
               <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
                 <Layers className="w-4 h-4 text-sky-600" />
                 Workspace Layers ({datasets.length})
               </h3>
-              <button
-                type="button"
-                onClick={onOpenConverter}
-                className="text-xs font-semibold text-sky-600 hover:underline flex items-center gap-0.5"
-              >
-                <Plus className="w-3.5 h-3.5" /> Add Data
-              </button>
+              <div className="flex items-center gap-2.5">
+                {selectedForCombine.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveSelectedDatasets}
+                    className="text-xs font-semibold text-rose-600 hover:text-rose-700 flex items-center gap-1"
+                    title="Remove all checked items from workspace"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove ({selectedForCombine.size})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenConverter}
+                  className="text-xs font-semibold text-sky-600 hover:underline flex items-center gap-0.5"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Data
+                </button>
+              </div>
             </div>
 
             {datasets.length === 0 ? (
@@ -395,13 +532,24 @@ export function ProjectWorkbench({
                   const canCombine = ds.dataType === 'vector' && Boolean(ds.geojson);
                   const lengthM = computeFeatureCollectionLengthMeters(ds.geojson);
                   const lengthLabel = formatPipelineDistance(lengthM);
+                  const isInspected = inspectedDatasetId === ds.id;
                   return (
-                    <div key={ds.id} className="p-3.5 flex items-center justify-between gap-2 text-xs">
-                      <label className="flex items-center gap-2.5 min-w-0 cursor-pointer">
+                    <div
+                      key={ds.id}
+                      onClick={() => {
+                        setInspectedDatasetId(isInspected ? null : ds.id);
+                        setInspectedFeatureIdx(0);
+                      }}
+                      className={`p-3.5 flex items-center justify-between gap-2 text-xs cursor-pointer transition ${
+                        isInspected ? 'bg-sky-50/80 ring-1 ring-inset ring-sky-300' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <input
                           type="checkbox"
                           disabled={!canCombine}
                           checked={selectedForCombine.has(ds.id)}
+                          onClick={(e) => e.stopPropagation()}
                           onChange={(e) =>
                             setSelectedForCombine((prev) => {
                               const next = new Set(prev);
@@ -410,10 +558,17 @@ export function ProjectWorkbench({
                               return next;
                             })
                           }
-                          className="rounded border-slate-300 text-teal-600"
+                          className="rounded border-slate-300 text-teal-600 shrink-0"
                         />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">{ds.name}</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                            <span className="truncate">{ds.name}</span>
+                            {isInspected && (
+                              <span className="px-1.5 py-0.2 rounded bg-sky-600 text-white text-[9px] font-bold uppercase shrink-0">
+                                Inspecting
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
                             <span>{ds.sourceFormat} • {ds.featureCount} features</span>
                             {lengthLabel && (
@@ -423,9 +578,9 @@ export function ProjectWorkbench({
                             )}
                           </div>
                         </div>
-                      </label>
+                      </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                         {lengthM > 0 && (
                           <button
                             type="button"
@@ -463,6 +618,14 @@ export function ProjectWorkbench({
                         >
                           <ArrowLeftRight className="w-3.5 h-3.5" />
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveWorkspaceDataset(ds)}
+                          className="p-1.5 rounded-lg border border-rose-200 hover:bg-rose-50 text-rose-600"
+                          title="Remove from workspace"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   );
@@ -470,6 +633,253 @@ export function ProjectWorkbench({
               </div>
             )}
           </div>
+
+          {/* Full Geodata Inspector Panel for Selected Workspace Item */}
+          {inspectedDataset && (() => {
+            const utm = primaryVertex ? latLonToUtm(primaryVertex.lat, primaryVertex.lng) : null;
+            const elevKey = primaryVertex ? `${primaryVertex.lat.toFixed(5)},${primaryVertex.lng.toFixed(5)}` : '';
+            const props = inspectedFeature?.properties || {};
+            const propElev =
+              props.Elevation_m !== undefined && Number.isFinite(Number(props.Elevation_m))
+                ? Number(props.Elevation_m)
+                : primaryVertex?.z !== undefined
+                ? primaryVertex.z
+                : liveElevations[elevKey];
+            const elevFt = propElev !== undefined ? Math.round(propElev * 3.28084) : null;
+            const lsdVal = String(props.LSD || props.Surface_Location || utm?.lsd || '—');
+            const lengthM = computeFeatureCollectionLengthMeters(inspectedDataset.geojson);
+            const lengthStr = formatPipelineDistance(lengthM);
+            const nav = primaryVertex ? buildNavLinks(primaryVertex.lat, primaryVertex.lng) : null;
+            const photoSrc =
+              typeof props.Photo_Data === 'string' && props.Photo_Data.startsWith('data:image/')
+                ? props.Photo_Data
+                : '';
+
+            const handleCopyGeodata = () => {
+              const lines = [
+                `Layer: ${inspectedDataset.name} (${inspectedDataset.sourceFormat})`,
+                primaryVertex ? `Lat / Lon (WGS 84): ${primaryVertex.lat.toFixed(6)}, ${primaryVertex.lng.toFixed(6)}` : '',
+                primaryVertex ? `DMS: ${formatDms(primaryVertex.lat, true)}, ${formatDms(primaryVertex.lng, false)}` : '',
+                utm ? `UTM Zone: ${utm.zone}${utm.band} (${utm.hemisphere}) · CM ${utm.centralMeridian}°` : '',
+                utm ? `Northing: ${utm.northing.toFixed(2)} m` : '',
+                utm ? `Easting: ${utm.easting.toFixed(2)} m` : '',
+                propElev !== undefined ? `Elevation: ${propElev.toFixed(1)} m (${elevFt} ft)` : '',
+                lsdVal && lsdVal !== '—' ? `LSD: ${lsdVal}` : '',
+                lengthStr ? `Length: ${lengthStr}` : '',
+              ].filter(Boolean);
+              navigator.clipboard.writeText(lines.join('\n'));
+              setCopiedGeodata(true);
+              setTimeout(() => setCopiedGeodata(false), 1800);
+            };
+
+            return (
+              <div className="bg-white rounded-2xl border-2 border-sky-300 shadow-md overflow-hidden">
+                <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
+                      <Compass className="w-3.5 h-3.5" />
+                      Full Geodata Inspector
+                    </div>
+                    <div className="text-sm font-extrabold truncate">{inspectedDataset.name}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyGeodata}
+                      className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold flex items-center gap-1"
+                    >
+                      {copiedGeodata ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedGeodata ? 'Copied' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInspectedDatasetId(null)}
+                      className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300"
+                      title="Close inspector"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-4 space-y-3 text-xs">
+                  {/* Feature Selector if multiple features */}
+                  {inspectedFeatures.length > 1 && (
+                    <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-xl px-3 py-2 border border-slate-200">
+                      <span className="text-[11px] font-bold text-slate-600">
+                        Feature {inspectedFeatureIdx + 1} of {inspectedFeatures.length}
+                      </span>
+                      <select
+                        value={inspectedFeatureIdx}
+                        onChange={(e) => setInspectedFeatureIdx(Number(e.target.value))}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 max-w-[200px]"
+                      >
+                        {inspectedFeatures.slice(0, 100).map((f, idx) => (
+                          <option key={idx} value={idx}>
+                            #{idx + 1} · {String(f.properties?.name || f.properties?.Name || f.geometry?.type || 'Feature')}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Core Geodetic Coordinates: Lat/Lon, DMS, UTM Northing/Easting, Elevation, LSD */}
+                  {primaryVertex && utm && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-sky-700">Latitude (WGS 84)</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5">
+                          {primaryVertex.lat.toFixed(6)}°
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {formatDms(primaryVertex.lat, true)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-sky-700">Longitude (WGS 84)</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5">
+                          {primaryVertex.lng.toFixed(6)}°
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {formatDms(primaryVertex.lng, false)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-emerald-700">Elevation (DEM)</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5">
+                          {propElev !== undefined ? `${propElev.toFixed(1)} m` : 'Loading...'}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {elevFt !== null ? `${elevFt.toLocaleString()} ft ASL` : 'Terrain height'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-violet-50/70 border border-violet-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-violet-700">UTM Northing</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5">
+                          {utm.northing.toFixed(2)} m
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          Zone {utm.zone}{utm.band} ({utm.hemisphere})
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-violet-50/70 border border-violet-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-violet-700">UTM Easting</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5">
+                          {utm.easting.toFixed(2)} m
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          CM {utm.centralMeridian}° · WGS 84
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-amber-50/70 border border-amber-200 p-2.5">
+                        <div className="text-[10px] font-bold uppercase text-amber-800">Legal Subdivision (LSD)</div>
+                        <div className="font-mono font-extrabold text-slate-900 mt-0.5 truncate">
+                          {lsdVal}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500 truncate">
+                          {inspectedFeature?.geometry?.type || inspectedDataset.geometryTypes.join(', ')}
+                          {lengthStr ? ` · ${lengthStr}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Bounding Box & Quick Navigation */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 rounded-xl px-3 py-2 border border-slate-200">
+                    <div className="font-mono text-slate-600">
+                      CRS: <strong>{inspectedDataset.detectedCrs}</strong>
+                      {inspectedDataset.bbox && (
+                        <> · BBox: {inspectedDataset.bbox.map((n) => n.toFixed(4)).join(', ')}</>
+                      )}
+                    </div>
+                    {nav && (
+                      <div className="flex items-center gap-1.5 font-bold">
+                        <a href={nav.google} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline flex items-center gap-0.5">
+                          <Navigation className="w-3 h-3" /> Google
+                        </a>
+                        <span className="text-slate-300">·</span>
+                        <a href={nav.apple} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline">
+                          Apple
+                        </a>
+                        <span className="text-slate-300">·</span>
+                        <a href={nav.waze} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline">
+                          Waze
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  {photoSrc && (
+                    <img
+                      src={photoSrc}
+                      alt={inspectedDataset.name}
+                      className="w-full max-h-44 object-cover rounded-xl border border-slate-200"
+                    />
+                  )}
+
+                  {/* Vertices Table (for lines / polygons with multiple points) */}
+                  {inspectedVertices.length > 1 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        Vertices ({inspectedVertices.length} total — showing first {Math.min(25, inspectedVertices.length)})
+                      </div>
+                      <div className="max-h-36 overflow-auto rounded-xl border border-slate-200">
+                        <table className="w-full text-[11px] text-left font-mono">
+                          <thead className="bg-slate-50 text-slate-500 sticky top-0">
+                            <tr>
+                              <th className="px-2 py-1">#</th>
+                              <th className="px-2 py-1">Lat</th>
+                              <th className="px-2 py-1">Lon</th>
+                              <th className="px-2 py-1">Northing</th>
+                              <th className="px-2 py-1">Easting</th>
+                              <th className="px-2 py-1">Elev (m)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {inspectedVertices.slice(0, 25).map((pt, i) => {
+                              const u = latLonToUtm(pt.lat, pt.lng);
+                              const e = pt.z ?? liveElevations[`${pt.lat.toFixed(5)},${pt.lng.toFixed(5)}`];
+                              return (
+                                <tr key={i} className="hover:bg-sky-50/40">
+                                  <td className="px-2 py-1 text-slate-400">{i + 1}</td>
+                                  <td className="px-2 py-1">{pt.lat.toFixed(5)}</td>
+                                  <td className="px-2 py-1">{pt.lng.toFixed(5)}</td>
+                                  <td className="px-2 py-1">{u.northing.toFixed(1)}</td>
+                                  <td className="px-2 py-1">{u.easting.toFixed(1)}</td>
+                                  <td className="px-2 py-1">{e !== undefined ? `${e.toFixed(1)} m` : '—'}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* All Feature Attributes */}
+                  {Object.keys(props).filter((k) => k !== 'Photo_Data').length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        All Attributes &amp; Metadata
+                      </div>
+                      <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                        {Object.entries(props)
+                          .filter(([k]) => k !== 'Photo_Data')
+                          .map(([k, v]) => (
+                            <div key={k} className="px-3 py-1.5 flex items-start justify-between gap-3 text-[11px]">
+                              <span className="font-semibold text-slate-500 shrink-0">{k}</span>
+                              <span className="font-mono text-slate-900 text-right break-all">
+                                {String(v ?? '—')}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           {vectorDatasets.length === 1 && (
             <p className="text-[11px] text-slate-400 text-center">
               Tip: Add one more vector layer to use Combine Layers.
