@@ -1,0 +1,1164 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Truck,
+  Plus,
+  Play,
+  CheckCircle2,
+  FileText,
+  Users,
+  MapPin,
+  Clock,
+  Route,
+  DollarSign,
+  Trash2,
+  Printer,
+  RefreshCw,
+  UserPlus,
+  Navigation,
+  ShieldCheck,
+} from 'lucide-react';
+import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
+import type { GeoCenterUser } from './AuthModal.tsx';
+
+interface TeamMember {
+  userId: number;
+  uuid: string;
+  displayName: string;
+  email: string;
+  organization: string;
+  role: string;
+  isSelf: boolean;
+  isLive: boolean;
+  isOnline: boolean;
+  lat: number | null;
+  lng: number | null;
+  speedKmh: number;
+  lsd: string;
+  compass: string;
+}
+
+interface DeliveryJob {
+  id: number;
+  subscriptionId: number | null;
+  companyName: string;
+  invoiceNumber: string;
+  createdByUserId: number;
+  createdByName: string;
+  assignedUserId: number | null;
+  assignedName: string;
+  assignedEmail: string;
+  assignedIsLive: boolean;
+  assignedLat: number | null;
+  assignedLng: number | null;
+  assignedSpeedKmh: number;
+  assignedLsd: string;
+  customerName: string;
+  customerContact: string;
+  pickupAddress: string;
+  pickupLsd: string;
+  pickupLat: number | null;
+  pickupLng: number | null;
+  dropoffAddress: string;
+  dropoffLsd: string;
+  dropoffLat: number | null;
+  dropoffLng: number | null;
+  itemDescription: string;
+  notes: string;
+  status: 'pending' | 'dispatched' | 'en_route' | 'delivered' | 'invoiced' | 'canceled';
+  ratePerKm: number;
+  ratePerHour: number;
+  flatFee: number;
+  taxRate: number;
+  trackedKm: number;
+  trackedHours: number;
+  invoiceTotal: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+interface SubscriptionInfo {
+  id: number;
+  ownerUserId: number;
+  companyName: string;
+  planTier: string;
+  basePriceMonthly: number;
+  perUserPrice: number;
+  seatLimit: number;
+  status: string;
+}
+
+interface DeliveryModuleProps {
+  user: GeoCenterUser | null;
+  onOpenAuth: () => void;
+  onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
+}
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap }: DeliveryModuleProps) {
+  const [loading, setLoading] = useState(true);
+  const [hasAccess, setHasAccess] = useState(false);
+  const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'delivered' | 'invoiced'>('all');
+  const [toast, setToast] = useState<string | null>(null);
+  const [showPricingSetup, setShowPricingSetup] = useState(false);
+
+  // Pricing configurator state
+  const [planTier, setPlanTier] = useState<'starter' | 'fleet_pro'>('starter');
+  const [seatCount, setSeatCount] = useState<number>(3);
+  const [companyNameInput, setCompanyNameInput] = useState(user?.organization || '');
+
+  // Add Member state
+  const [memberIdentifier, setMemberIdentifier] = useState('');
+  const [memberRole, setMemberRole] = useState<'driver' | 'dispatcher'>('driver');
+
+  // New Delivery / Live Dispatch Form state
+  const [customerName, setCustomerName] = useState('');
+  const [customerContact, setCustomerContact] = useState('');
+  const [pickupAddress, setPickupAddress] = useState('');
+  const [pickupLsd, setPickupLsd] = useState('');
+  const [dropoffAddress, setDropoffAddress] = useState('');
+  const [dropoffLsd, setDropoffLsd] = useState('');
+  const [itemDescription, setItemDescription] = useState('');
+  const [notes, setNotes] = useState('');
+  const [assignedUserId, setAssignedUserId] = useState<string>('');
+  const [flatFee, setFlatFee] = useState<string>('0');
+  const [ratePerKm, setRatePerKm] = useState<string>('2.25');
+  const [ratePerHour, setRatePerHour] = useState<string>('95.00');
+  const [taxRate, setTaxRate] = useState<string>('5');
+  const [submittingJob, setSubmittingJob] = useState(false);
+
+  // Live GPS KM & Hours tracker for an active en-route delivery on this device
+  const [trackingJobId, setTrackingJobId] = useState<number | null>(null);
+  const watchRef = useRef<number | null>(null);
+  const lastPosRef = useRef<{ lat: number; lng: number } | null>(null);
+  const accumKmRef = useRef<number>(0);
+
+  const flash = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  const fetchOverview = async (silent = false) => {
+    if (!user) {
+      setLoading(false);
+      return;
+    }
+    if (!silent) setLoading(true);
+    try {
+      const r = await fetch('/api/v1/modules/delivery/overview');
+      if (r.ok) {
+        const data = await r.json();
+        setHasAccess(Boolean(data.hasAccess));
+        setSubscription(data.subscription || null);
+        setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
+        setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
+        if (data.subscription?.companyName && !companyNameInput) {
+          setCompanyNameInput(data.subscription.companyName);
+        }
+      }
+    } catch {
+      // ignore offline
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchOverview(false);
+    if (!user) return;
+    const id = setInterval(() => fetchOverview(true), 6000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
+  // Live GPS KM & Hours accumulation while tracking a delivery on this device
+  useEffect(() => {
+    if (trackingJobId === null || !('geolocation' in navigator)) {
+      if (watchRef.current !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(watchRef.current);
+        watchRef.current = null;
+      }
+      return;
+    }
+    const job = deliveries.find((d) => d.id === trackingJobId);
+    accumKmRef.current = job?.trackedKm || 0;
+    lastPosRef.current = null;
+
+    watchRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        if (lastPosRef.current) {
+          const dKm = haversineKm(lastPosRef.current.lat, lastPosRef.current.lng, lat, lng);
+          if (dKm >= 0.01 && dKm < 5) {
+            accumKmRef.current = Math.round((accumKmRef.current + dKm) * 100) / 100;
+          }
+        }
+        lastPosRef.current = { lat, lng };
+      },
+      () => {},
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 }
+    );
+
+    const syncInterval = setInterval(() => {
+      const currentJob = deliveries.find((d) => d.id === trackingJobId);
+      const startMs = currentJob?.startedAt ? new Date(currentJob.startedAt).getTime() : Date.now();
+      const hrs = Math.round(((Date.now() - startMs) / 3600000) * 100) / 100;
+      fetch(`/api/v1/modules/delivery/jobs/${trackingJobId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: 'en_route',
+          trackedKm: accumKmRef.current,
+          trackedHours: Math.max(0.01, hrs),
+        }),
+      })
+        .then(() => fetchOverview(true))
+        .catch(() => {});
+    }, 10000);
+
+    return () => {
+      if (watchRef.current !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(watchRef.current);
+        watchRef.current = null;
+      }
+      clearInterval(syncInterval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackingJobId]);
+
+  const handleActivateModule = async () => {
+    const resp = await fetch('/api/v1/modules/delivery/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planTier,
+        seatLimit: seatCount,
+        companyName: companyNameInput.trim() || user?.organization || `${user?.displayName} Dispatch`,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      flash(data.error || 'Could not activate Delivery Module.');
+      return;
+    }
+    setShowPricingSetup(false);
+    flash('Delivery & Live Dispatch Module activated for your company!');
+    fetchOverview(false);
+  };
+
+  const handleAddMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!memberIdentifier.trim()) return;
+    const resp = await fetch('/api/v1/modules/delivery/members', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: memberIdentifier.trim(), role: memberRole }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      flash(data.error || 'Could not add team user.');
+      return;
+    }
+    setMemberIdentifier('');
+    flash(`Added ${data.member?.displayName || 'user'} (${memberRole}) to Delivery Module!`);
+    fetchOverview(true);
+  };
+
+  const handleCreateDelivery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customerName.trim()) {
+      flash('Enter a customer name.');
+      return;
+    }
+    setSubmittingJob(true);
+    try {
+      let pickupLat: number | null = null;
+      let pickupLng: number | null = null;
+      let dropoffLat: number | null = null;
+      let dropoffLng: number | null = null;
+
+      if (pickupLsd.trim()) {
+        const parsed = parseLsdString(pickupLsd.trim());
+        if (parsed) {
+          const res = lsdToGps(parsed);
+          pickupLat = res.center.lat;
+          pickupLng = res.center.lng;
+        }
+      }
+      if (dropoffLsd.trim()) {
+        const parsed = parseLsdString(dropoffLsd.trim());
+        if (parsed) {
+          const res = lsdToGps(parsed);
+          dropoffLat = res.center.lat;
+          dropoffLng = res.center.lng;
+        }
+      }
+
+      const estKm =
+        pickupLat !== null && pickupLng !== null && dropoffLat !== null && dropoffLng !== null
+          ? Math.round(haversineKm(pickupLat, pickupLng, dropoffLat, dropoffLng) * 1.25 * 100) / 100
+          : 0;
+
+      const resp = await fetch('/api/v1/modules/delivery/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: customerName.trim(),
+          customerContact: customerContact.trim(),
+          pickupAddress: pickupAddress.trim(),
+          pickupLsd: pickupLsd.trim().toUpperCase(),
+          pickupLat,
+          pickupLng,
+          dropoffAddress: dropoffAddress.trim(),
+          dropoffLsd: dropoffLsd.trim().toUpperCase(),
+          dropoffLat,
+          dropoffLng,
+          itemDescription: itemDescription.trim(),
+          notes: notes.trim(),
+          assignedUserId: assignedUserId ? Number(assignedUserId) : user?.id,
+          flatFee: parseFloat(flatFee) || 0,
+          ratePerKm: parseFloat(ratePerKm) || 0,
+          ratePerHour: parseFloat(ratePerHour) || 0,
+          taxRate: parseFloat(taxRate) || 0,
+          trackedKm: estKm,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        flash(data.error || 'Could not create delivery.');
+        return;
+      }
+      setCustomerName('');
+      setCustomerContact('');
+      setPickupAddress('');
+      setPickupLsd('');
+      setDropoffAddress('');
+      setDropoffLsd('');
+      setItemDescription('');
+      setNotes('');
+      flash(`Dispatched & saved ${data.invoiceNumber} live to database!`);
+      fetchOverview(true);
+    } finally {
+      setSubmittingJob(false);
+    }
+  };
+
+  const handleUpdateJob = async (jobId: number, patch: Record<string, unknown>, msg?: string) => {
+    const resp = await fetch(`/api/v1/modules/delivery/jobs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (resp.ok) {
+      if (msg) flash(msg);
+      fetchOverview(true);
+    }
+  };
+
+  const handleDeleteJob = async (jobId: number) => {
+    await fetch(`/api/v1/modules/delivery/jobs/${jobId}`, { method: 'DELETE' });
+    setDeliveries((prev) => prev.filter((d) => d.id !== jobId));
+    flash('Removed delivery job.');
+  };
+
+  const handlePrintInvoice = (job: DeliveryJob) => {
+    const kmLine = job.trackedKm * job.ratePerKm;
+    const hrLine = job.trackedHours * job.ratePerHour;
+    const subtotal = job.flatFee + kmLine + hrLine;
+    const taxAmt = subtotal * (job.taxRate / 100);
+    const win = window.open('', '_blank', 'width=820,height=920');
+    if (!win) return;
+    win.document.write(`<!doctype html>
+<html><head><title>Invoice ${job.invoiceNumber}</title>
+<style>
+  body { font-family: Inter, system-ui, sans-serif; color: #0f172a; padding: 36px; max-width: 760px; margin: 0 auto; }
+  .head { display:flex; justify-content:space-between; border-bottom:2px solid #0f172a; padding-bottom:16px; margin-bottom:24px; }
+  h1 { margin:0; font-size:24px; }
+  .badge { display:inline-block; padding:4px 10px; border-radius:999px; background:#ecfdf5; color:#047857; font-weight:700; font-size:12px; text-transform:uppercase; }
+  table { width:100%; border-collapse:collapse; margin-top:20px; }
+  th, td { padding:10px 8px; border-bottom:1px solid #e2e8f0; text-align:left; font-size:13px; }
+  th { background:#f8fafc; font-size:11px; text-transform:uppercase; color:#475569; }
+  .num { text-align:right; font-family:monospace; }
+  .total-row td { font-size:16px; font-weight:800; border-top:2px solid #0f172a; }
+</style></head><body>
+  <div class="head">
+    <div>
+      <h1>${job.companyName || 'My GeoCenter Dispatch'}</h1>
+      <div style="font-size:12px;color:#64748b;margin-top:4px">Delivery & Field Dispatch Invoice</div>
+    </div>
+    <div style="text-align:right">
+      <div style="font-size:18px;font-weight:800;font-family:monospace">${job.invoiceNumber}</div>
+      <div style="font-size:12px;color:#64748b">${new Date(job.createdAt).toLocaleDateString()}</div>
+      <div style="margin-top:6px"><span class="badge">${job.status}</span></div>
+    </div>
+  </div>
+  <div style="display:flex;justify-content:space-between;gap:24px;font-size:13px">
+    <div>
+      <strong>Bill To:</strong><br/>${job.customerName}<br/>${job.customerContact || ''}
+    </div>
+    <div style="text-align:right">
+      <strong>Driver:</strong> ${job.assignedName || 'Unassigned'}<br/>
+      <strong>Pickup:</strong> ${job.pickupAddress || job.pickupLsd || '—'}<br/>
+      <strong>Dropoff:</strong> ${job.dropoffAddress || job.dropoffLsd || '—'}
+    </div>
+  </div>
+  ${job.itemDescription ? `<p style="margin-top:16px;font-size:13px"><strong>Load / Notes:</strong> ${job.itemDescription} ${job.notes ? `— ${job.notes}` : ''}</p>` : ''}
+  <table>
+    <thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+    <tbody>
+      ${job.flatFee > 0 ? `<tr><td>Base / Flat Dispatch Fee</td><td class="num">1</td><td class="num">$${job.flatFee.toFixed(2)}</td><td class="num">$${job.flatFee.toFixed(2)}</td></tr>` : ''}
+      <tr><td>Distance Tracked (GPS KM)</td><td class="num">${job.trackedKm.toFixed(2)} km</td><td class="num">$${job.ratePerKm.toFixed(2)}/km</td><td class="num">$${kmLine.toFixed(2)}</td></tr>
+      <tr><td>Active Delivery Time (Hours)</td><td class="num">${job.trackedHours.toFixed(2)} hr</td><td class="num">$${job.ratePerHour.toFixed(2)}/hr</td><td class="num">$${hrLine.toFixed(2)}</td></tr>
+      <tr><td colspan="3" class="num"><strong>Subtotal</strong></td><td class="num">$${subtotal.toFixed(2)}</td></tr>
+      <tr><td colspan="3" class="num">Tax (${job.taxRate}%)</td><td class="num">$${taxAmt.toFixed(2)}</td></tr>
+      <tr class="total-row"><td colspan="3" class="num">Total Due</td><td class="num">$${job.invoiceTotal.toFixed(2)}</td></tr>
+    </tbody>
+  </table>
+  <script>window.print();</script>
+</body></html>`);
+    win.document.close();
+  };
+
+  // Monthly pricing calculator
+  const includedSeats = planTier === 'fleet_pro' ? 6 : 2;
+  const baseMonthly = planTier === 'fleet_pro' ? 149 : 49;
+  const extraPerUser = planTier === 'fleet_pro' ? 20 : 25;
+  const extraSeats = Math.max(0, seatCount - includedSeats);
+  const estimatedMonthlyTotal = baseMonthly + extraSeats * extraPerUser;
+
+  const onlineCount = teamMembers.filter((m) => m.isOnline).length;
+  const activeJobsCount = deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status)).length;
+  const totalKm = deliveries.reduce((s, d) => s + d.trackedKm, 0);
+  const totalHours = deliveries.reduce((s, d) => s + d.trackedHours, 0);
+  const totalRevenue = deliveries.reduce((s, d) => s + d.invoiceTotal, 0);
+
+  const filteredDeliveries = deliveries.filter((d) => {
+    if (statusFilter === 'active') return ['pending', 'dispatched', 'en_route'].includes(d.status);
+    if (statusFilter === 'delivered') return d.status === 'delivered';
+    if (statusFilter === 'invoiced') return d.status === 'invoiced';
+    return true;
+  });
+
+  return (
+    <div className="space-y-6">
+      {toast && (
+        <div className="fixed top-4 right-4 z-[900] px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold shadow-xl border border-emerald-400/40">
+          {toast}
+        </div>
+      )}
+
+      {/* Module Header Banner */}
+      <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-[#07334d] to-emerald-950 text-white p-6 shadow-md border border-white/10">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[11px] font-bold uppercase tracking-wider mb-2">
+              <Truck className="w-3.5 h-3.5" />
+              Paid Monthly Module • Company Dispatch &amp; Fleet
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+              Delivery &amp; Live Dispatch Module
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-2xl">
+              Dispatch deliveries directly to online drivers on their phones, track live GPS kilometres &amp; hours, save every job to your company database, and generate instant invoices with Canadian LSD &amp; address support.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!user ? (
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-extrabold shadow-sm"
+              >
+                Sign In to Access Module
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowPricingSetup((v) => !v)}
+                  className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold"
+                >
+                  {subscription ? `Plan: ${subscription.planTier === 'fleet_pro' ? 'Fleet Pro' : 'Starter'} (${subscription.seatLimit} seats)` : 'Module Pricing & Activate'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fetchOverview(false)}
+                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+                  title="Refresh live dispatch board"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Pricing & Company Subscription Configurator (shown when not yet subscribed OR when user clicks Pricing) */}
+      {(!hasAccess || showPricingSetup) && (
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-sm space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Monthly Company Pricing — Delivery &amp; Dispatch Module
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Market-benchmarked below Detrack ($29–$39/driver/mo), Routific ($150/mo) &amp; Onfleet ($619/mo) — and includes Canadian LSD, live map &amp; invoicing.
+              </p>
+            </div>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold shrink-0">
+              <ShieldCheck className="w-4 h-4" />
+              Cancel Anytime • Live Cloud DB
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                setPlanTier('starter');
+                if (seatCount < 2) setSeatCount(2);
+              }}
+              className={`text-left p-4 rounded-2xl border-2 transition ${
+                planTier === 'starter'
+                  ? 'border-sky-600 bg-sky-50/60'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-extrabold text-slate-900">Starter Company Dispatch</span>
+                <span className="text-lg font-black text-sky-700 font-mono">$49/mo</span>
+              </div>
+              <p className="text-xs text-slate-600 mt-1">
+                Includes <strong>2 users</strong> (1 Dispatcher + 1 Driver). Add extra drivers or dispatchers for <strong>$25 / user / month</strong>.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPlanTier('fleet_pro');
+                if (seatCount < 6) setSeatCount(6);
+              }}
+              className={`text-left p-4 rounded-2xl border-2 transition ${
+                planTier === 'fleet_pro'
+                  ? 'border-emerald-600 bg-emerald-50/60'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-extrabold text-slate-900">Fleet Pro Bundle</span>
+                <span className="text-lg font-black text-emerald-700 font-mono">$149/mo</span>
+              </div>
+              <p className="text-xs text-slate-600 mt-1">
+                Includes <strong>6 users</strong> (Dispatchers + Drivers). Extra seats only <strong>$20 / user / month</strong>. Unlimited deliveries &amp; invoices.
+              </p>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end bg-slate-50 p-4 rounded-xl border border-slate-200">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">Company / Fleet Name</label>
+              <input
+                type="text"
+                value={companyNameInput}
+                onChange={(e) => setCompanyNameInput(e.target.value)}
+                placeholder="e.g. Sarg Logistics Ltd."
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                Total Monthly Users ({seatCount} seats)
+              </label>
+              <input
+                type="number"
+                min={includedSeats}
+                max={200}
+                value={seatCount}
+                onChange={(e) => setSeatCount(Math.max(includedSeats, parseInt(e.target.value, 10) || includedSeats))}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono font-bold"
+              />
+            </div>
+            <div className="flex items-center justify-between sm:justify-end gap-3">
+              <div className="text-right">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Monthly Total</div>
+                <div className="text-xl font-black text-slate-900 font-mono">${estimatedMonthlyTotal}/mo</div>
+              </div>
+              {user ? (
+                <button
+                  type="button"
+                  onClick={handleActivateModule}
+                  className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold shadow-sm"
+                >
+                  {subscription ? 'Update Plan' : 'Activate Module'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold"
+                >
+                  Sign In
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Live Delivery Workspace (for subscribed companies, members & admins) */}
+      {user && hasAccess && (
+        <>
+          {/* Live KPI Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <Users className="w-3.5 h-3.5 text-emerald-600" /> Online Drivers
+              </div>
+              <div className="text-2xl font-black text-emerald-600 font-mono mt-1">{onlineCount}</div>
+              <div className="text-[10px] text-slate-400">of {teamMembers.length} team users</div>
+            </div>
+            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <Truck className="w-3.5 h-3.5 text-sky-600" /> Active Dispatches
+              </div>
+              <div className="text-2xl font-black text-sky-700 font-mono mt-1">{activeJobsCount}</div>
+              <div className="text-[10px] text-slate-400">{deliveries.length} total jobs</div>
+            </div>
+            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <Route className="w-3.5 h-3.5 text-indigo-600" /> Live KM Tracked
+              </div>
+              <div className="text-2xl font-black text-indigo-700 font-mono mt-1">{totalKm.toFixed(1)}</div>
+              <div className="text-[10px] text-slate-400">kilometres logged</div>
+            </div>
+            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-amber-600" /> Hours Logged
+              </div>
+              <div className="text-2xl font-black text-amber-700 font-mono mt-1">{totalHours.toFixed(2)}</div>
+              <div className="text-[10px] text-slate-400">billable field hrs</div>
+            </div>
+            <div className="col-span-2 lg:col-span-1 rounded-2xl bg-slate-900 text-white p-3.5 shadow-xs">
+              <div className="text-[10px] font-bold uppercase text-emerald-300 flex items-center gap-1">
+                <DollarSign className="w-3.5 h-3.5" /> Total Invoiced
+              </div>
+              <div className="text-2xl font-black font-mono mt-1">${totalRevenue.toFixed(2)}</div>
+              <div className="text-[10px] text-slate-400">saved live to DB</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+            {/* Left Column: New Delivery / Live Dispatch Form + Company Team Manager */}
+            <div className="xl:col-span-5 space-y-5">
+              <form
+                onSubmit={handleCreateDelivery}
+                className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3.5"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                    <Plus className="w-4 h-4 text-sky-600" />
+                    Add Delivery &amp; Live Dispatch
+                  </h3>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    Saves Live to DB
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Customer / Client *</label>
+                    <input
+                      type="text"
+                      required
+                      value={customerName}
+                      onChange={(e) => setCustomerName(e.target.value)}
+                      placeholder="e.g. Keyera Energy"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Contact / Phone</label>
+                    <input
+                      type="text"
+                      value={customerContact}
+                      onChange={(e) => setCustomerContact(e.target.value)}
+                      placeholder="780-555-0199"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Dispatch Directly to Online User */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Dispatch Directly to Online User / Driver
+                  </label>
+                  <select
+                    value={assignedUserId}
+                    onChange={(e) => setAssignedUserId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Assign to Myself ({user.displayName})</option>
+                    {teamMembers.map((m) => (
+                      <option key={m.userId} value={m.userId}>
+                        {m.isOnline ? '● ONLINE — ' : '○ Offline — '}
+                        {m.displayName} ({m.role})
+                        {m.lsd ? ` · ${m.lsd}` : ''}
+                        {m.speedKmh > 0 ? ` · ${m.speedKmh} km/h` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Pickup Address</label>
+                    <input
+                      type="text"
+                      value={pickupAddress}
+                      onChange={(e) => setPickupAddress(e.target.value)}
+                      placeholder="Edmonton Yard"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Pickup LSD (optional)</label>
+                    <input
+                      type="text"
+                      value={pickupLsd}
+                      onChange={(e) => setPickupLsd(e.target.value)}
+                      placeholder="8-5-53-24-W4"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Dropoff Address</label>
+                    <input
+                      type="text"
+                      value={dropoffAddress}
+                      onChange={(e) => setDropoffAddress(e.target.value)}
+                      placeholder="Lease Site / Plant"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Dropoff LSD (optional)</label>
+                    <input
+                      type="text"
+                      value={dropoffLsd}
+                      onChange={(e) => setDropoffLsd(e.target.value)}
+                      placeholder="11-18-53-23-W4"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">Load / Delivery Description</label>
+                  <input
+                    type="text"
+                    value={itemDescription}
+                    onChange={(e) => setItemDescription(e.target.value)}
+                    placeholder="e.g. 4x Valve Assemblies + Pipe Fittings"
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                  />
+                </div>
+
+                {/* Invoicing Rates */}
+                <div className="grid grid-cols-4 gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">Flat $</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={flatFee}
+                      onChange={(e) => setFlatFee(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">$/km</label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      value={ratePerKm}
+                      onChange={(e) => setRatePerKm(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">$/hr</label>
+                    <input
+                      type="number"
+                      step="1"
+                      value={ratePerHour}
+                      onChange={(e) => setRatePerHour(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">Tax %</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={taxRate}
+                      onChange={(e) => setTaxRate(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submittingJob}
+                  className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-2 transition"
+                >
+                  <Truck className="w-4 h-4" />
+                  {submittingJob ? 'Dispatching...' : 'Save & Live Dispatch Delivery'}
+                </button>
+              </form>
+
+              {/* Company Online Drivers & Add User Panel */}
+              <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                    <UserPlus className="w-4 h-4 text-emerald-600" />
+                    Company Users &amp; Online Drivers ({teamMembers.length})
+                  </h3>
+                </div>
+                <form onSubmit={handleAddMember} className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={memberIdentifier}
+                    onChange={(e) => setMemberIdentifier(e.target.value)}
+                    placeholder="Driver email or UUID..."
+                    className="flex-1 min-w-0 rounded-xl border border-slate-200 px-3 py-1.5 text-xs"
+                  />
+                  <select
+                    value={memberRole}
+                    onChange={(e) => setMemberRole(e.target.value as 'driver' | 'dispatcher')}
+                    className="rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold"
+                  >
+                    <option value="driver">Driver</option>
+                    <option value="dispatcher">Dispatcher</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shrink-0"
+                  >
+                    Add
+                  </button>
+                </form>
+
+                <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                  {teamMembers.map((m) => (
+                    <div
+                      key={m.userId}
+                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5 truncate">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              m.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                            }`}
+                          />
+                          <span className="truncate">{m.displayName}</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold uppercase">
+                            {m.role}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-mono truncate">
+                          {m.isOnline ? 'ONLINE' : 'Offline'}
+                          {m.speedKmh > 0 ? ` • ${m.speedKmh} km/h` : ''}
+                          {m.lsd ? ` • ${m.lsd}` : ''}
+                        </div>
+                      </div>
+                      {m.lat !== null && m.lng !== null && (
+                        <button
+                          type="button"
+                          onClick={() => onLocatePointOnMap(m.lat!, m.lng!, `${m.displayName} (Driver)`, m.lsd)}
+                          className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 font-bold text-[11px] shrink-0"
+                        >
+                          Map
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Right Column: Live Dispatches, KM/Hours Tracking & Invoicing Board */}
+            <div className="xl:col-span-7 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-sky-600" />
+                  Live Delivery Dispatch &amp; Invoicing Board
+                </h3>
+                <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
+                  {(['all', 'active', 'delivered', 'invoiced'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setStatusFilter(f)}
+                      className={`px-2.5 py-1 rounded-lg font-bold capitalize transition ${
+                        statusFilter === f ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {loading ? (
+                <div className="p-8 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-500">
+                  Loading live deliveries...
+                </div>
+              ) : filteredDeliveries.length === 0 ? (
+                <div className="p-10 rounded-2xl bg-white border border-dashed border-slate-300 text-center text-sm text-slate-500">
+                  No deliveries yet. Create and live-dispatch your first delivery on the left!
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredDeliveries.map((job) => {
+                    const isTrackingThis = trackingJobId === job.id;
+                    const statusBadge =
+                      job.status === 'invoiced'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : job.status === 'delivered'
+                          ? 'bg-teal-100 text-teal-800'
+                          : job.status === 'en_route'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-sky-100 text-sky-800';
+
+                    return (
+                      <div
+                        key={job.id}
+                        className={`rounded-2xl bg-white border p-4 shadow-xs space-y-3 ${
+                          isTrackingThis ? 'border-emerald-500 ring-2 ring-emerald-200' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono text-xs font-extrabold text-sky-700">
+                                {job.invoiceNumber}
+                              </span>
+                              <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${statusBadge}`}>
+                                {job.status.replace('_', ' ')}
+                              </span>
+                              {isTrackingThis && (
+                                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600 text-white animate-pulse">
+                                  GPS KM &amp; HRS LIVE
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-sm font-extrabold text-slate-900 mt-0.5">
+                              {job.customerName}
+                              {job.customerContact && (
+                                <span className="text-xs font-normal text-slate-500 ml-2">
+                                  {job.customerContact}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right">
+                            <div className="text-lg font-black font-mono text-slate-900">
+                              ${job.invoiceTotal.toFixed(2)}
+                            </div>
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              {job.trackedKm.toFixed(2)} km • {job.trackedHours.toFixed(2)} hrs
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Route & Driver Details */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-100">
+                          <div>
+                            <span className="text-[10px] font-bold uppercase text-slate-400 block">Pickup</span>
+                            <span className="font-semibold text-slate-800">
+                              {job.pickupAddress || job.pickupLsd || '—'}
+                            </span>
+                            {job.pickupLsd && job.pickupAddress && (
+                              <span className="ml-1.5 font-mono text-[10px] text-sky-700">{job.pickupLsd}</span>
+                            )}
+                          </div>
+                          <div>
+                            <span className="text-[10px] font-bold uppercase text-slate-400 block">Dropoff</span>
+                            <span className="font-semibold text-slate-800">
+                              {job.dropoffAddress || job.dropoffLsd || '—'}
+                            </span>
+                            {job.dropoffLsd && job.dropoffAddress && (
+                              <span className="ml-1.5 font-mono text-[10px] text-sky-700">{job.dropoffLsd}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {job.itemDescription && (
+                          <div className="text-xs text-slate-600">
+                            <strong>Load:</strong> {job.itemDescription}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                job.assignedIsLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-300'
+                              }`}
+                            />
+                            <span>
+                              Driver: <strong className="text-slate-800">{job.assignedName || 'Unassigned'}</strong>
+                              {job.assignedSpeedKmh > 0 && ` (${job.assignedSpeedKmh} km/h)`}
+                              {job.assignedLsd && ` • ${job.assignedLsd}`}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px]">
+                            ${job.ratePerKm.toFixed(2)}/km • ${job.ratePerHour.toFixed(2)}/hr • {job.taxRate}% tax
+                          </span>
+                        </div>
+
+                        {/* Live Action Buttons */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                          {job.status !== 'delivered' && job.status !== 'invoiced' && (
+                            <>
+                              {!isTrackingThis ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTrackingJobId(job.id);
+                                    handleUpdateJob(job.id, { status: 'en_route' }, `Started live GPS KM & hours tracking for ${job.invoiceNumber}!`);
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1"
+                                >
+                                  <Play className="w-3.5 h-3.5" />
+                                  Start Live Tracking
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setTrackingJobId(null)}
+                                  className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold"
+                                >
+                                  Pause GPS
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isTrackingThis) setTrackingJobId(null);
+                                  handleUpdateJob(
+                                    job.id,
+                                    {
+                                      status: 'delivered',
+                                      ...(isTrackingThis ? { trackedKm: accumKmRef.current } : {}),
+                                    },
+                                    `Marked ${job.invoiceNumber} Delivered & locked invoice total!`
+                                  );
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Mark Delivered
+                              </button>
+                            </>
+                          )}
+
+                          {job.status === 'delivered' && (
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateJob(job.id, { status: 'invoiced' }, `Marked ${job.invoiceNumber} Invoiced!`)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                            >
+                              Mark Invoiced
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handlePrintInvoice(job)}
+                            className="px-3 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            Invoice
+                          </button>
+
+                          {job.dropoffLat !== null && job.dropoffLng !== null && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onLocatePointOnMap(
+                                  job.dropoffLat!,
+                                  job.dropoffLng!,
+                                  `${job.customerName} Dropoff`,
+                                  job.dropoffLsd
+                                )
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-slate-700 text-xs font-semibold flex items-center gap-1"
+                            >
+                              <MapPin className="w-3.5 h-3.5 text-sky-600" />
+                              Map
+                            </button>
+                          )}
+
+                          {job.assignedLat !== null && job.assignedLng !== null && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onLocatePointOnMap(
+                                  job.assignedLat!,
+                                  job.assignedLng!,
+                                  `${job.assignedName} (Live Driver)`,
+                                  job.assignedLsd
+                                )
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 hover:border-emerald-400 text-emerald-700 text-xs font-semibold flex items-center gap-1"
+                            >
+                              <Navigation className="w-3.5 h-3.5" />
+                              Driver
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteJob(job.id)}
+                            className="ml-auto p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            title="Delete delivery"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

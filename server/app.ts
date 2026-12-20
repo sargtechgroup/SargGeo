@@ -4537,5 +4537,528 @@ export function createApiApp() {
     }
   });
 
+  // ==================== MODULES: DELIVERY & LIVE DISPATCH (PAID MONTHLY) ====================
+  let deliveryTablesReady = false;
+  async function ensureDeliveryModuleTables() {
+    if (deliveryTablesReady) return;
+    const pool = getPool();
+    if (!pool) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS company_module_subscriptions (
+        id                  BIGSERIAL PRIMARY KEY,
+        owner_user_id       BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        company_name        TEXT NOT NULL DEFAULT '',
+        module_id           TEXT NOT NULL DEFAULT 'delivery',
+        plan_tier           TEXT NOT NULL DEFAULT 'starter',
+        base_price_monthly  NUMERIC(10, 2) NOT NULL DEFAULT 49.00,
+        per_user_price      NUMERIC(10, 2) NOT NULL DEFAULT 25.00,
+        seat_limit          INTEGER NOT NULL DEFAULT 2,
+        status              TEXT NOT NULL DEFAULT 'active',
+        created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user_id, module_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS company_module_members (
+        id                  BIGSERIAL PRIMARY KEY,
+        subscription_id     BIGINT NOT NULL REFERENCES company_module_subscriptions(id) ON DELETE CASCADE,
+        user_id             BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role                TEXT NOT NULL DEFAULT 'driver',
+        added_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (subscription_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS deliveries (
+        id                  BIGSERIAL PRIMARY KEY,
+        subscription_id     BIGINT REFERENCES company_module_subscriptions(id) ON DELETE CASCADE,
+        company_name        TEXT NOT NULL DEFAULT '',
+        invoice_number      TEXT NOT NULL,
+        created_by_user_id  BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        assigned_user_id    BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        customer_name       TEXT NOT NULL,
+        customer_contact    TEXT NOT NULL DEFAULT '',
+        pickup_address      TEXT NOT NULL DEFAULT '',
+        pickup_lsd          TEXT NOT NULL DEFAULT '',
+        pickup_lat          DOUBLE PRECISION,
+        pickup_lng          DOUBLE PRECISION,
+        dropoff_address     TEXT NOT NULL DEFAULT '',
+        dropoff_lsd         TEXT NOT NULL DEFAULT '',
+        dropoff_lat         DOUBLE PRECISION,
+        dropoff_lng         DOUBLE PRECISION,
+        item_description    TEXT NOT NULL DEFAULT '',
+        notes               TEXT NOT NULL DEFAULT '',
+        status              TEXT NOT NULL DEFAULT 'dispatched',
+        rate_per_km         NUMERIC(10, 2) NOT NULL DEFAULT 2.25,
+        rate_per_hour       NUMERIC(10, 2) NOT NULL DEFAULT 95.00,
+        flat_fee            NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+        tax_rate            NUMERIC(5, 2) NOT NULL DEFAULT 5.00,
+        tracked_km          NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+        tracked_hours       NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+        invoice_total       NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+        started_at          TIMESTAMPTZ,
+        completed_at        TIMESTAMPTZ,
+        created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_deliveries_sub ON deliveries(subscription_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_assigned ON deliveries(assigned_user_id, status);
+    `);
+    deliveryTablesReady = true;
+  }
+
+  function computeInvoiceTotal(
+    flatFee: number,
+    trackedKm: number,
+    ratePerKm: number,
+    trackedHours: number,
+    ratePerHour: number,
+    taxRate: number
+  ): number {
+    const subtotal =
+      (Number.isFinite(flatFee) ? flatFee : 0) +
+      (Number.isFinite(trackedKm) ? trackedKm : 0) * (Number.isFinite(ratePerKm) ? ratePerKm : 0) +
+      (Number.isFinite(trackedHours) ? trackedHours : 0) * (Number.isFinite(ratePerHour) ? ratePerHour : 0);
+    const total = subtotal * (1 + (Number.isFinite(taxRate) ? taxRate : 0) / 100);
+    return Math.round(total * 100) / 100;
+  }
+
+  async function findUserDeliverySubscription(pool: NonNullable<ReturnType<typeof getPool>>, userId: number, org: string) {
+    // 1. Owned subscription or member subscription
+    const direct = await pool.query(
+      `SELECT s.*
+       FROM company_module_subscriptions s
+       LEFT JOIN company_module_members m ON m.subscription_id = s.id AND m.user_id = $1
+       WHERE s.module_id = 'delivery' AND s.status IN ('active', 'trial')
+         AND (s.owner_user_id = $1 OR m.user_id = $1 OR ($2 <> '' AND LOWER(TRIM(s.company_name)) = LOWER($2)))
+       ORDER BY (s.owner_user_id = $1) DESC, s.created_at DESC
+       LIMIT 1`,
+      [userId, org.trim()]
+    );
+    return direct.rows[0] || null;
+  }
+
+  app.get('/api/v1/modules/delivery/overview', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      await ensureLastSeenColumn(pool);
+      await ensureConnectTables();
+
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const myOrg = String(meRow.rows[0]?.organization || '').trim();
+      const sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+
+      // Fetch online/team users eligible for live dispatch (module members + connected accounts + same company)
+      const teamRes = await pool.query(
+        `SELECT DISTINCT
+            u.id AS user_id,
+            u.uuid,
+            u.display_name,
+            u.email,
+            u.organization,
+            u.last_seen_at,
+            COALESCE(m.role, CASE WHEN u.id = $1 THEN 'owner' ELSE 'driver' END) AS module_role,
+            t.is_live,
+            t.lat,
+            t.lng,
+            COALESCE(t.speed_kmh, 0) AS speed_kmh,
+            COALESCE(t.lsd, '') AS lsd,
+            COALESCE(t.compass, '') AS compass,
+            COALESCE(t.updated_at, u.last_seen_at, u.updated_at) AS updated_at
+         FROM users u
+         LEFT JOIN company_module_members m ON m.user_id = u.id AND ($2::bigint IS NOT NULL AND m.subscription_id = $2::bigint)
+         LEFT JOIN live_field_tracks t ON t.user_id = u.id
+         WHERE u.is_active = TRUE
+           AND (
+             u.id = $1
+             OR m.user_id IS NOT NULL
+             OR ($3 <> '' AND LOWER(TRIM(COALESCE(u.organization, ''))) = LOWER($3))
+             OR EXISTS (
+               SELECT 1 FROM account_connections c
+               WHERE c.status = 'accepted'
+                 AND ((c.requester_id = $1 AND c.recipient_id = u.id) OR (c.recipient_id = $1 AND c.requester_id = u.id))
+             )
+           )
+         ORDER BY COALESCE(t.is_live, FALSE) DESC, (u.id = $1) DESC, u.display_name ASC`,
+        [user.id, sub ? Number(sub.id) : null, myOrg]
+      );
+
+      const nowMs = Date.now();
+      const teamMembers = teamRes.rows.map((r) => {
+        const recentMs = Math.max(
+          r.updated_at ? new Date(r.updated_at).getTime() : 0,
+          r.last_seen_at ? new Date(r.last_seen_at).getTime() : 0
+        );
+        const isOnline = Boolean(r.is_live) || (recentMs > 0 && nowMs - recentMs < 10 * 60 * 1000);
+        return {
+          userId: Number(r.user_id),
+          uuid: String(r.uuid || ''),
+          displayName: String(r.display_name || r.email || 'Driver'),
+          email: String(r.email || ''),
+          organization: String(r.organization || ''),
+          role: String(r.module_role || 'driver'),
+          isSelf: Number(r.user_id) === user.id,
+          isLive: Boolean(r.is_live),
+          isOnline,
+          lat: r.lat !== null ? Number(r.lat) : null,
+          lng: r.lng !== null ? Number(r.lng) : null,
+          speedKmh: Number(r.speed_kmh || 0),
+          lsd: String(r.lsd || ''),
+          compass: String(r.compass || ''),
+        };
+      });
+
+      // Fetch deliveries belonging to this subscription, created by user, or assigned to user
+      const jobsRes = await pool.query(
+        `SELECT d.*,
+                cu.display_name AS created_by_name,
+                au.display_name AS assigned_name,
+                au.email AS assigned_email,
+                lt.is_live AS assigned_is_live,
+                lt.lat AS assigned_lat,
+                lt.lng AS assigned_lng,
+                COALESCE(lt.speed_kmh, 0) AS assigned_speed_kmh,
+                COALESCE(lt.lsd, '') AS assigned_lsd
+         FROM deliveries d
+         LEFT JOIN users cu ON cu.id = d.created_by_user_id
+         LEFT JOIN users au ON au.id = d.assigned_user_id
+         LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
+         WHERE ($2::bigint IS NOT NULL AND d.subscription_id = $2::bigint)
+            OR d.created_by_user_id = $1
+            OR d.assigned_user_id = $1
+         ORDER BY d.created_at DESC
+         LIMIT 200`,
+        [user.id, sub ? Number(sub.id) : null]
+      );
+
+      const deliveries = jobsRes.rows.map((d) => ({
+        id: Number(d.id),
+        subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
+        companyName: String(d.company_name || ''),
+        invoiceNumber: String(d.invoice_number || ''),
+        createdByUserId: Number(d.created_by_user_id),
+        createdByName: String(d.created_by_name || ''),
+        assignedUserId: d.assigned_user_id ? Number(d.assigned_user_id) : null,
+        assignedName: String(d.assigned_name || ''),
+        assignedEmail: String(d.assigned_email || ''),
+        assignedIsLive: Boolean(d.assigned_is_live),
+        assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
+        assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
+        assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
+        assignedLsd: String(d.assigned_lsd || ''),
+        customerName: String(d.customer_name || ''),
+        customerContact: String(d.customer_contact || ''),
+        pickupAddress: String(d.pickup_address || ''),
+        pickupLsd: String(d.pickup_lsd || ''),
+        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+        dropoffAddress: String(d.dropoff_address || ''),
+        dropoffLsd: String(d.dropoff_lsd || ''),
+        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+        itemDescription: String(d.item_description || ''),
+        notes: String(d.notes || ''),
+        status: String(d.status || 'dispatched'),
+        ratePerKm: Number(d.rate_per_km || 0),
+        ratePerHour: Number(d.rate_per_hour || 0),
+        flatFee: Number(d.flat_fee || 0),
+        taxRate: Number(d.tax_rate || 0),
+        trackedKm: Number(d.tracked_km || 0),
+        trackedHours: Number(d.tracked_hours || 0),
+        invoiceTotal: Number(d.invoice_total || 0),
+        startedAt: d.started_at,
+        completedAt: d.completed_at,
+        createdAt: d.created_at,
+        updatedAt: d.updated_at,
+      }));
+
+      res.json({
+        hasAccess: Boolean(sub || user.isAdmin),
+        subscription: sub
+          ? {
+              id: Number(sub.id),
+              ownerUserId: Number(sub.owner_user_id),
+              companyName: String(sub.company_name || myOrg || user.displayName),
+              planTier: String(sub.plan_tier || 'starter'),
+              basePriceMonthly: Number(sub.base_price_monthly || 49),
+              perUserPrice: Number(sub.per_user_price || 25),
+              seatLimit: Number(sub.seat_limit || 2),
+              status: String(sub.status || 'active'),
+            }
+          : null,
+        teamMembers,
+        deliveries,
+      });
+    } catch (err) {
+      console.error('[modules/delivery/overview] error:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load Delivery Module.' });
+    }
+  });
+
+  app.post('/api/v1/modules/delivery/subscribe', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const b = req.body || {};
+      const planTier = b.planTier === 'fleet_pro' ? 'fleet_pro' : 'starter';
+      const basePrice = planTier === 'fleet_pro' ? 149 : 49;
+      const perUserPrice = planTier === 'fleet_pro' ? 20 : 25;
+      const includedSeats = planTier === 'fleet_pro' ? 6 : 2;
+      const seatLimit = Math.max(includedSeats, Math.min(200, Math.round(Number(b.seatLimit) || includedSeats)));
+      const companyName = String(b.companyName || user.organization || `${user.displayName} Dispatch`).trim().slice(0, 120);
+
+      const upsert = await pool.query(
+        `INSERT INTO company_module_subscriptions
+          (owner_user_id, company_name, module_id, plan_tier, base_price_monthly, per_user_price, seat_limit, status, updated_at)
+         VALUES ($1, $2, 'delivery', $3, $4, $5, $6, 'active', NOW())
+         ON CONFLICT (owner_user_id, module_id)
+         DO UPDATE SET
+           company_name = EXCLUDED.company_name,
+           plan_tier = EXCLUDED.plan_tier,
+           base_price_monthly = EXCLUDED.base_price_monthly,
+           per_user_price = EXCLUDED.per_user_price,
+           seat_limit = EXCLUDED.seat_limit,
+           status = 'active',
+           updated_at = NOW()
+         RETURNING *`,
+        [user.id, companyName, planTier, basePrice, perUserPrice, seatLimit]
+      );
+      const sub = upsert.rows[0];
+
+      // Ensure owner is also in members table as dispatcher
+      await pool.query(
+        `INSERT INTO company_module_members (subscription_id, user_id, role)
+         VALUES ($1, $2, 'dispatcher')
+         ON CONFLICT (subscription_id, user_id) DO NOTHING`,
+        [sub.id, user.id]
+      );
+
+      res.json({ ok: true, subscription: sub });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to activate Delivery Module.' });
+    }
+  });
+
+  app.post('/api/v1/modules/delivery/members', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const identifier = String(req.body?.identifier || '').trim();
+      const role = req.body?.role === 'dispatcher' ? 'dispatcher' : 'driver';
+      if (!identifier) {
+        res.status(400).json({ error: 'Enter user email or Account UUID.' });
+        return;
+      }
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const sub = await findUserDeliverySubscription(pool, user.id, String(meRow.rows[0]?.organization || ''));
+      if (!sub) {
+        res.status(403).json({ error: 'Activate the Delivery Module for your company first.' });
+        return;
+      }
+
+      const targetRes = await pool.query(
+        `SELECT id, display_name, email FROM users WHERE LOWER(email) = LOWER($1) OR uuid = $1 LIMIT 1`,
+        [identifier]
+      );
+      if (targetRes.rows.length === 0) {
+        res.status(404).json({ error: 'No My GeoCenter account found with that email or UUID.' });
+        return;
+      }
+      const target = targetRes.rows[0];
+      await pool.query(
+        `INSERT INTO company_module_members (subscription_id, user_id, role)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (subscription_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+        [sub.id, target.id, role]
+      );
+      res.json({ ok: true, member: { userId: Number(target.id), displayName: target.display_name, email: target.email, role } });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add member.' });
+    }
+  });
+
+  app.post('/api/v1/modules/delivery/jobs', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const myOrg = String(meRow.rows[0]?.organization || '').trim();
+      const sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+      if (!sub && !user.isAdmin) {
+        res.status(403).json({ error: 'Activate the Delivery Module to create & dispatch deliveries.' });
+        return;
+      }
+
+      const b = req.body || {};
+      const customerName = String(b.customerName || '').trim();
+      if (!customerName) {
+        res.status(400).json({ error: 'Customer name is required.' });
+        return;
+      }
+      const assignedUserId = b.assignedUserId ? Number(b.assignedUserId) : user.id;
+      const ratePerKm = Number.isFinite(Number(b.ratePerKm)) ? Number(b.ratePerKm) : 2.25;
+      const ratePerHour = Number.isFinite(Number(b.ratePerHour)) ? Number(b.ratePerHour) : 95;
+      const flatFee = Number.isFinite(Number(b.flatFee)) ? Number(b.flatFee) : 0;
+      const taxRate = Number.isFinite(Number(b.taxRate)) ? Number(b.taxRate) : 5;
+      const trackedKm = Number.isFinite(Number(b.trackedKm)) ? Number(b.trackedKm) : 0;
+      const trackedHours = Number.isFinite(Number(b.trackedHours)) ? Number(b.trackedHours) : 0;
+      const invoiceTotal = computeInvoiceTotal(flatFee, trackedKm, ratePerKm, trackedHours, ratePerHour, taxRate);
+
+      const year = new Date().getFullYear();
+      const seq = String(Date.now()).slice(-5);
+      const invoiceNumber = `INV-${year}-${seq}`;
+
+      const ins = await pool.query(
+        `INSERT INTO deliveries (
+          subscription_id, company_name, invoice_number, created_by_user_id, assigned_user_id,
+          customer_name, customer_contact, pickup_address, pickup_lsd, pickup_lat, pickup_lng,
+          dropoff_address, dropoff_lsd, dropoff_lat, dropoff_lng,
+          item_description, notes, status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
+          tracked_km, tracked_hours, invoice_total
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9, $10, $11,
+          $12, $13, $14, $15,
+          $16, $17, $18, $19, $20, $21, $22,
+          $23, $24, $25
+        ) RETURNING id, invoice_number, created_at`,
+        [
+          sub ? Number(sub.id) : null,
+          String(sub?.company_name || myOrg || user.displayName),
+          invoiceNumber,
+          user.id,
+          assignedUserId,
+          customerName.slice(0, 140),
+          String(b.customerContact || '').slice(0, 120),
+          String(b.pickupAddress || '').slice(0, 220),
+          String(b.pickupLsd || '').slice(0, 40),
+          Number.isFinite(Number(b.pickupLat)) ? Number(b.pickupLat) : null,
+          Number.isFinite(Number(b.pickupLng)) ? Number(b.pickupLng) : null,
+          String(b.dropoffAddress || '').slice(0, 220),
+          String(b.dropoffLsd || '').slice(0, 40),
+          Number.isFinite(Number(b.dropoffLat)) ? Number(b.dropoffLat) : null,
+          Number.isFinite(Number(b.dropoffLng)) ? Number(b.dropoffLng) : null,
+          String(b.itemDescription || '').slice(0, 300),
+          String(b.notes || '').slice(0, 500),
+          assignedUserId ? 'dispatched' : 'pending',
+          ratePerKm,
+          ratePerHour,
+          flatFee,
+          taxRate,
+          trackedKm,
+          trackedHours,
+          invoiceTotal,
+        ]
+      );
+
+      res.json({ ok: true, id: Number(ins.rows[0].id), invoiceNumber: ins.rows[0].invoice_number });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create delivery.' });
+    }
+  });
+
+  app.patch('/api/v1/modules/delivery/jobs/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const jobId = Number(req.params.id);
+      const existingRes = await pool.query(`SELECT * FROM deliveries WHERE id = $1`, [jobId]);
+      if (existingRes.rows.length === 0) {
+        res.status(404).json({ error: 'Delivery job not found.' });
+        return;
+      }
+      const cur = existingRes.rows[0];
+      const b = req.body || {};
+
+      const status = String(b.status || cur.status);
+      const assignedUserId = b.assignedUserId !== undefined ? (b.assignedUserId ? Number(b.assignedUserId) : null) : cur.assigned_user_id;
+      const ratePerKm = b.ratePerKm !== undefined ? Number(b.ratePerKm) : Number(cur.rate_per_km);
+      const ratePerHour = b.ratePerHour !== undefined ? Number(b.ratePerHour) : Number(cur.rate_per_hour);
+      const flatFee = b.flatFee !== undefined ? Number(b.flatFee) : Number(cur.flat_fee);
+      const taxRate = b.taxRate !== undefined ? Number(b.taxRate) : Number(cur.tax_rate);
+      const trackedKm = b.trackedKm !== undefined ? Math.max(0, Number(b.trackedKm)) : Number(cur.tracked_km);
+
+      let startedAt = cur.started_at;
+      let completedAt = cur.completed_at;
+      let trackedHours = b.trackedHours !== undefined ? Math.max(0, Number(b.trackedHours)) : Number(cur.tracked_hours);
+
+      if (status === 'en_route' && !startedAt) {
+        startedAt = new Date().toISOString();
+      }
+      if ((status === 'delivered' || status === 'invoiced') && !completedAt) {
+        completedAt = new Date().toISOString();
+        if (startedAt && b.trackedHours === undefined) {
+          const hrs = Math.max(0.05, (Date.now() - new Date(startedAt).getTime()) / 3600000);
+          trackedHours = Math.round(hrs * 100) / 100;
+        }
+      }
+
+      const invoiceTotal = computeInvoiceTotal(flatFee, trackedKm, ratePerKm, trackedHours, ratePerHour, taxRate);
+
+      await pool.query(
+        `UPDATE deliveries
+         SET status = $2,
+             assigned_user_id = $3,
+             tracked_km = $4,
+             tracked_hours = $5,
+             rate_per_km = $6,
+             rate_per_hour = $7,
+             flat_fee = $8,
+             tax_rate = $9,
+             invoice_total = $10,
+             started_at = $11,
+             completed_at = $12,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [jobId, status, assignedUserId, trackedKm, trackedHours, ratePerKm, ratePerHour, flatFee, taxRate, invoiceTotal, startedAt, completedAt]
+      );
+
+      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update delivery.' });
+    }
+  });
+
+  app.delete('/api/v1/modules/delivery/jobs/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      await pool.query(`DELETE FROM deliveries WHERE id = $1`, [Number(req.params.id)]);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete delivery.' });
+    }
+  });
+
   return app;
 }

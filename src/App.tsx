@@ -36,6 +36,7 @@ import {
   PanelLeftOpen,
   Check,
   MessageSquare,
+  Truck,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
@@ -52,6 +53,7 @@ import { ProjectWorkbench } from './components/ProjectWorkbench.tsx';
 import { LsdConverter } from './components/LsdConverter.tsx';
 import { CoordinateKingTools } from './components/CoordinateKingTools.tsx';
 import { ConnectHub } from './components/ConnectHub.tsx';
+import { DeliveryModule } from './components/DeliveryModule.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
@@ -60,7 +62,7 @@ import { GeoDudeChat } from './components/GeoDudeChat.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'admin';
 
 const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeftRight }[] = [
   { id: 'converter', label: 'Converter', desc: '126 GIS, CAD & Raster formats', icon: ArrowLeftRight },
@@ -68,6 +70,7 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'lsd', label: 'LSD', desc: 'Canadian ATS/DLS ↔ GPS', icon: Grid2x2 },
   { id: 'survey', label: 'Survey', desc: 'WGS-84 Geodesy & UTM tools', icon: Calculator },
   { id: 'connect', label: 'Connect', desc: 'Sync & share across devices', icon: Users },
+  { id: 'delivery', label: 'Delivery Module', desc: 'Live dispatch, km/hrs & invoicing', icon: Truck },
   { id: 'workbench', label: 'Workbench', desc: 'Saved projects & folders', icon: FolderKanban },
   { id: 'photos', label: 'Photos', desc: 'EXIF GPS photos to map', icon: Camera },
   { id: 'formats', label: 'Formats', desc: 'Supported file directory', icon: FileStack },
@@ -81,11 +84,12 @@ interface MenuGroup {
   items: TabId[];
 }
 
-const CUSTOM_MENU_STORAGE_KEY = 'my_geocenter_custom_menu_v1';
+const CUSTOM_MENU_STORAGE_KEY = 'my_geocenter_custom_menu_v2';
 
 const DEFAULT_MENU_GROUPS: MenuGroup[] = [
   { id: 'grp-gis', title: 'GIS & Conversion', items: ['converter', 'formats', 'crs'] },
   { id: 'grp-field', title: 'Field & Mapping', items: ['map', 'workbench', 'photos'] },
+  { id: 'grp-modules', title: 'Modules', items: ['delivery'] },
   { id: 'grp-survey', title: 'Survey & Land', items: ['lsd', 'survey'] },
   { id: 'grp-team', title: 'Team & Developer', items: ['connect', 'api'] },
 ];
@@ -1343,6 +1347,23 @@ export default function App() {
             onSendToMap={(ds) => {
               setDatasets((prev) => [...prev, ds]);
               setMapFocusId(ds.id);
+              setActiveTab('map');
+            }}
+          />
+        )}
+        {activeTab === 'delivery' && (
+          <DeliveryModule
+            user={authUser}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onLocatePointOnMap={(lat, lng, label, lsd) => {
+              setPendingElevationFocus({
+                lat,
+                lng,
+                elevationM: 0,
+                distanceKm: 0,
+                label,
+                lsd,
+              });
               setActiveTab('map');
             }}
           />
