@@ -1552,21 +1552,56 @@ export function MapViewer({
       fillColor: '#ea580c',
       fillOpacity: 1,
     }).addTo(map);
+
+    const nav = buildNavLinks(pt.lat, pt.lng);
     const lsdRow = pt.lsd
       ? `<div style="font-family:monospace;color:#0f766e;font-weight:600">LSD: ${pt.lsd}</div>`
       : '';
-    L.popup({ offset: [0, -6] })
+    const distRow =
+      pt.distanceKm > 0
+        ? `<div style="font-family:monospace">Distance: ${pt.distanceKm.toFixed(2)} km</div>`
+        : '';
+
+    const renderHtml = (elevM: number | null) => {
+      const elevRow =
+        elevM !== null
+          ? `<div style="font-family:monospace">Elevation: <b>${elevM.toFixed(1)} m</b> (${Math.round(elevM * 3.28084).toLocaleString()} ft)</div>`
+          : `<div style="font-family:monospace;color:#64748b">Elevation: Loading...</div>`;
+      return `<div style="font-size:12px;line-height:1.45;min-width:190px">
+        <div style="font-weight:700;color:#ea580c">${pt.label}</div>
+        ${elevRow}
+        ${distRow}
+        ${lsdRow}
+        <div style="font-family:monospace;font-size:11px;color:#475569">${pt.lat.toFixed(5)}, ${pt.lng.toFixed(5)}</div>
+        <div style="margin-top:5px;padding-top:5px;border-top:1px solid #e2e8f0;display:flex;gap:6px;font-size:11px;font-weight:700">
+          <a href="${nav.google}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Drive ↗</a>
+          <span style="color:#cbd5e1">·</span>
+          <a href="${nav.apple}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Apple ↗</a>
+          <span style="color:#cbd5e1">·</span>
+          <a href="${nav.waze}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none">Waze ↗</a>
+        </div>
+      </div>`;
+    };
+
+    const hasRealElev = pt.elevationM !== 0;
+    const popup = L.popup({ offset: [0, -6] })
       .setLatLng([pt.lat, pt.lng])
-      .setContent(
-        `<div style="font-size:12px;line-height:1.45">
-          <div style="font-weight:700;color:#ea580c">${pt.label}</div>
-          <div style="font-family:monospace">Elevation: <b>${pt.elevationM} m</b> (${Math.round(pt.elevationM * 3.281)} ft)</div>
-          <div style="font-family:monospace">Distance: ${pt.distanceKm.toFixed(2)} km</div>
-          ${lsdRow}
-          <div style="font-family:monospace;font-size:11px;color:#475569">${pt.lat.toFixed(5)}, ${pt.lng.toFixed(5)}</div>
-        </div>`
-      )
+      .setContent(renderHtml(hasRealElev ? pt.elevationM : null))
       .openOn(map);
+
+    if (!hasRealElev) {
+      fetch(
+        `https://api.open-meteo.com/v1/elevation?latitude=${pt.lat.toFixed(5)}&longitude=${pt.lng.toFixed(5)}`
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { elevation?: number[] } | null) => {
+          const val = data?.elevation?.[0];
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            popup.setContent(renderHtml(val));
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   // Focus elevation point triggered from Project Workbench
