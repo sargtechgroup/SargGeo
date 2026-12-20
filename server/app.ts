@@ -4602,6 +4602,11 @@ export function createApiApp() {
       );
       CREATE INDEX IF NOT EXISTS idx_deliveries_sub ON deliveries(subscription_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_deliveries_assigned ON deliveries(assigned_user_id, status);
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS po_number TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'standard';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_company TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_email TEXT NOT NULL DEFAULT '';
+      ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
     `);
     deliveryTablesReady = true;
   }
@@ -4763,6 +4768,10 @@ export function createApiApp() {
         dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
         itemDescription: String(d.item_description || ''),
         notes: String(d.notes || ''),
+        poNumber: String(d.po_number || ''),
+        priority: String(d.priority || 'standard'),
+        requestedByCompany: String(d.requested_by_company || ''),
+        requestedByEmail: String(d.requested_by_email || ''),
         status: String(d.status || 'dispatched'),
         ratePerKm: Number(d.rate_per_km || 0),
         ratePerHour: Number(d.rate_per_hour || 0),
@@ -4933,14 +4942,16 @@ export function createApiApp() {
           subscription_id, company_name, invoice_number, created_by_user_id, assigned_user_id,
           customer_name, customer_contact, pickup_address, pickup_lsd, pickup_lat, pickup_lng,
           dropoff_address, dropoff_lsd, dropoff_lat, dropoff_lng,
-          item_description, notes, status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
+          item_description, notes, po_number, priority, requested_by_company, requested_by_email,
+          status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
           tracked_km, tracked_hours, invoice_total
         ) VALUES (
           $1, $2, $3, $4, $5,
           $6, $7, $8, $9, $10, $11,
           $12, $13, $14, $15,
-          $16, $17, $18, $19, $20, $21, $22,
-          $23, $24, $25
+          $16, $17, $18, $19, $20, $21,
+          $22, $23, $24, $25, $26,
+          $27, $28, $29
         ) RETURNING id, invoice_number, created_at`,
         [
           sub ? Number(sub.id) : null,
@@ -4960,6 +4971,10 @@ export function createApiApp() {
           Number.isFinite(Number(b.dropoffLng)) ? Number(b.dropoffLng) : null,
           String(b.itemDescription || '').slice(0, 300),
           String(b.notes || '').slice(0, 500),
+          String(b.poNumber || '').slice(0, 64),
+          String(b.priority || 'standard').slice(0, 24),
+          String(b.requestedByCompany || myOrg || customerName).slice(0, 140),
+          String(b.requestedByEmail || user.email || '').slice(0, 140),
           assignedUserId ? 'dispatched' : 'pending',
           ratePerKm,
           ratePerHour,
@@ -5057,6 +5072,211 @@ export function createApiApp() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete delivery.' });
+    }
+  });
+
+  // Company Client Portal — lets requesting companies submit new delivery requests & view all past deliveries + costs
+  app.get('/api/v1/modules/delivery/portal', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization, email, display_name FROM users WHERE id = $1`, [user.id]);
+      const myOrg = String(meRow.rows[0]?.organization || '').trim();
+      const myEmail = String(meRow.rows[0]?.email || '').trim();
+      const companyFilter = String(req.query.company || myOrg || '').trim();
+
+      // List available dispatch companies so client can pick who to request from
+      const subsRes = await pool.query(
+        `SELECT id, owner_user_id, company_name, plan_tier, status
+         FROM company_module_subscriptions
+         WHERE module_id = 'delivery' AND status IN ('active', 'trial')
+         ORDER BY company_name ASC
+         LIMIT 50`
+      );
+
+      // Fetch all deliveries requested by this user, this user's email, or matching their company name
+      const jobsRes = await pool.query(
+        `SELECT d.*,
+                au.display_name AS assigned_name,
+                lt.is_live AS assigned_is_live,
+                lt.lat AS assigned_lat,
+                lt.lng AS assigned_lng,
+                COALESCE(lt.speed_kmh, 0) AS assigned_speed_kmh,
+                COALESCE(lt.lsd, '') AS assigned_lsd
+         FROM deliveries d
+         LEFT JOIN users au ON au.id = d.assigned_user_id
+         LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
+         WHERE d.created_by_user_id = $1
+            OR ($2 <> '' AND LOWER(TRIM(d.requested_by_email)) = LOWER($2))
+            OR ($3 <> '' AND (LOWER(TRIM(d.customer_name)) = LOWER($3) OR LOWER(TRIM(d.requested_by_company)) = LOWER($3)))
+         ORDER BY d.created_at DESC
+         LIMIT 250`,
+        [user.id, myEmail, companyFilter]
+      );
+
+      const deliveries = jobsRes.rows.map((d) => ({
+        id: Number(d.id),
+        subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
+        companyName: String(d.company_name || ''),
+        invoiceNumber: String(d.invoice_number || ''),
+        assignedName: String(d.assigned_name || ''),
+        assignedIsLive: Boolean(d.assigned_is_live),
+        assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
+        assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
+        assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
+        assignedLsd: String(d.assigned_lsd || ''),
+        customerName: String(d.customer_name || ''),
+        customerContact: String(d.customer_contact || ''),
+        pickupAddress: String(d.pickup_address || ''),
+        pickupLsd: String(d.pickup_lsd || ''),
+        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+        dropoffAddress: String(d.dropoff_address || ''),
+        dropoffLsd: String(d.dropoff_lsd || ''),
+        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+        itemDescription: String(d.item_description || ''),
+        notes: String(d.notes || ''),
+        poNumber: String(d.po_number || ''),
+        priority: String(d.priority || 'standard'),
+        requestedByCompany: String(d.requested_by_company || ''),
+        requestedByEmail: String(d.requested_by_email || ''),
+        status: String(d.status || 'pending'),
+        ratePerKm: Number(d.rate_per_km || 0),
+        ratePerHour: Number(d.rate_per_hour || 0),
+        flatFee: Number(d.flat_fee || 0),
+        taxRate: Number(d.tax_rate || 0),
+        trackedKm: Number(d.tracked_km || 0),
+        trackedHours: Number(d.tracked_hours || 0),
+        invoiceTotal: Number(d.invoice_total || 0),
+        startedAt: d.started_at,
+        completedAt: d.completed_at,
+        createdAt: d.created_at,
+      }));
+
+      res.json({
+        clientCompany: myOrg || user.displayName,
+        dispatchProviders: subsRes.rows.map((s) => ({
+          id: Number(s.id),
+          companyName: String(s.company_name || 'Dispatch Hub'),
+        })),
+        deliveries,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load company portal.' });
+    }
+  });
+
+  // Submit a new delivery request from the Company Client Portal (no paid module needed by the requesting client!)
+  app.post('/api/v1/modules/delivery/portal/request', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required to submit a delivery request.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const b = req.body || {};
+      const customerName = String(b.customerName || user.organization || user.displayName || '').trim();
+      if (!customerName) {
+        res.status(400).json({ error: 'Company / Customer name is required.' });
+        return;
+      }
+
+      // Link to selected dispatch provider subscription if chosen
+      let subId: number | null = b.subscriptionId ? Number(b.subscriptionId) : null;
+      let providerName = 'My GeoCenter Dispatch';
+      if (subId) {
+        const subRow = await pool.query(`SELECT id, company_name FROM company_module_subscriptions WHERE id = $1`, [subId]);
+        if (subRow.rows[0]) {
+          providerName = String(subRow.rows[0].company_name || providerName);
+        } else {
+          subId = null;
+        }
+      } else {
+        const firstSub = await pool.query(
+          `SELECT id, company_name FROM company_module_subscriptions WHERE module_id = 'delivery' AND status = 'active' ORDER BY id ASC LIMIT 1`
+        );
+        if (firstSub.rows[0]) {
+          subId = Number(firstSub.rows[0].id);
+          providerName = String(firstSub.rows[0].company_name || providerName);
+        }
+      }
+
+      const priority = ['standard', 'rush', 'scheduled'].includes(String(b.priority)) ? String(b.priority) : 'standard';
+      const ratePerKm = Number.isFinite(Number(b.ratePerKm)) ? Number(b.ratePerKm) : priority === 'rush' ? 2.75 : 2.25;
+      const ratePerHour = Number.isFinite(Number(b.ratePerHour)) ? Number(b.ratePerHour) : priority === 'rush' ? 115 : 95;
+      const flatFee = Number.isFinite(Number(b.flatFee)) ? Number(b.flatFee) : priority === 'rush' ? 50 : 0;
+      const taxRate = Number.isFinite(Number(b.taxRate)) ? Number(b.taxRate) : 5;
+      const trackedKm = Number.isFinite(Number(b.trackedKm)) ? Math.max(0, Number(b.trackedKm)) : 0;
+      const trackedHours = Number.isFinite(Number(b.trackedHours)) ? Math.max(0, Number(b.trackedHours)) : 0;
+      const invoiceTotal = computeInvoiceTotal(flatFee, trackedKm, ratePerKm, trackedHours, ratePerHour, taxRate);
+
+      const year = new Date().getFullYear();
+      const seq = String(Date.now()).slice(-5);
+      const invoiceNumber = `REQ-${year}-${seq}`;
+
+      const ins = await pool.query(
+        `INSERT INTO deliveries (
+          subscription_id, company_name, invoice_number, created_by_user_id, assigned_user_id,
+          customer_name, customer_contact, pickup_address, pickup_lsd, pickup_lat, pickup_lng,
+          dropoff_address, dropoff_lsd, dropoff_lat, dropoff_lng,
+          item_description, notes, po_number, priority, requested_by_company, requested_by_email,
+          status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
+          tracked_km, tracked_hours, invoice_total
+        ) VALUES (
+          $1, $2, $3, $4, NULL,
+          $5, $6, $7, $8, $9, $10,
+          $11, $12, $13, $14,
+          $15, $16, $17, $18, $19, $20,
+          'pending', $21, $22, $23, $24,
+          $25, $26, $27
+        ) RETURNING id, invoice_number, created_at`,
+        [
+          subId,
+          providerName,
+          invoiceNumber,
+          user.id,
+          customerName.slice(0, 140),
+          String(b.customerContact || user.phone || '').slice(0, 120),
+          String(b.pickupAddress || '').slice(0, 220),
+          String(b.pickupLsd || '').slice(0, 40),
+          Number.isFinite(Number(b.pickupLat)) ? Number(b.pickupLat) : null,
+          Number.isFinite(Number(b.pickupLng)) ? Number(b.pickupLng) : null,
+          String(b.dropoffAddress || '').slice(0, 220),
+          String(b.dropoffLsd || '').slice(0, 40),
+          Number.isFinite(Number(b.dropoffLat)) ? Number(b.dropoffLat) : null,
+          Number.isFinite(Number(b.dropoffLng)) ? Number(b.dropoffLng) : null,
+          String(b.itemDescription || '').slice(0, 300),
+          String(b.notes || '').slice(0, 500),
+          String(b.poNumber || '').slice(0, 64),
+          priority,
+          customerName.slice(0, 140),
+          String(b.requestedByEmail || user.email || '').slice(0, 140),
+          ratePerKm,
+          ratePerHour,
+          flatFee,
+          taxRate,
+          trackedKm,
+          trackedHours,
+          invoiceTotal,
+        ]
+      );
+
+      res.json({
+        ok: true,
+        id: Number(ins.rows[0].id),
+        invoiceNumber: ins.rows[0].invoice_number,
+        estimatedTotal: invoiceTotal,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to submit delivery request.' });
     }
   });
 
