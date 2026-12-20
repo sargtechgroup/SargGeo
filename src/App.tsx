@@ -358,21 +358,21 @@ export default function App() {
   };
 
   return (
-    <div className={`min-h-screen flex flex-col md:flex-row ${isDeliveryMode ? 'bg-slate-950 text-slate-100' : 'topo-bg'}`}>
-      {/* Desktop / Tablet Left Sidebar (Transforms completely into Dark Fleet Command Center in Delivery Mode!) */}
+    <div className={`min-h-screen flex flex-col md:flex-row ${isDeliveryMode ? 'bg-slate-50 text-slate-900' : 'topo-bg'}`}>
+      {/* Desktop / Tablet Left Sidebar (Switches cleanly into Delivery Dispatch Suite in Delivery Mode) */}
       <aside
-        className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen z-40 backdrop-blur-md border-r transition-all duration-200 ${
+        className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen z-40 bg-white/95 backdrop-blur-md border-r transition-all duration-200 ${
           sidebarCollapsed ? 'w-[72px]' : 'w-64'
         } ${
           isDeliveryMode
-            ? 'bg-slate-950 border-emerald-500/30 text-white'
-            : 'bg-white/95 border-slate-200/80 text-slate-900'
+            ? 'border-sky-200/90 text-slate-900 shadow-xs'
+            : 'border-slate-200/80 text-slate-900'
         }`}
       >
         {/* Sidebar Brand + Collapse Toggle */}
         <div
           className={`px-3 flex items-center border-b shrink-0 ${
-            isDeliveryMode ? 'border-white/10' : 'border-slate-200/80'
+            isDeliveryMode ? 'border-sky-100 bg-gradient-to-r from-sky-50/80 to-white' : 'border-slate-200/80'
           } ${
             sidebarCollapsed
               ? 'flex-col justify-center gap-2 py-3'
@@ -391,16 +391,16 @@ export default function App() {
               src="/logo.jpg"
               alt="My GeoCenter Logo"
               className={`w-9 h-9 aspect-square rounded-xl object-cover shadow-md ring-1 group-hover:scale-105 transition shrink-0 ${
-                isDeliveryMode ? 'ring-emerald-400/60' : 'ring-slate-900/10'
+                isDeliveryMode ? 'ring-sky-300' : 'ring-slate-900/10'
               }`}
             />
             {!sidebarCollapsed && (
               <div className="min-w-0">
-                <div className={`font-extrabold tracking-tight leading-none text-sm truncate ${isDeliveryMode ? 'text-white' : 'text-slate-900'}`}>
+                <div className="font-extrabold text-slate-900 tracking-tight leading-none text-sm truncate">
                   {isDeliveryMode ? 'GeoCenter Dispatch' : 'My GeoCenter'}
                 </div>
-                <div className={`text-[10px] font-bold mt-0.5 truncate ${isDeliveryMode ? 'text-emerald-400' : 'text-slate-500'}`}>
-                  {isDeliveryMode ? 'DELIVERY MODE ACTIVE' : 'GIS • CAD • Field GPS'}
+                <div className={`text-[10px] font-bold mt-0.5 truncate ${isDeliveryMode ? 'text-sky-600' : 'text-slate-500'}`}>
+                  {isDeliveryMode ? 'Delivery & Fleet Suite' : 'GIS • CAD • Field GPS'}
                 </div>
               </div>
             )}
@@ -408,11 +408,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSidebarCollapsed((v) => !v)}
-            className={`p-1.5 rounded-lg transition shrink-0 ${
-              isDeliveryMode
-                ? 'text-slate-400 hover:text-white hover:bg-white/10'
-                : 'text-slate-400 hover:text-slate-800 hover:bg-slate-100'
-            }`}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition shrink-0"
             title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {sidebarCollapsed ? (
@@ -425,19 +421,15 @@ export default function App() {
 
         {/* Mode Switcher: GIS Mode <-> Delivery Mode */}
         {!sidebarCollapsed && (
-          <div className={`px-3 pt-2.5 pb-1.5 shrink-0`}>
-            <div className={`grid grid-cols-2 p-1 rounded-xl border text-[11px] font-extrabold ${
-              isDeliveryMode
-                ? 'bg-slate-900 border-white/15'
-                : 'bg-slate-100 border-slate-200'
-            }`}>
+          <div className="px-3 pt-2.5 pb-1.5 shrink-0">
+            <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 border border-slate-200/90 text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => selectTab('map')}
                 className={`py-1.5 rounded-lg transition ${
                   !isDeliveryMode
                     ? 'bg-slate-900 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-white'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 GIS Mode
@@ -447,7 +439,7 @@ export default function App() {
                 onClick={() => selectTab('delivery_map')}
                 className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
                   isDeliveryMode
-                    ? 'bg-emerald-500 text-slate-950 shadow-xs'
+                    ? 'bg-sky-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -526,8 +518,8 @@ export default function App() {
           {isDeliveryMode ? (
             <div className="space-y-1.5 pt-1">
               {!sidebarCollapsed && (
-                <div className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">
-                  Delivery Command Center
+                <div className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-sky-600">
+                  Delivery &amp; Dispatch
                 </div>
               )}
               {DELIVERY_TABS.map((tid) => {
@@ -545,15 +537,15 @@ export default function App() {
                       sidebarCollapsed ? 'justify-center h-11' : 'px-3 py-2.5 gap-2.5 text-left'
                     } ${
                       isActive
-                        ? 'bg-emerald-500 text-slate-950 font-extrabold shadow-md'
-                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                        ? 'bg-sky-600 text-white font-bold shadow-sm'
+                        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
                     }`}
                   >
-                    <Icon className={`w-4.5 h-4.5 shrink-0 ${isActive ? 'text-slate-950' : 'text-emerald-400'}`} />
+                    <Icon className={`w-4.5 h-4.5 shrink-0 ${isActive ? 'text-white' : 'text-sky-600'}`} />
                     {!sidebarCollapsed && (
                       <div className="min-w-0">
-                        <div className="text-xs font-extrabold leading-tight truncate">{tab.label}</div>
-                        <div className={`text-[10px] leading-tight truncate mt-0.5 ${isActive ? 'text-slate-900/80' : 'text-slate-400'}`}>
+                        <div className="text-xs font-bold leading-tight truncate">{tab.label}</div>
+                        <div className={`text-[10px] leading-tight truncate mt-0.5 ${isActive ? 'text-sky-100' : 'text-slate-500'}`}>
                           {tab.desc}
                         </div>
                       </div>
@@ -563,11 +555,11 @@ export default function App() {
               })}
 
               {!sidebarCollapsed && (
-                <div className="pt-3 mt-3 border-t border-white/10 px-1">
+                <div className="pt-3 mt-3 border-t border-slate-200 px-1">
                   <button
                     type="button"
                     onClick={() => selectTab('map')}
-                    className="w-full py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                    className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 text-xs font-bold flex items-center justify-center gap-1.5 transition"
                   >
                     ← Back to GIS Mode
                   </button>

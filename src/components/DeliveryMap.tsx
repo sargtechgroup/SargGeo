@@ -440,27 +440,27 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
   const pendingJobs = deliveries.filter((d) => d.status === 'pending' || !d.assignedUserId);
 
   return (
-    <div className="h-[100dvh] md:h-screen w-full flex flex-col lg:flex-row bg-slate-950 text-white overflow-hidden relative">
+    <div className="h-[100dvh] md:h-screen w-full flex flex-col lg:flex-row bg-slate-50 text-slate-900 overflow-hidden relative">
       {toast && (
-        <div className="fixed top-4 right-4 z-[900] px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold shadow-2xl">
+        <div className="fixed top-4 right-4 z-[900] px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold shadow-xl">
           {toast}
         </div>
       )}
 
-      {/* Left Dispatch Control Column (Address / GPS / LSD Pinning + Live Driver Assignment) */}
-      <div className="w-full lg:w-[390px] shrink-0 bg-slate-900 border-b lg:border-b-0 lg:border-r border-white/10 flex flex-col max-h-[46vh] lg:max-h-full overflow-y-auto">
-        <div className="p-4 border-b border-white/10 flex items-center justify-between gap-2 bg-slate-950/60">
+      {/* Left Dispatch Control Column (Clean White SaaS UI matching My GeoCenter) */}
+      <div className="w-full lg:w-[390px] shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col max-h-[46vh] lg:max-h-full overflow-y-auto shadow-xs">
+        <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
           <div>
-            <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-600 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" />
               Delivery Dispatch Map
             </div>
-            <h2 className="text-sm font-extrabold text-white">Assign Address, GPS or LSD to Drivers</h2>
+            <h2 className="text-sm font-extrabold text-slate-900">Assign Address, GPS or LSD to Drivers</h2>
           </div>
           <button
             type="button"
             onClick={fetchDispatchData}
-            className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200"
+            className="p-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-600"
             title="Refresh live drivers & deliveries"
           >
             <RefreshCw className="w-4 h-4" />
@@ -468,16 +468,18 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
         </div>
 
         {/* Assign New Location to Driver Form */}
-        <form onSubmit={handleAssignNewLocation} className="p-4 space-y-3 border-b border-white/10">
+        <form onSubmit={handleAssignNewLocation} className="p-4 space-y-3 border-b border-slate-200">
           {/* Pickup Address / GPS / LSD */}
           <div className="space-y-1">
-            <label className="text-[10px] font-bold uppercase tracking-wider text-sky-300 flex items-center justify-between">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-sky-700 flex items-center justify-between">
               <span>1. Pickup (Address, GPS or LSD)</span>
               <button
                 type="button"
                 onClick={() => setClickMode(clickMode === 'pickup' ? 'none' : 'pickup')}
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  clickMode === 'pickup' ? 'bg-sky-500 text-white' : 'bg-white/10 text-sky-300 hover:bg-white/20'
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition ${
+                  clickMode === 'pickup'
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100'
                 }`}
               >
                 {clickMode === 'pickup' ? 'Click Map Now...' : 'Pick on Map'}
@@ -495,19 +497,19 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                   }
                 }}
                 placeholder="Address, 53.546,-113.493, or 8-5-53-24-W4"
-                className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                className="flex-1 min-w-0 rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
               />
               <button
                 type="button"
                 onClick={() => resolveLocationInput(pickupQuery, 'pickup')}
                 disabled={searching === 'pickup'}
-                className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shrink-0"
+                className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shrink-0"
               >
                 <Search className="w-3.5 h-3.5" />
               </button>
             </div>
             {pickupLoc && (
-              <div className="text-[10px] font-mono text-sky-300 flex items-center gap-1">
+              <div className="text-[10px] font-mono text-sky-700 font-semibold flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3 shrink-0" />
                 <span className="truncate">{pickupLoc.label}{pickupLoc.lsd ? ` • ${pickupLoc.lsd}` : ''}</span>
               </div>
@@ -516,13 +518,15 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
 
           {/* Dropoff Address / GPS / LSD */}
           <div className="space-y-1">
-            <label className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 flex items-center justify-between">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 flex items-center justify-between">
               <span>2. Dropoff (Address, GPS or LSD)</span>
               <button
                 type="button"
                 onClick={() => setClickMode(clickMode === 'dropoff' ? 'none' : 'dropoff')}
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  clickMode === 'dropoff' ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 text-emerald-300 hover:bg-white/20'
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition ${
+                  clickMode === 'dropoff'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100'
                 }`}
               >
                 {clickMode === 'dropoff' ? 'Click Map Now...' : 'Pick on Map'}
@@ -540,19 +544,19 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                   }
                 }}
                 placeholder="Address, 53.578,-113.381, or 11-18-53-23-W4"
-                className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                className="flex-1 min-w-0 rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-indigo-500"
               />
               <button
                 type="button"
                 onClick={() => resolveLocationInput(dropoffQuery, 'dropoff')}
                 disabled={searching === 'dropoff'}
-                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
+                className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0"
               >
                 <Search className="w-3.5 h-3.5" />
               </button>
             </div>
             {dropoffLoc && (
-              <div className="text-[10px] font-mono text-emerald-300 flex items-center gap-1">
+              <div className="text-[10px] font-mono text-indigo-700 font-semibold flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3 shrink-0" />
                 <span className="truncate">{dropoffLoc.label}{dropoffLoc.lsd ? ` • ${dropoffLoc.lsd}` : ''}</span>
               </div>
@@ -565,26 +569,26 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
               value={customerName}
               onChange={(e) => setCustomerName(e.target.value)}
               placeholder="Customer / Site Name"
-              className="rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+              className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
             />
             <input
               type="text"
               value={itemDescription}
               onChange={(e) => setItemDescription(e.target.value)}
               placeholder="Load / Job Note"
-              className="rounded-lg bg-slate-950 border border-white/15 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+              className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
             />
           </div>
 
           {/* Assign Driver / Team Member */}
           <div className="space-y-1">
-            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
               3. Assign Directly to Online Driver / Team Member
             </label>
             <select
               value={selectedDriverId}
               onChange={(e) => setSelectedDriverId(e.target.value)}
-              className="w-full rounded-lg bg-slate-950 border border-white/15 px-2.5 py-2 text-xs font-semibold text-white"
+              className="w-full rounded-xl bg-white border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-500"
             >
               <option value="">Assign to Myself ({user?.displayName || 'Dispatcher'})</option>
               {teamMembers.map((m) => (
@@ -600,27 +604,27 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
           <button
             type="submit"
             disabled={assigning}
-            className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition"
+            className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition"
           >
-            <Send className="w-3.5 h-3.5" />
+            <Send className="w-3.5 h-3.5 text-sky-400" />
             {assigning ? 'Dispatching...' : 'Assign Location & Live Dispatch'}
           </button>
         </form>
 
         {/* Incoming Company Requests Queue (1-click Assign to Driver) */}
         {pendingJobs.length > 0 && (
-          <div className="p-4 border-b border-white/10 space-y-2">
-            <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
-              <Package className="w-3.5 h-3.5" />
+          <div className="p-4 border-b border-slate-200 space-y-2 bg-amber-50/40">
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
+              <Package className="w-3.5 h-3.5 text-amber-600" />
               Incoming Company Requests ({pendingJobs.length})
             </div>
             {pendingJobs.map((job) => (
-              <div key={job.id} className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5 text-xs">
-                <div className="flex justify-between gap-2 font-bold">
+              <div key={job.id} className="p-2.5 rounded-xl bg-white border border-amber-200 shadow-2xs space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2 font-bold text-slate-900">
                   <span className="truncate">{job.customerName}</span>
-                  <span className="font-mono text-amber-300 text-[10px]">{job.invoiceNumber}</span>
+                  <span className="font-mono text-amber-700 text-[10px]">{job.invoiceNumber}</span>
                 </div>
-                <div className="text-[10px] text-slate-300 truncate">
+                <div className="text-[10px] text-slate-600 truncate">
                   Dropoff: {job.dropoffAddress || job.dropoffLsd || '—'}
                 </div>
                 <div className="flex gap-1.5">
@@ -629,7 +633,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                     onChange={(e) => {
                       if (e.target.value) handleAssignPendingJob(job.id, Number(e.target.value));
                     }}
-                    className="flex-1 rounded-lg bg-slate-950 border border-white/20 px-2 py-1 text-[11px] text-white"
+                    className="flex-1 rounded-lg bg-slate-50 border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-800"
                   >
                     <option value="">Assign to Driver...</option>
                     {teamMembers.map((m) => (
@@ -642,7 +646,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                     <button
                       type="button"
                       onClick={() => mapRef.current?.setView([job.dropoffLat!, job.dropoffLng!], 14, { animate: true })}
-                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                      className="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
                       title="Locate on map"
                     >
                       <MapPin className="w-3.5 h-3.5" />
@@ -656,28 +660,28 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
 
         {/* Online Drivers & Fleet Roster */}
         <div className="p-4 space-y-2 flex-1">
-          <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+          <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 flex items-center justify-between">
             <span className="flex items-center gap-1.5">
-              <Users className="w-3.5 h-3.5 text-emerald-400" />
+              <Users className="w-3.5 h-3.5 text-sky-600" />
               Drivers &amp; Team ({teamMembers.length})
             </span>
-            <span className="text-emerald-400">{teamMembers.filter((m) => m.isOnline).length} online</span>
+            <span className="text-emerald-600 font-bold">{teamMembers.filter((m) => m.isOnline).length} online</span>
           </div>
           {teamMembers.map((m) => (
             <div
               key={m.userId}
-              className="p-2.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-2 text-xs"
+              className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
             >
               <div className="min-w-0">
-                <div className="font-bold text-white flex items-center gap-1.5 truncate">
+                <div className="font-bold text-slate-900 flex items-center gap-1.5 truncate">
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      m.isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                      m.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                     }`}
                   />
                   <span className="truncate">{m.displayName}</span>
                 </div>
-                <div className="text-[10px] font-mono text-slate-400 truncate">
+                <div className="text-[10px] font-mono text-slate-500 truncate">
                   {m.isOnline ? `${m.speedKmh} km/h` : 'Offline'}
                   {m.lsd ? ` • ${m.lsd}` : ''}
                 </div>
@@ -689,7 +693,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                     setSelectedDriverId(String(m.userId));
                     flash(`Selected ${m.displayName} for dispatch`);
                   }}
-                  className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold"
+                  className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 text-[10px] font-bold"
                 >
                   Select
                 </button>
@@ -697,7 +701,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                   <button
                     type="button"
                     onClick={() => mapRef.current?.setView([m.lat!, m.lng!], 14, { animate: true })}
-                    className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-sky-300"
+                    className="p-1.5 rounded-lg bg-white border border-slate-200 hover:border-sky-400 text-slate-700"
                     title="Locate driver on map"
                   >
                     <Crosshair className="w-3.5 h-3.5" />
@@ -714,8 +718,8 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
         <div ref={mapContainerRef} className="w-full h-full z-0" />
 
         {clickMode !== 'none' && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[450] px-4 py-2 rounded-full bg-slate-950/95 border border-emerald-400 text-white text-xs font-extrabold shadow-xl flex items-center gap-2">
-            <Navigation className="w-3.5 h-3.5 text-emerald-400" />
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[450] px-4 py-2 rounded-full bg-slate-900 text-white text-xs font-bold shadow-xl flex items-center gap-2">
+            <Navigation className="w-3.5 h-3.5 text-sky-400" />
             <span>Click anywhere on the map to place the {clickMode.toUpperCase()} pin</span>
             <button
               type="button"
@@ -728,7 +732,7 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
         )}
 
         {/* Map Legend Overlay */}
-        <div className="absolute bottom-4 left-3 z-[420] px-3 py-1.5 rounded-xl bg-slate-950/90 backdrop-blur border border-white/15 text-[11px] text-white flex flex-wrap items-center gap-3 shadow-lg">
+        <div className="absolute bottom-4 left-3 z-[420] px-3 py-1.5 rounded-xl bg-white/95 backdrop-blur border border-slate-200 text-[11px] font-semibold text-slate-700 flex flex-wrap items-center gap-3 shadow-md">
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Online Driver</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-sky-500" /> Pickup</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-pink-500" /> Active Dropoff</span>
@@ -736,8 +740,8 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
         </div>
 
         {/* Top-Right Active Deliveries Counter */}
-        <div className="absolute top-3 right-3 z-[420] px-3 py-1.5 rounded-xl bg-slate-950/90 backdrop-blur border border-emerald-400/40 text-xs font-extrabold text-emerald-300 flex items-center gap-2 shadow-lg">
-          <Truck className="w-4 h-4" />
+        <div className="absolute top-3 right-3 z-[420] px-3 py-1.5 rounded-xl bg-white/95 backdrop-blur border border-slate-200 text-xs font-extrabold text-slate-900 flex items-center gap-2 shadow-md">
+          <Truck className="w-4 h-4 text-sky-600" />
           <span>{deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status)).length} Active Deliveries</span>
         </div>
       </div>
