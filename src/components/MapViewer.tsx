@@ -669,6 +669,7 @@ export function MapViewer({
       bbox: computeBbox(fc),
       warnings: [],
     };
+    skipNextAutoFitRef.current = true;
     setDatasets((prev) => [...prev, lsdDataset]);
     setSelectedTableId(lsdDataset.id);
     notify(`Saved "${loc.normalized}" to Active Layers.`);
@@ -1236,6 +1237,7 @@ export function MapViewer({
       notify('Record GPS points or drop a field pin first.');
       return;
     }
+    skipNextAutoFitRef.current = true;
     setDatasets((prev) => [...prev, ds]);
     setLayerStyles((prev) => ({
       ...prev,
@@ -2652,13 +2654,17 @@ export function MapViewer({
     if (skipNextAutoFitRef.current) {
       skipNextAutoFitRef.current = false;
       lastFittedKeyRef.current = fitKey;
-    } else if (fitKey && fitKey !== lastFittedKeyRef.current) {
+    } else if (fitKey && !lastFittedKeyRef.current) {
+      // Only auto-fit once when the very first external file is loaded onto an empty map;
+      // never yank or zoom back out when saving sketches, measuring, or adding more layers!
       const bounds = group.getBounds();
       if (bounds.isValid()) {
         map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
-        lastFittedKeyRef.current = fitKey;
       }
-    } else if (!fitKey) {
+      lastFittedKeyRef.current = fitKey;
+    } else if (fitKey) {
+      lastFittedKeyRef.current = fitKey;
+    } else {
       lastFittedKeyRef.current = '';
     }
   }, [vectorDatasets, hiddenIds, hiddenSubLayers, layerStyles]);
@@ -2775,6 +2781,7 @@ export function MapViewer({
       bbox: computeBbox(fc),
       warnings: [],
     };
+    skipNextAutoFitRef.current = true;
     setDatasets((prev) => [...prev, newLayer]);
     setDrawnFeatures([]);
     setDraftPts([]);
