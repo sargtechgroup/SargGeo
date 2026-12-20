@@ -3695,32 +3695,74 @@ export function createApiApp() {
     }
 
     try {
-      // Fetch own live track + approved connected accounts (or all sharing online users if admin)
+      // Ensure last_seen_at exists and record this user's live presence heartbeat
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT NOW()`).catch(() => {});
+      await pool.query(`UPDATE users SET last_seen_at = NOW() WHERE id = $1`, [user.id]).catch(() => {});
+
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const myOrg = String(meRow.rows[0]?.organization || '').trim();
       const isAdmin = Boolean(user.isAdmin);
+
+      // Fetch self + ALL accepted connected accounts + ALL users in the same company/organization (or all users for admin)
+      // Uses LEFT JOIN so connected & company users ALWAYS appear even before they start a GPS track!
       const r = await pool.query(
-        `SELECT t.*, u.uuid, u.display_name, u.email
-         FROM live_field_tracks t
-         JOIN users u ON u.id = t.user_id
-         WHERE t.user_id = $1
-            OR ($2 = TRUE AND t.share_with_approved = TRUE)
-            OR (
-              t.share_with_approved = TRUE
-              AND EXISTS (
-                SELECT 1 FROM account_connections c
-                WHERE c.status = 'accepted'
-                  AND (
-                    (c.requester_user_id = $1 AND c.addressee_user_id = t.user_id)
-                    OR (c.addressee_user_id = $1 AND c.requester_user_id = t.user_id)
-                  )
-              )
-            )
-         ORDER BY (t.is_live) DESC, (t.user_id = $1) DESC, t.updated_at DESC`,
-        [user.id, isAdmin]
+        `SELECT
+            u.id AS user_id,
+            u.uuid,
+            u.display_name,
+            u.email,
+            u.organization,
+            u.role_title,
+            u.last_seen_at,
+            t.is_live,
+            COALESCE(t.share_with_approved, TRUE) AS share_with_approved,
+            t.lat,
+            t.lng,
+            COALESCE(t.speed_kmh, 0) AS speed_kmh,
+            t.speed_limit_kmh,
+            t.heading_deg,
+            COALESCE(t.compass, '') AS compass,
+            COALESCE(t.lsd, '') AS lsd,
+            COALESCE(t.road_name, '') AS road_name,
+            COALESCE(t.trail_points, '[]'::jsonb) AS trail_points,
+            COALESCE(t.pins, '[]'::jsonb) AS pins,
+            COALESCE(t.updated_at, u.last_seen_at, u.updated_at) AS updated_at,
+            EXISTS (
+              SELECT 1 FROM account_connections c
+              WHERE c.status = 'accepted'
+                AND (
+                  (c.requester_user_id = $1 AND c.addressee_user_id = u.id)
+                  OR (c.addressee_user_id = $1 AND c.requester_user_id = u.id)
+                )
+            ) AS is_connected
+         FROM users u
+         LEFT JOIN live_field_tracks t ON t.user_id = u.id
+         WHERE u.is_active = TRUE
+           AND (
+             u.id = $1
+             OR ($3 = TRUE)
+             OR (
+               $2 <> '' AND LOWER(TRIM(COALESCE(u.organization, ''))) = LOWER($2)
+             )
+             OR EXISTS (
+               SELECT 1 FROM account_connections c
+               WHERE c.status = 'accepted'
+                 AND (
+                   (c.requester_user_id = $1 AND c.addressee_user_id = u.id)
+                   OR (c.addressee_user_id = $1 AND c.requester_user_id = u.id)
+                 )
+             )
+           )
+         ORDER BY
+           COALESCE(t.is_live, FALSE) DESC,
+           (u.id = $1) DESC,
+           COALESCE(t.updated_at, u.last_seen_at, u.updated_at) DESC`,
+        [user.id, myOrg, isAdmin]
       );
 
-      // Also fetch saved cloud layers/lines belonging to approved sharing teammates
+      // Also fetch saved cloud layers/lines belonging to connected/company teammates
       const approvedIds = r.rows
-        .filter((row) => Number(row.user_id) !== user.id)
+        .filter((row) => Number(row.user_id) !== user.id && Boolean(row.share_with_approved))
         .map((row) => Number(row.user_id));
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3758,26 +3800,43 @@ export function createApiApp() {
       const nowMs = Date.now();
       const trackers = r.rows.map((row) => {
         const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-        const recentlyActive = updatedMs > 0 && nowMs - updatedMs < 5 * 60 * 1000;
+        const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
+        const recentMs = Math.max(updatedMs, lastSeenMs);
+        const recentlyActive = recentMs > 0 && nowMs - recentMs < 5 * 60 * 1000;
+        const isSelf = Number(row.user_id) === user.id;
+        const org = String(row.organization || '').trim();
+        const sameOrg = Boolean(myOrg && org && org.toLowerCase() === myOrg.toLowerCase());
+        const relation = isSelf
+          ? 'self'
+          : row.is_connected
+            ? 'connected'
+            : sameOrg
+              ? 'company'
+              : 'team';
+        const allowLocation = isSelf || Boolean(row.share_with_approved);
+
         return {
           userId: Number(row.user_id),
           uuid: String(row.uuid || ''),
           displayName: String(row.display_name || row.email || 'Field User'),
           email: String(row.email || ''),
-          isSelf: Number(row.user_id) === user.id,
+          organization: org,
+          roleTitle: String(row.role_title || ''),
+          relation,
+          isSelf,
           isLive: Boolean(row.is_live),
           isOnline: Boolean(row.is_live) || recentlyActive,
           shareWithApproved: Boolean(row.share_with_approved),
-          lat: row.lat !== null ? Number(row.lat) : null,
-          lng: row.lng !== null ? Number(row.lng) : null,
-          speedKmh: Number(row.speed_kmh || 0),
-          speedLimitKmh: row.speed_limit_kmh !== null ? Number(row.speed_limit_kmh) : null,
-          headingDeg: row.heading_deg !== null ? Number(row.heading_deg) : null,
-          compass: String(row.compass || ''),
-          lsd: String(row.lsd || ''),
-          roadName: String(row.road_name || ''),
-          trailPoints: Array.isArray(row.trail_points) ? row.trail_points : [],
-          pins: Array.isArray(row.pins) ? row.pins : [],
+          lat: allowLocation && row.lat !== null ? Number(row.lat) : null,
+          lng: allowLocation && row.lng !== null ? Number(row.lng) : null,
+          speedKmh: allowLocation ? Number(row.speed_kmh || 0) : 0,
+          speedLimitKmh: allowLocation && row.speed_limit_kmh !== null ? Number(row.speed_limit_kmh) : null,
+          headingDeg: allowLocation && row.heading_deg !== null ? Number(row.heading_deg) : null,
+          compass: allowLocation ? String(row.compass || '') : '',
+          lsd: allowLocation ? String(row.lsd || '') : '',
+          roadName: allowLocation ? String(row.road_name || '') : '',
+          trailPoints: allowLocation && Array.isArray(row.trail_points) ? row.trail_points : [],
+          pins: allowLocation && Array.isArray(row.pins) ? row.pins : [],
           updatedAt: row.updated_at,
         };
       });

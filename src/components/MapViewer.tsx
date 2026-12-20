@@ -889,6 +889,9 @@ export function MapViewer({
       uuid: string;
       displayName: string;
       email?: string;
+      organization?: string;
+      roleTitle?: string;
+      relation?: 'self' | 'connected' | 'company' | 'team';
       isSelf: boolean;
       isLive: boolean;
       isOnline?: boolean;
@@ -5777,6 +5780,7 @@ export function MapViewer({
                     </div>
                     <div className="text-[10px] text-emerald-300 font-semibold flex items-center gap-2 mt-0.5 truncate">
                       <span>{isOnlineNow ? 'ONLINE • LIVE TRACKING' : 'LAST SEEN'}</span>
+                      {u.organization && <span className="text-sky-300">• {u.organization}</span>}
                       <span className="text-slate-400">• {agoLabel}</span>
                     </div>
                   </div>
@@ -6026,19 +6030,39 @@ export function MapViewer({
                                   className={`w-2 h-2 rounded-full shrink-0 ${isOnlineNow ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                                     }`}
                                 />
-                                <span>{tr.isSelf ? 'My Phone (This Account)' : tr.displayName}</span>
+                                <span className="truncate">{tr.isSelf ? 'My Account (You)' : tr.displayName}</span>
                               </div>
                               <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0">
-                                {tr.speedKmh} km/h {tr.compass}
+                                {tr.lat !== null ? `${tr.speedKmh} km/h ${tr.compass}` : isOnlineNow ? 'Online' : 'Offline'}
                               </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              {tr.relation === 'connected' && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 font-bold">
+                                  Connected
+                                </span>
+                              )}
+                              {tr.relation === 'company' && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold">
+                                  Company
+                                </span>
+                              )}
+                              {tr.organization && (
+                                <span className="text-slate-600 font-semibold truncate max-w-[140px]">
+                                  {tr.organization}
+                                </span>
+                              )}
+                              {tr.email && !tr.isSelf && (
+                                <span className="text-slate-400 truncate max-w-[150px]">{tr.email}</span>
+                              )}
                             </div>
                             <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
                               {tr.lsd && <span className="text-sky-700 font-bold">{tr.lsd}</span>}
                               {tr.roadName && <span className="text-slate-600 truncate max-w-[140px]">{tr.roadName}</span>}
-                              <span>{tr.trailPoints.length} pts</span>
+                              {tr.trailPoints.length > 0 && <span>{tr.trailPoints.length} pts</span>}
                               {tr.pins.length > 0 && <span>{tr.pins.length} pins</span>}
                             </div>
-                            {tr.lat !== null && tr.lng !== null && (
+                            {tr.lat !== null && tr.lng !== null ? (
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
@@ -6051,6 +6075,10 @@ export function MapViewer({
                                 >
                                   Track &amp; Show Full Info
                                 </button>
+                              </div>
+                            ) : (
+                              <div className="text-[10px] text-slate-400 italic">
+                                {isOnlineNow ? 'Online now — waiting for GPS fix' : 'No GPS location shared yet'}
                               </div>
                             )}
                           </div>
