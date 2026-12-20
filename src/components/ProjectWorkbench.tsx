@@ -168,8 +168,8 @@ export function ProjectWorkbench({
       return next;
     });
     if (inspectedDatasetId === ds.id) setInspectedDatasetId(null);
-    if (user && /^\d+$/.test(ds.id)) {
-      fetch(`/api/v1/datasets/${ds.id}`, { method: 'DELETE' }).catch(() => {});
+    if (user) {
+      fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, { method: 'DELETE' }).catch(() => {});
     }
     notify(`Removed "${ds.name}" from workspace.`);
   };
@@ -183,9 +183,7 @@ export function ProjectWorkbench({
     }
     if (user) {
       for (const ds of toRemove) {
-        if (/^\d+$/.test(ds.id)) {
-          fetch(`/api/v1/datasets/${ds.id}`, { method: 'DELETE' }).catch(() => {});
-        }
+        fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, { method: 'DELETE' }).catch(() => {});
       }
     }
     setSelectedForCombine(new Set());

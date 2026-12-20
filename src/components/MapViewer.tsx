@@ -5141,6 +5141,11 @@ export function MapViewer({
                             onClick={(e) => {
                               e.stopPropagation();
                               setDatasets((prev) => prev.filter((x) => x.id !== ds.id));
+                              if (isAuthenticated) {
+                                fetch(`/api/v1/datasets/${encodeURIComponent(ds.id)}`, {
+                                  method: 'DELETE',
+                                }).catch(() => {});
+                              }
                             }}
                             className="p-1 rounded hover:bg-rose-50 text-slate-400 hover:text-rose-600"
                             title="Remove layer"
