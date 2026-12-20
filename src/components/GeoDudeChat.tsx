@@ -709,26 +709,26 @@ export function GeoDudeChat({
         }}
       />
 
-      {/* Floating GEO Dude Launcher Button (Zero AI Icons — Uses My GeoCenter Logo + Compass) */}
+      {/* Floating GEO Dude Launcher Button (Compact Circle on Phones so it never overlaps GPS/Weather HUD) */}
       {!open && (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="fixed bottom-20 md:bottom-5 right-4 z-[480] pl-2 pr-3.5 py-2 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-2xl shadow-slate-900/35 ring-2 ring-white/90 flex items-center gap-2 transition active:scale-95"
+          className="fixed bottom-20 md:bottom-4 right-3 sm:right-4 z-[480] p-1.5 sm:pl-2 sm:pr-3.5 sm:py-2 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-2xl shadow-slate-900/35 ring-2 ring-white/90 flex items-center gap-2 transition active:scale-95"
           title="Open GEO Dude — Site Guide & In-Chat Converter"
         >
           <img
             src="/logo.jpg"
             alt="GEO Dude"
-            className="w-7 h-7 rounded-full object-cover ring-1 ring-sky-400"
+            className="w-8 h-8 sm:w-7 sm:h-7 rounded-full object-cover ring-1 ring-sky-400"
           />
-          <div className="text-left">
+          <div className="hidden sm:block text-left">
             <div className="text-xs font-extrabold leading-none">GEO Dude</div>
             <div className="text-[9px] text-sky-300 font-semibold mt-0.5 leading-none">
               Convert &amp; Help
             </div>
           </div>
-          <MessageSquare className="w-3.5 h-3.5 text-sky-400 ml-0.5" />
+          <MessageSquare className="hidden sm:block w-3.5 h-3.5 text-sky-400 ml-0.5" />
         </button>
       )}
 

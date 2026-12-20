@@ -2690,6 +2690,96 @@ export function createApiApp() {
     res.json(payload);
   });
 
+  // Live Posted Speed Limit & Road Name lookup (Overpass OSM maxspeed)
+  const speedLimitCache = new Map<string, { ts: number; data: Record<string, unknown> }>();
+
+  app.get('/api/v1/roads/speed-limit', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng required.' });
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+    const cached = speedLimitCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 3 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+
+    const query = `[out:json][timeout:6];way(around:55,${lat.toFixed(5)},${lng.toFixed(5)})["highway"];out tags 5;`;
+    const mirrors = [
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+      'https://overpass-api.de/api/interpreter',
+    ];
+
+    let payload: Record<string, unknown> = {
+      available: false,
+      speedLimitKmh: null,
+      speedLimitRaw: null,
+      roadName: '',
+      highwayType: '',
+    };
+
+    for (const mirror of mirrors) {
+      try {
+        const r = await fetch(mirror, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: `data=${encodeURIComponent(query)}`,
+        });
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('json')) continue;
+        const json = (await r.json()) as {
+          elements?: { tags?: Record<string, string> }[];
+        };
+        const ways = json.elements || [];
+        // Prefer a way that has explicit maxspeed, otherwise first named highway
+        const best =
+          ways.find((w) => w.tags?.maxspeed) ||
+          ways.find((w) => w.tags?.name || w.tags?.ref) ||
+          ways[0];
+
+        if (best?.tags) {
+          const raw = best.tags.maxspeed || '';
+          let kmh: number | null = null;
+          if (raw) {
+            const num = parseFloat(raw);
+            if (Number.isFinite(num)) {
+              kmh = /mph/i.test(raw) ? Math.round(num * 1.609344) : Math.round(num);
+            }
+          }
+          // Sensible fallback defaults for Canadian/North American road classes if maxspeed tag missing
+          const hw = best.tags.highway || '';
+          let estimated = false;
+          if (kmh === null && hw) {
+            if (hw === 'motorway') { kmh = 110; estimated = true; }
+            else if (hw === 'trunk' || hw === 'primary') { kmh = 100; estimated = true; }
+            else if (hw === 'secondary') { kmh = 80; estimated = true; }
+            else if (hw === 'tertiary' || hw === 'unclassified') { kmh = 80; estimated = true; }
+            else if (hw === 'residential') { kmh = 50; estimated = true; }
+          }
+          payload = {
+            available: kmh !== null,
+            speedLimitKmh: kmh,
+            speedLimitRaw: raw || (kmh !== null ? `${kmh} km/h` : null),
+            estimated,
+            roadName: best.tags.name || best.tags.ref || '',
+            highwayType: hw,
+          };
+        }
+        break;
+      } catch {
+        // try next mirror
+      }
+    }
+
+    if (speedLimitCache.size > 400) speedLimitCache.clear();
+    speedLimitCache.set(cacheKey, { ts: Date.now(), data: payload });
+    res.json(payload);
+  });
+
   app.get('/api/v1/land/search', async (req, res) => {
     try {
       const lsdQuery = String(req.query.lsd || '').trim();

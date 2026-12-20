@@ -78,6 +78,7 @@ import {
 import {
   lookupLsdExact,
   reverseLsdExact,
+  gpsToLsd,
   boxToPolygonCoords,
   type LsdResult,
 } from '../engine/lsdConverter.ts';
@@ -484,6 +485,21 @@ function formatArea(m2: number): string {
   return `${(m2 / 1_000_000).toFixed(3)} km² (${(m2 / 10000).toFixed(1)} ha)`;
 }
 
+function computeBearingDeg(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const p1 = toRad(lat1);
+  const p2 = toRad(lat2);
+  const dL = toRad(lng2 - lng1);
+  const y = Math.sin(dL) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dL);
+  return Math.round(((Math.atan2(y, x) * 180) / Math.PI + 360) % 360);
+}
+
+function bearingToCompass(deg: number): string {
+  const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  return dirs[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+}
+
 export function MapViewer({
   datasets,
   setDatasets,
@@ -534,6 +550,11 @@ export function MapViewer({
   const uploadPhotoInputRef = useRef<HTMLInputElement>(null);
   const photoTargetRef = useRef<'gps' | 'selected' | { savedLocId: string }>('gps');
   const gpsWatchIdRef = useRef<number | null>(null);
+  const gpsHeartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const gpsWakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const lastGpsFixRef = useRef<{ lat: number; lng: number; ts: number } | null>(null);
+  const lastSpeedLimitRef = useRef<{ lat: number; lng: number; ts: number }>({ lat: 0, lng: 0, ts: 0 });
+  const gpsTrackCountRef = useRef<number>(1);
   const gpsGroupRef = useRef<L.FeatureGroup | null>(null);
   const lastFittedKeyRef = useRef<string>('');
 
@@ -793,6 +814,15 @@ export function MapViewer({
   const [gpsNoteText, setGpsNoteText] = useState('');
   const [gpsPendingPhoto, setGpsPendingPhoto] = useState<string | null>(null);
   const [gpsLastLsd, setGpsLastLsd] = useState<string>('');
+  const [gpsSpeedKmh, setGpsSpeedKmh] = useState<number>(0);
+  const [gpsMaxSpeedKmh, setGpsMaxSpeedKmh] = useState<number>(0);
+  const [gpsHeadingDeg, setGpsHeadingDeg] = useState<number | null>(null);
+  const [gpsCompass, setGpsCompass] = useState<string>('');
+  const [gpsSpeedLimit, setGpsSpeedLimit] = useState<{
+    kmh: number | null;
+    roadName: string;
+    estimated?: boolean;
+  } | null>(null);
 
   // Offline Field Cache
   const [offlineDrawerOpen, setOfflineDrawerOpen] = useState(false);
@@ -1150,13 +1180,122 @@ export function MapViewer({
     }
   };
 
-  // Live GPS Breadcrumb Recorder handlers
+  // Live GPS Breadcrumb Recorder handlers (resilient watchPosition + 4s heartbeat + live LSD, speed, direction & speed limit)
+  const stopGpsWatchers = () => {
+    if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+    if (gpsHeartbeatRef.current !== null) {
+      clearInterval(gpsHeartbeatRef.current);
+      gpsHeartbeatRef.current = null;
+    }
+    if (gpsWakeLockRef.current) {
+      gpsWakeLockRef.current.release().catch(() => {});
+      gpsWakeLockRef.current = null;
+    }
+  };
+
+  const processGpsPosition = (pos: GeolocationPosition) => {
+    const lat = pos.coords.latitude;
+    const lng = pos.coords.longitude;
+    const now = Date.now();
+
+    // Always update live coordinates readout immediately
+    setCursorCoords((prev) => ({ ...prev, lat, lng }));
+
+    // 1. Instant local LSD update (0 ms, works offline while driving!)
+    let instantLsd = '';
+    try {
+      const localLsd = gpsToLsd(lat, lng);
+      if (localLsd?.parsed?.normalized) {
+        instantLsd = localLsd.parsed.normalized;
+        setGpsLastLsd(instantLsd);
+      }
+    } catch {
+      // ignore
+    }
+    // Upgrade with exact official ATS polygon asynchronously when online
+    reverseLsdExact(lat, lng)
+      .then((rev) => {
+        if (rev?.parsed?.normalized) setGpsLastLsd(rev.parsed.normalized);
+      })
+      .catch(() => {});
+
+    // 2. Speed (km/h) & Direction Traveled (bearing ° + compass)
+    const prevFix = lastGpsFixRef.current;
+    let speedKmh = 0;
+    if (typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0) {
+      speedKmh = pos.coords.speed * 3.6;
+    } else if (prevFix && now - prevFix.ts >= 800) {
+      const distM = L.latLng(prevFix.lat, prevFix.lng).distanceTo(L.latLng(lat, lng));
+      const dtSec = (now - prevFix.ts) / 1000;
+      if (distM >= 3 && dtSec > 0) {
+        speedKmh = (distM / dtSec) * 3.6;
+      }
+    }
+    if (speedKmh < 1.8) speedKmh = 0;
+    const roundedSpeed = Math.round(speedKmh);
+    setGpsSpeedKmh(roundedSpeed);
+    setGpsMaxSpeedKmh((m) => Math.max(m, roundedSpeed));
+
+    let heading: number | null = null;
+    if (
+      typeof pos.coords.heading === 'number' &&
+      Number.isFinite(pos.coords.heading) &&
+      speedKmh >= 2
+    ) {
+      heading = Math.round(((pos.coords.heading % 360) + 360) % 360);
+    } else if (prevFix) {
+      const movedM = L.latLng(prevFix.lat, prevFix.lng).distanceTo(L.latLng(lat, lng));
+      if (movedM >= 5) {
+        heading = computeBearingDeg(prevFix.lat, prevFix.lng, lat, lng);
+      }
+    }
+    if (heading !== null) {
+      setGpsHeadingDeg(heading);
+      setGpsCompass(bearingToCompass(heading));
+    }
+
+    lastGpsFixRef.current = { lat, lng, ts: now };
+
+    // 3. Query posted Speed Limit & Road Name (throttled to every 10s or 150m)
+    const lastSL = lastSpeedLimitRef.current;
+    const movedSinceSL =
+      lastSL.ts === 0
+        ? 9999
+        : L.latLng(lastSL.lat, lastSL.lng).distanceTo(L.latLng(lat, lng));
+    if (now - lastSL.ts > 10000 || movedSinceSL > 150) {
+      lastSpeedLimitRef.current = { lat, lng, ts: now };
+      fetch(`/api/v1/roads/speed-limit?lat=${lat.toFixed(5)}&lng=${lng.toFixed(5)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { available?: boolean; speedLimitKmh?: number | null; roadName?: string; estimated?: boolean } | null) => {
+          if (data) {
+            setGpsSpeedLimit({
+              kmh: data.speedLimitKmh ?? null,
+              roadName: data.roadName || '',
+              estimated: data.estimated,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 4. Append breadcrumb point (every >= 4m moved, or very first point)
+    setGpsPoints((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && L.latLng(last.lat, last.lng).distanceTo(L.latLng(lat, lng)) < 4) {
+        return prev;
+      }
+      return [...prev, { lat, lng, lsd: instantLsd, time: new Date().toISOString() }];
+    });
+
+    mapRef.current?.panTo([lat, lng], { animate: true });
+  };
+
   const handleToggleGpsRecording = () => {
     if (gpsRecording) {
-      if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
-        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
-        gpsWatchIdRef.current = null;
-      }
+      stopGpsWatchers();
       setGpsRecording(false);
       notify(`Stopped GPS recording (${gpsPoints.length} points logged).`);
       return;
@@ -1166,34 +1305,46 @@ export function MapViewer({
       return;
     }
     setGpsRecording(true);
-    notify('Recording live GPS track & auto-LSD...');
+    lastGpsFixRef.current = null;
+    lastSpeedLimitRef.current = { lat: 0, lng: 0, ts: 0 };
+    notify('Recording live GPS track, speed, heading, speed limit & auto-LSD...');
+
+    // Keep phone screen awake while driving/recording when supported
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const wl = (navigator as any).wakeLock;
+      if (wl?.request) {
+        wl.request('screen')
+          .then((lock: { release: () => Promise<void> }) => {
+            gpsWakeLockRef.current = lock;
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+
     gpsWatchIdRef.current = navigator.geolocation.watchPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        let lsdStr = '';
-        try {
-          const rev = await reverseLsdExact(lat, lng);
-          if (rev) {
-            lsdStr = rev.parsed.normalized;
-            setGpsLastLsd(lsdStr);
-          }
-        } catch {
-          // ignore
-        }
-        setGpsPoints((prev) => {
-          const last = prev[prev.length - 1];
-          if (last && Math.hypot(last.lat - lat, last.lng - lng) < 0.00004) return prev;
-          return [...prev, { lat, lng, lsd: lsdStr, time: new Date().toISOString() }];
-        });
-        mapRef.current?.panTo([lat, lng], { animate: true });
-      },
+      (pos) => processGpsPosition(pos),
       (err) => {
-        notify(`GPS error: ${err.message}`);
-        setGpsRecording(false);
+        // Only stop on explicit permission denial; keep running through temporary signal timeouts!
+        if (err.code === 1) {
+          stopGpsWatchers();
+          setGpsRecording(false);
+          notify('GPS permission denied — allow location access in browser settings.');
+        }
       },
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 }
     );
+
+    // Backup 4-second GPS heartbeat in case mobile Safari/Chrome throttles watchPosition
+    gpsHeartbeatRef.current = setInterval(() => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => processGpsPosition(pos),
+        () => {},
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+      );
+    }, 4000);
   };
 
   const handleDropFieldPin = async () => {
@@ -1227,6 +1378,8 @@ export function MapViewer({
 
   const buildGpsTrackDataset = (): ParsedDataset | null => {
     const features: GeoFeature[] = [];
+    const trackNum = gpsTrackCountRef.current;
+    const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     if (gpsPoints.length >= 2) {
       const distM = polylineLengthMeters(gpsPoints.map((p) => L.latLng(p.lat, p.lng)));
       features.push({
@@ -1236,11 +1389,32 @@ export function MapViewer({
           coordinates: gpsPoints.map((p) => [p.lng, p.lat]),
         },
         properties: {
-          Name: `GPS Track (${new Date().toLocaleDateString()})`,
+          Name: `GPS Track #${trackNum} (${timeLabel})`,
           Distance: formatDistance(distM),
           Points: gpsPoints.length,
+          Max_Speed_kmh: gpsMaxSpeedKmh,
+          Direction: gpsCompass ? `${gpsCompass} (${gpsHeadingDeg ?? 0}°)` : '—',
+          Speed_Limit_kmh: gpsSpeedLimit?.kmh ?? '—',
           Start_LSD: gpsPoints[0]?.lsd || '',
           End_LSD: gpsPoints[gpsPoints.length - 1]?.lsd || '',
+        },
+      });
+    } else if (gpsPoints.length === 1) {
+      const pt = gpsPoints[0];
+      features.push({
+        type: 'Feature',
+        geometry: {
+          type: 'Point',
+          coordinates: [pt.lng, pt.lat],
+        },
+        properties: {
+          Name: `GPS Track #${trackNum} (${timeLabel})`,
+          LSD: pt.lsd || gpsLastLsd || '',
+          Speed_kmh: gpsSpeedKmh,
+          Direction: gpsCompass ? `${gpsCompass} (${gpsHeadingDeg ?? 0}°)` : '—',
+          Latitude: Number(pt.lat.toFixed(6)),
+          Longitude: Number(pt.lng.toFixed(6)),
+          Recorded_At: pt.time,
         },
       });
     }
@@ -1262,13 +1436,13 @@ export function MapViewer({
     const fc = { type: 'FeatureCollection' as const, features };
     const firstPinName = gpsNotes[0]?.note?.trim();
     const gpsLayerName =
-      gpsPoints.length < 2 && gpsNotes.length === 1 && firstPinName
+      gpsPoints.length === 0 && gpsNotes.length === 1 && firstPinName
         ? firstPinName
-        : gpsPoints.length < 2 && gpsNotes.length > 1 && firstPinName
+        : gpsPoints.length === 0 && gpsNotes.length > 1 && firstPinName
         ? `${firstPinName} (+${gpsNotes.length - 1} more)`
-        : `Field Track & Pins (${features.length})`;
+        : `GPS Track #${trackNum} (${timeLabel})`;
     return {
-      id: `gps-track-${Date.now()}`,
+      id: `gps-track-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: gpsLayerName,
       sourceFormat: 'GPS Field Track',
       dataType: 'vector',
@@ -1276,7 +1450,7 @@ export function MapViewer({
       geojson: fc,
       featureCount: features.length,
       geometryTypes: Array.from(new Set(features.map((f) => f.geometry?.type || 'Point'))),
-      columns: ['Name', 'LSD', 'Distance', 'Latitude', 'Longitude', 'Recorded_At'],
+      columns: ['Name', 'LSD', 'Distance', 'Max_Speed_kmh', 'Direction', 'Speed_Limit_kmh', 'Latitude', 'Longitude', 'Recorded_At'],
       bbox: computeBbox(fc),
       warnings: [],
     };
@@ -1295,7 +1469,19 @@ export function MapViewer({
       [ds.id]: { color: '#06b6d4', weight: 4, pointIcon: 'pin' },
     }));
     setSelectedTableId(ds.id);
-    notify(`Saved "${ds.name}" to Active Layers!`);
+    if (isAuthenticated) {
+      fetch('/api/v1/datasets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ds),
+      }).catch(() => {});
+    }
+    // Increment track counter and clear buffer so Track #2, #3... start fresh & always save!
+    gpsTrackCountRef.current += 1;
+    setGpsPoints([]);
+    setGpsNotes([]);
+    setGpsMaxSpeedKmh(0);
+    notify(`Saved "${ds.name}" to Active Layers! Ready for next track.`);
   };
 
   const handleExportGpsTrack = async (fmt: 'kmz' | 'gpx' | 'csv') => {
@@ -1727,9 +1913,7 @@ export function MapViewer({
     ro.observe(mapElRef.current);
 
     return () => {
-      if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
-        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
-      }
+      stopGpsWatchers();
       ro.disconnect();
       map.remove();
       mapRef.current = null;
@@ -4187,6 +4371,33 @@ export function MapViewer({
 
               <div className="grid grid-cols-3 gap-1.5 text-center">
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                  <div className="text-[10px] text-slate-500 uppercase font-bold">Speed</div>
+                  <div
+                    className={`text-xs font-mono font-extrabold ${
+                      gpsSpeedLimit?.kmh && gpsSpeedKmh > gpsSpeedLimit.kmh + 5
+                        ? 'text-rose-600'
+                        : 'text-slate-900'
+                    }`}
+                  >
+                    {gpsSpeedKmh} km/h
+                  </div>
+                </div>
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                  <div className="text-[10px] text-slate-500 uppercase font-bold">Direction</div>
+                  <div className="text-xs font-mono font-extrabold text-sky-700">
+                    {gpsCompass ? `${gpsCompass} ${gpsHeadingDeg ?? 0}°` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-white border-2 border-slate-900 p-1.5">
+                  <div className="text-[8px] text-slate-900 uppercase font-black leading-none">MAX</div>
+                  <div className="text-sm font-mono font-black text-slate-900 leading-tight">
+                    {gpsSpeedLimit?.kmh ?? '—'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
                   <div className="text-[10px] text-slate-500 uppercase font-bold">Points</div>
                   <div className="text-xs font-mono font-extrabold text-slate-900">{gpsPoints.length}</div>
                 </div>
@@ -4206,10 +4417,23 @@ export function MapViewer({
                 </div>
               </div>
 
-              {gpsLastLsd && (
-                <div className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] font-mono font-bold text-sky-900 flex items-center justify-between">
-                  <span>Current LSD:</span>
-                  <span>{gpsLastLsd}</span>
+              {(gpsLastLsd || gpsSpeedLimit?.roadName) && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] font-mono font-bold text-sky-900 space-y-0.5">
+                  {gpsLastLsd && (
+                    <div className="flex items-center justify-between">
+                      <span>Current LSD:</span>
+                      <span>{gpsLastLsd}</span>
+                    </div>
+                  )}
+                  {gpsSpeedLimit?.roadName && (
+                    <div className="flex items-center justify-between text-[10px] text-slate-600 font-sans">
+                      <span>Road:</span>
+                      <span className="font-semibold truncate max-w-[160px]">
+                        {gpsSpeedLimit.roadName}
+                        {gpsSpeedLimit.estimated ? ' (est.)' : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4661,8 +4885,59 @@ export function MapViewer({
             </div>
           )}
 
-          {/* Bottom-Left Live Coordinates, Weather & Snow Depth HUD */}
-          <div className="absolute bottom-20 md:bottom-4 left-3 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-1.5rem)]">
+          {/* Live Driving Telemetry HUD (shown on map while GPS Recording is active) */}
+          {gpsRecording && (
+            <div className="absolute top-[5.2rem] left-1/2 -translate-x-1/2 z-[430] pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded-2xl bg-slate-950/92 backdrop-blur-md text-white shadow-xl border border-cyan-400/40 max-w-[94vw]">
+              {/* Live Speed */}
+              <div className="flex items-baseline gap-1 pr-2 border-r border-white/15">
+                <span
+                  className={`text-lg font-mono font-black leading-none ${
+                    gpsSpeedLimit?.kmh && gpsSpeedKmh > gpsSpeedLimit.kmh + 5
+                      ? 'text-rose-400'
+                      : 'text-emerald-400'
+                  }`}
+                >
+                  {gpsSpeedKmh}
+                </span>
+                <span className="text-[9px] font-bold text-slate-400 uppercase">km/h</span>
+              </div>
+
+              {/* Official-style Speed Limit Sign */}
+              {gpsSpeedLimit?.kmh && (
+                <div
+                  className="px-1.5 py-0.5 rounded-md bg-white text-slate-950 border-2 border-slate-900 text-center leading-none shrink-0"
+                  title={gpsSpeedLimit.roadName ? `${gpsSpeedLimit.roadName} speed limit` : 'Speed limit'}
+                >
+                  <div className="text-[7px] font-black uppercase">MAX</div>
+                  <div className="text-xs font-mono font-black">{gpsSpeedLimit.kmh}</div>
+                </div>
+              )}
+
+              {/* Direction Traveled */}
+              <div className="flex items-center gap-1 text-xs font-mono font-bold text-sky-300 shrink-0">
+                <Navigation
+                  className="w-3.5 h-3.5 text-sky-400 transition-transform"
+                  style={{
+                    transform: `rotate(${(gpsHeadingDeg ?? 0) - 45}deg)`,
+                  }}
+                />
+                <span>{gpsCompass || '—'}</span>
+                {gpsHeadingDeg !== null && (
+                  <span className="text-[10px] text-slate-400 hidden sm:inline">{gpsHeadingDeg}°</span>
+                )}
+              </div>
+
+              {/* Live Auto-Updating LSD */}
+              {gpsLastLsd && (
+                <div className="pl-2 border-l border-white/15 font-mono text-[11px] font-extrabold text-amber-300 truncate max-w-[120px]">
+                  {gpsLastLsd}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Bottom-Left Live Coordinates, Weather & Snow Depth HUD (leaves room for GEO Dude on right) */}
+          <div className="absolute bottom-20 md:bottom-4 left-3 right-16 sm:right-44 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none">
             <div className="px-2.5 py-1 rounded-lg bg-slate-900/80 backdrop-blur-xs text-white font-mono text-[10px] sm:text-[11px]">
               {cursorCoords.lat.toFixed(5)}, {cursorCoords.lng.toFixed(5)} • Z{cursorCoords.zoom} • WGS 84
             </div>
