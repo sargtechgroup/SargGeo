@@ -29,16 +29,15 @@ jobs:
           npm ci
           npm run build
 
-      - name: Package release bundle
+      - name: Zip deployment package
         run: |
-          mkdir -p release
-          cp -r dist server src package.json package-lock.json tsconfig.json tsconfig.app.json tsconfig.node.json node_modules release/
+          zip -qr release.zip dist server src package.json package-lock.json tsconfig.json tsconfig.app.json tsconfig.node.json node_modules
 
       - name: Upload artifact for deployment job
         uses: actions/upload-artifact@v4
         with:
           name: node-app
-          path: release/
+          path: release.zip
 
   deploy:
     runs-on: ubuntu-latest
@@ -60,10 +59,14 @@ jobs:
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_99549444482F462B8F6E61BFB02F850C }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_4CC6E15DE4B44B0CA4E600AEE5284592 }}
 
+      - name: Configure Azure Web App for Node.js 22 LTS
+        run: |
+          az webapp config set --resource-group rg-my-webapp-c8fd0bc3 --name my-webapp-c8fd0bc3 --linux-fx-version "NODE|22-lts" --startup-file "npm start" || true
+
       - name: Deploy to Azure Web App
         id: deploy-to-webapp
         uses: azure/webapps-deploy@v3
         with:
           app-name: 'my-webapp-c8fd0bc3'
           slot-name: 'Production'
-          package: .
+          package: release.zip
