@@ -15,6 +15,11 @@ import {
 } from 'lucide-react';
 import { gpsToLsd, lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
+import {
+  HazmatSdsSection,
+  HazmatSdsBadges,
+  type SdsSheetItem,
+} from './HazmatSdsSection.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -50,6 +55,9 @@ interface DeliveryJob {
   dropoffLat: number | null;
   dropoffLng: number | null;
   itemDescription: string;
+  placardsRequired?: boolean;
+  placardClasses?: string;
+  sdsSheets?: SdsSheetItem[];
   status: string;
   trackedKm: number;
   invoiceTotal: number;
@@ -90,6 +98,9 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
   // Quick dispatch assignment fields
   const [customerName, setCustomerName] = useState('');
   const [itemDescription, setItemDescription] = useState('');
+  const [placardsRequired, setPlacardsRequired] = useState(false);
+  const [placardClasses, setPlacardClasses] = useState('');
+  const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
   const [selectedDriverId, setSelectedDriverId] = useState<string>('');
   const [assigning, setAssigning] = useState(false);
 
@@ -456,6 +467,9 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
           dropoffLsd: dropoffLoc?.lsd || pickupLoc?.lsd || '',
           dropoffLat: dropoffLoc?.lat ?? pickupLoc?.lat ?? null,
           dropoffLng: dropoffLoc?.lng ?? pickupLoc?.lng ?? null,
+          placardsRequired,
+          placardClasses: placardClasses.trim(),
+          sdsSheets,
           trackedKm: estKm,
           trackedHours: estHours,
         }),
@@ -467,6 +481,9 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
       }
       setCustomerName('');
       setItemDescription('');
+      setPlacardsRequired(false);
+      setPlacardClasses('');
+      setSdsSheets([]);
       setPickupLoc(null);
       setDropoffLoc(null);
       setPickupQuery('');
@@ -633,6 +650,17 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
             />
           </div>
 
+          {/* TDG Placards Required & SDS Sheets (Compact) */}
+          <HazmatSdsSection
+            placardsRequired={placardsRequired}
+            onPlacardsRequiredChange={setPlacardsRequired}
+            placardClasses={placardClasses}
+            onPlacardClassesChange={setPlacardClasses}
+            sdsSheets={sdsSheets}
+            onSdsSheetsChange={setSdsSheets}
+            compact
+          />
+
           {/* Assign Driver / Team Member */}
           <div className="space-y-1">
             <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -689,6 +717,11 @@ export function DeliveryMap({ user, onOpenAuth }: DeliveryMapProps) {
                 <div className="text-[10px] text-slate-600 truncate">
                   Dropoff: {job.dropoffAddress || job.dropoffLsd || '—'}
                 </div>
+                <HazmatSdsBadges
+                  placardsRequired={job.placardsRequired}
+                  placardClasses={job.placardClasses}
+                  sdsSheets={job.sdsSheets}
+                />
                 <div className="flex gap-1.5">
                   <select
                     defaultValue=""

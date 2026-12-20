@@ -4766,10 +4766,42 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'standard';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_company TEXT NOT NULL DEFAULT '';
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_by_email TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS placards_required BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS placard_classes TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS sds_sheets JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS driver_ack_at TIMESTAMPTZ;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
     `);
     deliveryTablesReady = true;
+  }
+
+  function normalizeSdsSheets(raw: unknown) {
+    if (!Array.isArray(raw)) return [];
+    const out: { id: string; name: string; mimeType: string; dataUrl?: string; url?: string; sizeBytes?: number }[] = [];
+    for (let i = 0; i < Math.min(raw.length, 6); i++) {
+      const item = raw[i];
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const name = String(r.name || `SDS Sheet ${i + 1}`).trim().slice(0, 140);
+      const mimeType = String(r.mimeType || 'application/pdf').slice(0, 80);
+      const dataUrl = typeof r.dataUrl === 'string' && r.dataUrl.startsWith('data:') && r.dataUrl.length <= 4_500_000
+        ? r.dataUrl
+        : undefined;
+      const url = typeof r.url === 'string' && /^https?:\/\//i.test(r.url.trim())
+        ? r.url.trim().slice(0, 500)
+        : undefined;
+      if (!dataUrl && !url) continue;
+      out.push({
+        id: String(r.id || `sds-${Date.now()}-${i}`).slice(0, 64),
+        name,
+        mimeType,
+        ...(dataUrl ? { dataUrl } : {}),
+        ...(url ? { url } : {}),
+        ...(Number.isFinite(Number(r.sizeBytes)) ? { sizeBytes: Number(r.sizeBytes) } : {}),
+      });
+    }
+    return out;
   }
 
   const DEFAULT_COMPANY_PRICING = {
@@ -5019,6 +5051,10 @@ export function createApiApp() {
         priority: String(d.priority || 'standard'),
         requestedByCompany: String(d.requested_by_company || ''),
         requestedByEmail: String(d.requested_by_email || ''),
+        placardsRequired: Boolean(d.placards_required),
+        placardClasses: String(d.placard_classes || ''),
+        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
+        driverAckAt: d.driver_ack_at || null,
         status: String(d.status || 'dispatched'),
         ratePerKm: Number(d.rate_per_km || 0),
         ratePerHour: Number(d.rate_per_hour || 0),
@@ -5261,12 +5297,17 @@ export function createApiApp() {
       const seq = String(Date.now()).slice(-5);
       const invoiceNumber = `INV-${year}-${seq}`;
 
+      const placardsRequired = Boolean(b.placardsRequired);
+      const placardClasses = String(b.placardClasses || '').trim().slice(0, 240);
+      const sdsSheets = normalizeSdsSheets(b.sdsSheets);
+
       const ins = await pool.query(
         `INSERT INTO deliveries (
           subscription_id, company_name, invoice_number, created_by_user_id, assigned_user_id,
           customer_name, customer_contact, pickup_address, pickup_lsd, pickup_lat, pickup_lng,
           dropoff_address, dropoff_lsd, dropoff_lat, dropoff_lng,
           item_description, notes, po_number, priority, requested_by_company, requested_by_email,
+          placards_required, placard_classes, sds_sheets, driver_ack_at,
           status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
           tracked_km, tracked_hours, invoice_total
         ) VALUES (
@@ -5274,8 +5315,9 @@ export function createApiApp() {
           $6, $7, $8, $9, $10, $11,
           $12, $13, $14, $15,
           $16, $17, $18, $19, $20, $21,
-          $22, $23, $24, $25, $26,
-          $27, $28, $29
+          $22, $23, $24::jsonb, $25,
+          $26, $27, $28, $29, $30,
+          $31, $32, $33
         ) RETURNING id, invoice_number, created_at`,
         [
           sub ? Number(sub.id) : null,
@@ -5299,6 +5341,10 @@ export function createApiApp() {
           String(b.priority || 'standard').slice(0, 24),
           String(b.requestedByCompany || myOrg || customerName).slice(0, 140),
           String(b.requestedByEmail || user.email || '').slice(0, 140),
+          placardsRequired,
+          placardClasses,
+          JSON.stringify(sdsSheets),
+          assignedUserId === user.id ? new Date().toISOString() : null,
           assignedUserId ? 'dispatched' : 'pending',
           ratePerKm,
           ratePerHour,
@@ -5358,6 +5404,21 @@ export function createApiApp() {
       }
 
       const invoiceTotal = computeInvoiceTotal(flatFee, trackedKm, ratePerKm, trackedHours, ratePerHour, taxRate);
+      const placardsRequired = b.placardsRequired !== undefined ? Boolean(b.placardsRequired) : Boolean(cur.placards_required);
+      const placardClasses = b.placardClasses !== undefined ? String(b.placardClasses || '').trim().slice(0, 240) : String(cur.placard_classes || '');
+      const sdsSheets = b.sdsSheets !== undefined ? normalizeSdsSheets(b.sdsSheets) : (Array.isArray(cur.sds_sheets) ? cur.sds_sheets : []);
+
+      let driverAckAt = cur.driver_ack_at || null;
+      const reassignedToDifferentUser =
+        b.assignedUserId !== undefined &&
+        assignedUserId !== null &&
+        Number(assignedUserId) !== Number(cur.assigned_user_id || 0);
+      if (reassignedToDifferentUser) {
+        driverAckAt = Number(assignedUserId) === user.id ? new Date().toISOString() : null;
+      }
+      if (b.acknowledge === true || (status === 'en_route' && Number(assignedUserId) === user.id)) {
+        driverAckAt = new Date().toISOString();
+      }
 
       await pool.query(
         `UPDATE deliveries
@@ -5372,12 +5433,33 @@ export function createApiApp() {
              invoice_total = $10,
              started_at = $11,
              completed_at = $12,
+             placards_required = $13,
+             placard_classes = $14,
+             sds_sheets = $15::jsonb,
+             driver_ack_at = $16,
              updated_at = NOW()
          WHERE id = $1`,
-        [jobId, status, assignedUserId, trackedKm, trackedHours, ratePerKm, ratePerHour, flatFee, taxRate, invoiceTotal, startedAt, completedAt]
+        [
+          jobId,
+          status,
+          assignedUserId,
+          trackedKm,
+          trackedHours,
+          ratePerKm,
+          ratePerHour,
+          flatFee,
+          taxRate,
+          invoiceTotal,
+          startedAt,
+          completedAt,
+          placardsRequired,
+          placardClasses,
+          JSON.stringify(sdsSheets),
+          driverAckAt,
+        ]
       );
 
-      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal });
+      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update delivery.' });
     }
@@ -5396,6 +5478,61 @@ export function createApiApp() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete delivery.' });
+    }
+  });
+
+  // Live Phone / PWA Pickup Assignment Alerts for the logged-in team member
+  app.get('/api/v1/modules/delivery/my-assignments', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const rows = await pool.query(
+        `SELECT d.*,
+                cu.display_name AS created_by_name
+         FROM deliveries d
+         LEFT JOIN users cu ON cu.id = d.created_by_user_id
+         WHERE d.assigned_user_id = $1
+           AND d.status IN ('dispatched', 'pending', 'en_route')
+           AND d.driver_ack_at IS NULL
+         ORDER BY d.updated_at DESC, d.created_at DESC
+         LIMIT 10`,
+        [user.id]
+      );
+      const assignments = rows.rows.map((d) => ({
+        id: Number(d.id),
+        companyName: String(d.company_name || ''),
+        invoiceNumber: String(d.invoice_number || ''),
+        createdByName: String(d.created_by_name || 'Dispatch'),
+        customerName: String(d.customer_name || ''),
+        customerContact: String(d.customer_contact || ''),
+        pickupAddress: String(d.pickup_address || ''),
+        pickupLsd: String(d.pickup_lsd || ''),
+        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+        dropoffAddress: String(d.dropoff_address || ''),
+        dropoffLsd: String(d.dropoff_lsd || ''),
+        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+        itemDescription: String(d.item_description || ''),
+        notes: String(d.notes || ''),
+        poNumber: String(d.po_number || ''),
+        priority: String(d.priority || 'standard'),
+        placardsRequired: Boolean(d.placards_required),
+        placardClasses: String(d.placard_classes || ''),
+        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
+        status: String(d.status || 'dispatched'),
+        trackedKm: Number(d.tracked_km || 0),
+        trackedHours: Number(d.tracked_hours || 0),
+        createdAt: d.created_at,
+      }));
+      res.json({ assignments });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check assignments.' });
     }
   });
 
@@ -5470,6 +5607,9 @@ export function createApiApp() {
         priority: String(d.priority || 'standard'),
         requestedByCompany: String(d.requested_by_company || ''),
         requestedByEmail: String(d.requested_by_email || ''),
+        placardsRequired: Boolean(d.placards_required),
+        placardClasses: String(d.placard_classes || ''),
+        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
         status: String(d.status || 'pending'),
         ratePerKm: Number(d.rate_per_km || 0),
         ratePerHour: Number(d.rate_per_hour || 0),
@@ -5547,12 +5687,17 @@ export function createApiApp() {
       const seq = String(Date.now()).slice(-5);
       const invoiceNumber = `REQ-${year}-${seq}`;
 
+      const placardsRequired = Boolean(b.placardsRequired);
+      const placardClasses = String(b.placardClasses || '').trim().slice(0, 240);
+      const sdsSheets = normalizeSdsSheets(b.sdsSheets);
+
       const ins = await pool.query(
         `INSERT INTO deliveries (
           subscription_id, company_name, invoice_number, created_by_user_id, assigned_user_id,
           customer_name, customer_contact, pickup_address, pickup_lsd, pickup_lat, pickup_lng,
           dropoff_address, dropoff_lsd, dropoff_lat, dropoff_lng,
           item_description, notes, po_number, priority, requested_by_company, requested_by_email,
+          placards_required, placard_classes, sds_sheets,
           status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
           tracked_km, tracked_hours, invoice_total
         ) VALUES (
@@ -5560,8 +5705,9 @@ export function createApiApp() {
           $5, $6, $7, $8, $9, $10,
           $11, $12, $13, $14,
           $15, $16, $17, $18, $19, $20,
-          'pending', $21, $22, $23, $24,
-          $25, $26, $27
+          $21, $22, $23::jsonb,
+          'pending', $24, $25, $26, $27,
+          $28, $29, $30
         ) RETURNING id, invoice_number, created_at`,
         [
           subId,
@@ -5584,6 +5730,9 @@ export function createApiApp() {
           priority,
           customerName.slice(0, 140),
           String(b.requestedByEmail || user.email || '').slice(0, 140),
+          placardsRequired,
+          placardClasses,
+          JSON.stringify(sdsSheets),
           ratePerKm,
           ratePerHour,
           flatFee,

@@ -23,6 +23,11 @@ import {
   DEFAULT_COMPANY_PRICING_CONFIG,
   type CompanyPricingConfig,
 } from './CompanyPricingPanel.tsx';
+import {
+  HazmatSdsSection,
+  HazmatSdsBadges,
+  type SdsSheetItem,
+} from './HazmatSdsSection.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface PortalDelivery {
@@ -52,6 +57,9 @@ interface PortalDelivery {
   priority: string;
   requestedByCompany: string;
   requestedByEmail: string;
+  placardsRequired?: boolean;
+  placardClasses?: string;
+  sdsSheets?: SdsSheetItem[];
   status: string;
   ratePerKm: number;
   ratePerHour: number;
@@ -115,6 +123,9 @@ export function CompanyDeliveryPortal({
   const [dropoffLsd, setDropoffLsd] = useState('');
   const [itemDescription, setItemDescription] = useState('');
   const [notes, setNotes] = useState('');
+  const [placardsRequired, setPlacardsRequired] = useState(false);
+  const [placardClasses, setPlacardClasses] = useState('');
+  const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
   const [estHours, setEstHours] = useState('1.5');
   const [roadRoute, setRoadRoute] = useState<RoadRouteResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -282,6 +293,9 @@ export function CompanyDeliveryPortal({
           dropoffLng: dropoffCoords?.lng ?? null,
           itemDescription: itemDescription.trim(),
           notes: notes.trim(),
+          placardsRequired,
+          placardClasses: placardClasses.trim(),
+          sdsSheets,
           ratePerKm: liveEstimate.ratePerKm,
           ratePerHour: liveEstimate.ratePerHour,
           flatFee: liveEstimate.flatFee,
@@ -302,6 +316,9 @@ export function CompanyDeliveryPortal({
       setDropoffLsd('');
       setItemDescription('');
       setNotes('');
+      setPlacardsRequired(false);
+      setPlacardClasses('');
+      setSdsSheets([]);
       flash(`Delivery Request ${data.invoiceNumber} submitted! Dispatch has received it live.`);
       await fetchPortal(true);
       setView('history');
@@ -319,6 +336,9 @@ export function CompanyDeliveryPortal({
     setDropoffLsd(old.dropoffLsd || '');
     setItemDescription(old.itemDescription || '');
     setNotes(old.notes || '');
+    setPlacardsRequired(Boolean(old.placardsRequired));
+    setPlacardClasses(old.placardClasses || '');
+    setSdsSheets(Array.isArray(old.sdsSheets) ? old.sdsSheets : []);
     setPriority((old.priority as 'standard' | 'rush' | 'scheduled') || 'standard');
     setView('form');
     flash(`Loaded saved route from ${old.invoiceNumber} — review and click Submit!`);
@@ -683,6 +703,16 @@ export function CompanyDeliveryPortal({
               />
             </div>
 
+            {/* Section 5: TDG Placards Required & SDS Sheets */}
+            <HazmatSdsSection
+              placardsRequired={placardsRequired}
+              onPlacardsRequiredChange={setPlacardsRequired}
+              placardClasses={placardClasses}
+              onPlacardClassesChange={setPlacardClasses}
+              sdsSheets={sdsSheets}
+              onSdsSheetsChange={setSdsSheets}
+            />
+
             <button
               type="submit"
               disabled={submitting}
@@ -921,6 +951,12 @@ export function CompanyDeliveryPortal({
                       )}
                     </div>
                   </div>
+
+                  <HazmatSdsBadges
+                    placardsRequired={job.placardsRequired}
+                    placardClasses={job.placardClasses}
+                    sdsSheets={job.sdsSheets}
+                  />
 
                   <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                     <button

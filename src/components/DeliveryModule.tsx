@@ -24,6 +24,11 @@ import {
   DEFAULT_COMPANY_PRICING_CONFIG,
   type CompanyPricingConfig,
 } from './CompanyPricingPanel.tsx';
+import {
+  HazmatSdsSection,
+  HazmatSdsBadges,
+  type SdsSheetItem,
+} from './HazmatSdsSection.tsx';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
 interface TeamMember {
@@ -70,6 +75,9 @@ interface DeliveryJob {
   dropoffLng: number | null;
   itemDescription: string;
   notes: string;
+  placardsRequired?: boolean;
+  placardClasses?: string;
+  sdsSheets?: SdsSheetItem[];
   status: 'pending' | 'dispatched' | 'en_route' | 'delivered' | 'invoiced' | 'canceled';
   ratePerKm: number;
   ratePerHour: number;
@@ -142,6 +150,9 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
   const [dropoffLsd, setDropoffLsd] = useState('');
   const [itemDescription, setItemDescription] = useState('');
   const [notes, setNotes] = useState('');
+  const [placardsRequired, setPlacardsRequired] = useState(false);
+  const [placardClasses, setPlacardClasses] = useState('');
+  const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
   const [assignedUserId, setAssignedUserId] = useState<string>('');
   const [flatFee, setFlatFee] = useState<string>('0');
   const [ratePerKm, setRatePerKm] = useState<string>('2.25');
@@ -364,6 +375,9 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
           dropoffLng,
           itemDescription: itemDescription.trim(),
           notes: notes.trim(),
+          placardsRequired,
+          placardClasses: placardClasses.trim(),
+          sdsSheets,
           assignedUserId: assignedUserId ? Number(assignedUserId) : user?.id,
           flatFee: parseFloat(flatFee) || 0,
           ratePerKm: parseFloat(ratePerKm) || 0,
@@ -386,6 +400,9 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
       setDropoffLsd('');
       setItemDescription('');
       setNotes('');
+      setPlacardsRequired(false);
+      setPlacardClasses('');
+      setSdsSheets([]);
       flash(`Dispatched & saved ${data.invoiceNumber} live to database!`);
       fetchOverview(true);
     } finally {
@@ -448,6 +465,8 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
     </div>
     <div style="text-align:right">
       <strong>Driver:</strong> ${job.assignedName || 'Unassigned'}<br/>
+      ${job.placardsRequired ? `<strong style="color:#b45309">PLACARDS REQUIRED:</strong> ${job.placardClasses || 'Yes'}<br/>` : ''}
+      ${job.sdsSheets && job.sdsSheets.length > 0 ? `<strong>SDS Attached:</strong> ${job.sdsSheets.map((s) => s.name).join(', ')}<br/>` : ''}
       <strong>Pickup:</strong> ${job.pickupAddress || job.pickupLsd || '—'}<br/>
       <strong>Dropoff:</strong> ${job.dropoffAddress || job.dropoffLsd || '—'}
     </div>
@@ -922,6 +941,16 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                   />
                 </div>
 
+                {/* TDG Placards Required & SDS Sheets */}
+                <HazmatSdsSection
+                  placardsRequired={placardsRequired}
+                  onPlacardsRequiredChange={setPlacardsRequired}
+                  placardClasses={placardClasses}
+                  onPlacardClassesChange={setPlacardClasses}
+                  sdsSheets={sdsSheets}
+                  onSdsSheetsChange={setSdsSheets}
+                />
+
                 {/* Invoicing Rates */}
                 <div className="grid grid-cols-4 gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
                   <div>
@@ -1186,6 +1215,12 @@ export function DeliveryModule({ user, onOpenAuth, onLocatePointOnMap, onSubscri
                             <strong>Load:</strong> {job.itemDescription}
                           </div>
                         )}
+
+                        <HazmatSdsBadges
+                          placardsRequired={job.placardsRequired}
+                          placardClasses={job.placardClasses}
+                          sdsSheets={job.sdsSheets}
+                        />
 
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                           <div className="flex items-center gap-1.5">

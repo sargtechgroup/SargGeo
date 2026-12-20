@@ -58,6 +58,7 @@ import { ConnectHub } from './components/ConnectHub.tsx';
 import { DeliveryModule } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
 import { DeliveryMap } from './components/DeliveryMap.tsx';
+import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LegalModal, type LegalTab } from './components/LegalModal.tsx';
@@ -2389,6 +2390,15 @@ export default function App() {
         </div>
         )}
       </nav>
+
+      {/* Global Phone / PWA Incoming Pickup Assignment Alert Popup */}
+      <PickupAssignmentPopup
+        user={authUser}
+        onAcceptPickup={() => {
+          setDeliveryActive(true);
+          selectTab('delivery_map');
+        }}
+      />
 
       {/* Tracking Preview Lightbox */}
       {trackingLightbox && (
