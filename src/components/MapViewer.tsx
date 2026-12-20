@@ -558,6 +558,7 @@ export function MapViewer({
   const gpsTrackCountRef = useRef<number>(1);
   const gpsGroupRef = useRef<L.FeatureGroup | null>(null);
   const liveFeedGroupRef = useRef<L.FeatureGroup | null>(null);
+  const editLineGroupRef = useRef<L.FeatureGroup | null>(null);
   const lastFittedKeyRef = useRef<string>('');
 
   const [basemap, setBasemap] = useState<BasemapKey>('osm');
@@ -862,6 +863,17 @@ export function MapViewer({
     }[]
   >([]);
   const [approvedDatasets, setApprovedDatasets] = useState<ParsedDataset[]>([]);
+
+  // Interactive Web Map GPS Trail / Line Editor (Move vertices, Remove portions, Add portions, Auto-clean spikes)
+  const [editingLine, setEditingLine] = useState<{
+    datasetId: string;
+    featureIdx: number;
+    layerName: string;
+    mode: 'move' | 'add' | 'delete' | 'trim';
+    trimStartIdx: number | null;
+    coords: [number, number][]; // [lat, lng][]
+    history: [number, number][][];
+  } | null>(null);
 
   // Offline Field Cache
   const [offlineDrawerOpen, setOfflineDrawerOpen] = useState(false);
@@ -2057,6 +2069,7 @@ export function MapViewer({
     lsdGroupRef.current = L.featureGroup().addTo(map);
     gpsGroupRef.current = L.featureGroup().addTo(map);
     liveFeedGroupRef.current = L.featureGroup().addTo(map);
+    editLineGroupRef.current = L.featureGroup().addTo(map);
     mapRef.current = map;
     setMapReady(true);
 
@@ -2573,6 +2586,261 @@ export function MapViewer({
       }
     }
   }, [liveTrackers, gpsRecording]);
+
+  // Interactive GPS Trail / Line Editor handlers
+  const startEditingLineLayer = (ds: ParsedDataset, featureIdx = 0) => {
+    const feat = ds.geojson?.features?.[featureIdx];
+    if (!feat?.geometry) return;
+    let rawCoords: number[][] = [];
+    if (feat.geometry.type === 'LineString') {
+      rawCoords = feat.geometry.coordinates as number[][];
+    } else if (feat.geometry.type === 'MultiLineString') {
+      rawCoords = ((feat.geometry.coordinates as number[][][]) || [])[0] || [];
+    }
+    if (rawCoords.length < 2) {
+      notify('This layer does not have an editable line.');
+      return;
+    }
+    const latLngs: [number, number][] = rawCoords.map((c) => [Number(c[1]), Number(c[0])]);
+    setEditingLine({
+      datasetId: ds.id,
+      featureIdx,
+      layerName: ds.name,
+      mode: 'move',
+      trimStartIdx: null,
+      coords: latLngs,
+      history: [],
+    });
+    setSelectedFeature(null);
+    setSidebarOpen(false);
+    notify(`Editing "${ds.name}" — drag points, remove bad portions, or add new segments.`);
+  };
+
+  const handleCleanGpsSpikes = () => {
+    setEditingLine((prev) => {
+      if (!prev || prev.coords.length < 4) return prev;
+      const cleaned: [number, number][] = [prev.coords[0]];
+      let removed = 0;
+      for (let i = 1; i < prev.coords.length - 1; i++) {
+        const a = L.latLng(cleaned[cleaned.length - 1][0], cleaned[cleaned.length - 1][1]);
+        const b = L.latLng(prev.coords[i][0], prev.coords[i][1]);
+        const c = L.latLng(prev.coords[i + 1][0], prev.coords[i + 1][1]);
+        const direct = a.distanceTo(c);
+        const detour = a.distanceTo(b) + b.distanceTo(c);
+        if (detour > Math.max(40, direct * 2.4)) {
+          removed++;
+          continue;
+        }
+        cleaned.push(prev.coords[i]);
+      }
+      cleaned.push(prev.coords[prev.coords.length - 1]);
+      notify(removed > 0 ? `Removed ${removed} bad GPS spike(s).` : 'No major GPS spikes detected.');
+      if (removed === 0) return prev;
+      return {
+        ...prev,
+        history: [...prev.history.slice(-15), prev.coords],
+        coords: cleaned,
+      };
+    });
+  };
+
+  const handleSaveEditedLine = () => {
+    if (!editingLine || editingLine.coords.length < 2) {
+      notify('A line needs at least 2 points.');
+      return;
+    }
+    const newGeoCoords = editingLine.coords.map(([lat, lng]) => [lng, lat]);
+    const distM = polylineLengthMeters(editingLine.coords.map(([lat, lng]) => L.latLng(lat, lng)));
+    let updatedDs: ParsedDataset | null = null;
+
+    skipNextAutoFitRef.current = true;
+    setDatasets((prev) =>
+      prev.map((ds) => {
+        if (ds.id !== editingLine.datasetId || !ds.geojson) return ds;
+        const nextFeatures = ds.geojson.features.map((f, idx) => {
+          if (idx !== editingLine.featureIdx) return f;
+          return {
+            ...f,
+            geometry: { type: 'LineString', coordinates: newGeoCoords },
+            properties: {
+              ...(f.properties || {}),
+              Distance: formatDistance(distM),
+              Points: newGeoCoords.length,
+              Edited_At: new Date().toLocaleString(),
+            },
+          };
+        });
+        const nextFc = { ...ds.geojson, features: nextFeatures };
+        updatedDs = {
+          ...ds,
+          geojson: nextFc,
+          bbox: computeBbox(nextFc),
+        };
+        return updatedDs;
+      })
+    );
+
+    if (isAuthenticated && updatedDs) {
+      fetch('/api/v1/datasets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updatedDs),
+      }).catch(() => {});
+    }
+
+    notify(`Saved edited line "${editingLine.layerName}" (${formatDistance(distM)}).`);
+    setEditingLine(null);
+  };
+
+  // Render interactive editable line, draggable vertex handles, midpoint + handles & map click to add
+  useEffect(() => {
+    const eg = editLineGroupRef.current;
+    const map = mapRef.current;
+    if (!eg || !map) return;
+    eg.clearLayers();
+    if (!editingLine) return;
+
+    // Highlighted editable trail
+    L.polyline(editingLine.coords, {
+      color: '#ec4899',
+      weight: 5,
+      opacity: 0.95,
+    }).addTo(eg);
+
+    // Vertex handles (step if very long trail so UI stays fast)
+    const step = editingLine.coords.length > 120 ? Math.ceil(editingLine.coords.length / 120) : 1;
+    for (let i = 0; i < editingLine.coords.length; i += step) {
+      const idx = i;
+      const [lat, lng] = editingLine.coords[idx];
+      const isTrimStart = editingLine.trimStartIdx === idx;
+      const bg =
+        editingLine.mode === 'delete'
+          ? '#ef4444'
+          : editingLine.mode === 'trim'
+          ? isTrimStart
+            ? '#f59e0b'
+            : '#ec4899'
+          : '#0284c7';
+      const icon = L.divIcon({
+        className: 'bg-transparent border-0',
+        html: `<div style="width:14px;height:14px;border-radius:9999px;background:${bg};border:2.5px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,0.45);cursor:${editingLine.mode === 'move' ? 'grab' : 'pointer'}"></div>`,
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+      });
+      const marker = L.marker([lat, lng], {
+        icon,
+        draggable: editingLine.mode === 'move',
+      });
+
+      if (editingLine.mode === 'move') {
+        marker.on('dragend', () => {
+          const p = marker.getLatLng();
+          setEditingLine((prev) => {
+            if (!prev) return null;
+            const nextCoords = [...prev.coords];
+            nextCoords[idx] = [p.lat, p.lng];
+            return {
+              ...prev,
+              history: [...prev.history.slice(-15), prev.coords],
+              coords: nextCoords,
+            };
+          });
+        });
+      } else if (editingLine.mode === 'delete') {
+        marker.on('click', () => {
+          setEditingLine((prev) => {
+            if (!prev || prev.coords.length <= 2) {
+              notify('Keep at least 2 points in the line.');
+              return prev;
+            }
+            return {
+              ...prev,
+              history: [...prev.history.slice(-15), prev.coords],
+              coords: prev.coords.filter((_, k) => k !== idx),
+            };
+          });
+        });
+      } else if (editingLine.mode === 'trim') {
+        marker.on('click', () => {
+          setEditingLine((prev) => {
+            if (!prev) return null;
+            if (prev.trimStartIdx === null) {
+              notify('Now click the END vertex of the bad portion to cut it out.');
+              return { ...prev, trimStartIdx: idx };
+            }
+            const a = Math.min(prev.trimStartIdx, idx);
+            const b = Math.max(prev.trimStartIdx, idx);
+            const nextCoords = prev.coords.filter((_, k) => k < a || k > b);
+            if (nextCoords.length < 2) {
+              notify('Cannot remove the entire line — leave at least 2 points.');
+              return { ...prev, trimStartIdx: null };
+            }
+            notify(`Removed ${b - a + 1} points from the trail.`);
+            return {
+              ...prev,
+              trimStartIdx: null,
+              history: [...prev.history.slice(-15), prev.coords],
+              coords: nextCoords,
+            };
+          });
+        });
+      }
+
+      marker.addTo(eg);
+
+      // Midpoint '+' handle to insert a new vertex in the middle of the trail (in move/add mode)
+      if (
+        (editingLine.mode === 'move' || editingLine.mode === 'add') &&
+        idx + step < editingLine.coords.length &&
+        editingLine.coords.length <= 80
+      ) {
+        const [lat2, lng2] = editingLine.coords[idx + 1];
+        const midIcon = L.divIcon({
+          className: 'bg-transparent border-0',
+          html: `<div style="width:12px;height:12px;border-radius:9999px;background:rgba(16,185,129,0.9);color:#fff;font-size:10px;line-height:11px;text-align:center;font-weight:900;border:1.5px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,0.35);cursor:pointer">+</div>`,
+          iconSize: [12, 12],
+          iconAnchor: [6, 6],
+        });
+        L.marker([(lat + lat2) / 2, (lng + lng2) / 2], { icon: midIcon })
+          .on('click', () => {
+            setEditingLine((prev) => {
+              if (!prev) return null;
+              const nextCoords = [...prev.coords];
+              nextCoords.splice(idx + 1, 0, [(lat + lat2) / 2, (lng + lng2) / 2]);
+              return {
+                ...prev,
+                history: [...prev.history.slice(-15), prev.coords],
+                coords: nextCoords,
+              };
+            });
+          })
+          .addTo(eg);
+      }
+    }
+
+    // In 'add' mode, clicking anywhere on map appends a new point to the end of the trail
+    const onMapClickAdd = (e: L.LeafletMouseEvent) => {
+      if (editingLine.mode !== 'add') return;
+      setEditingLine((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          history: [...prev.history.slice(-15), prev.coords],
+          coords: [...prev.coords, [e.latlng.lat, e.latlng.lng]],
+        };
+      });
+    };
+
+    if (editingLine.mode === 'add') {
+      map.getContainer().style.cursor = 'crosshair';
+      map.on('click', onMapClickAdd);
+    }
+
+    return () => {
+      map.off('click', onMapClickAdd);
+      if (editingLine.mode === 'add') map.getContainer().style.cursor = '';
+    };
+  }, [editingLine]);
 
   // Render Live GPS Breadcrumb Track & Field Pins onto map
   useEffect(() => {
@@ -4723,6 +4991,113 @@ export function MapViewer({
             </div>
           )}
 
+          {/* Interactive GPS Trail / Line Editor Floating Bar (Top-Center, Non-Blocking) */}
+          {editingLine && (
+            <div className="absolute top-[5.2rem] left-1/2 -translate-x-1/2 z-[470] w-[94%] max-w-xl bg-slate-950/95 backdrop-blur-md text-white rounded-2xl border border-pink-400/50 shadow-2xl p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Pencil className="w-3.5 h-3.5 text-pink-400 shrink-0" />
+                  <span className="font-extrabold truncate">Editing: {editingLine.layerName}</span>
+                  <span className="text-[10px] font-mono text-pink-300 shrink-0">
+                    {editingLine.coords.length} pts ·{' '}
+                    {formatDistance(
+                      polylineLengthMeters(editingLine.coords.map(([lat, lng]) => L.latLng(lat, lng)))
+                    ).split(' ')[0]}{' '}
+                    {formatDistance(
+                      polylineLengthMeters(editingLine.coords.map(([lat, lng]) => L.latLng(lat, lng)))
+                    ).split(' ')[1]}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingLine(null)}
+                  className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300"
+                  title="Cancel editing"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'move', label: 'Drag / + Insert' },
+                    { id: 'add', label: '+ Add Portion' },
+                    { id: 'delete', label: 'Delete Pt' },
+                    { id: 'trim', label: 'Cut Section' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() =>
+                      setEditingLine((prev) =>
+                        prev ? { ...prev, mode: m.id, trimStartIdx: null } : null
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                      editingLine.mode === m.id
+                        ? 'bg-pink-500 text-white'
+                        : 'bg-white/10 hover:bg-white/20 text-slate-200'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={handleCleanGpsSpikes}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 text-[11px] font-bold"
+                  title="Automatically remove stray GPS jump spikes"
+                >
+                  Auto-Fix Spikes
+                </button>
+
+                {editingLine.history.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingLine((prev) => {
+                        if (!prev || prev.history.length === 0) return prev;
+                        const last = prev.history[prev.history.length - 1];
+                        return {
+                          ...prev,
+                          coords: last,
+                          history: prev.history.slice(0, -1),
+                          trimStartIdx: null,
+                        };
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 text-[11px] font-bold"
+                  >
+                    Undo
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleSaveEditedLine}
+                  className="ml-auto px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-extrabold"
+                >
+                  Save Line
+                </button>
+              </div>
+              <div className="text-[10px] text-slate-400">
+                {editingLine.mode === 'move' &&
+                  'Drag blue dots to reshape, or click green + dots to insert new points.'}
+                {editingLine.mode === 'add' &&
+                  'Click anywhere on the map to extend & add new portions onto the end of this trail.'}
+                {editingLine.mode === 'delete' &&
+                  'Click any red dot on the trail to delete that bad point.'}
+                {editingLine.mode === 'trim' &&
+                  (editingLine.trimStartIdx === null
+                    ? 'Click the START point of the bad trail portion you want to cut out.'
+                    : 'Now click the END point of the bad portion to remove everything between them.')}
+              </div>
+            </div>
+          )}
+
           {/* On-Map Floating GPS Action Rail (Leaves 95% of Map Open — Never Covers the Phone Screen!) */}
           {gpsDrawerOpen && (
             <>
@@ -5337,17 +5712,31 @@ export function MapViewer({
                       <span className="font-semibold text-sky-900">
                         Length: <span className="font-mono">{formatPipelineDistance(selLen)}</span>
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const ds = buildSelectedFeatureDataset();
-                          if (ds) setElevationDataset(ds);
-                        }}
-                        className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center gap-1"
-                      >
-                        <Mountain className="w-3 h-3" />
-                        Elevation
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matchDs = datasets.find((d) => d.name === selectedFeature.layerName);
+                            if (matchDs) startEditingLineLayer(matchDs, 0);
+                          }}
+                          className="px-2 py-0.5 rounded bg-pink-600 hover:bg-pink-500 text-white text-[11px] font-semibold flex items-center gap-1"
+                          title="Edit trail: move points, cut bad sections, or add new portions"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Edit Line
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ds = buildSelectedFeatureDataset();
+                            if (ds) setElevationDataset(ds);
+                          }}
+                          className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center gap-1"
+                        >
+                          <Mountain className="w-3 h-3" />
+                          Elevation
+                        </button>
+                      </div>
                     </div>
                   );
                 })()}
@@ -6133,6 +6522,20 @@ export function MapViewer({
                           </label>
                         </div>
                         <div className="flex items-center gap-0.5 shrink-0">
+                          {(ds.geometryTypes.includes('LineString') ||
+                            ds.geometryTypes.includes('MultiLineString')) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startEditingLineLayer(ds, 0);
+                              }}
+                              className="p-1 rounded hover:bg-pink-50 text-slate-400 hover:text-pink-600"
+                              title="Edit GPS trail / line (remove or add portions)"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
