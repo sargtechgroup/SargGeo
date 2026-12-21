@@ -4782,6 +4782,13 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_type TEXT;
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
+      ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS vehicle_type TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS requested_vehicle_type TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS quote_status TEXT NOT NULL DEFAULT 'approved';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS quote_approved_at TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS quote_notes TEXT NOT NULL DEFAULT '';
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_window_start TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_window_end TIMESTAMPTZ;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
       CREATE TABLE IF NOT EXISTS delivery_driver_alerts (
@@ -5185,6 +5192,7 @@ export function createApiApp() {
             ) AS module_role,
             (SELECT m.commission_type FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1) AS member_commission_type,
             (SELECT m.commission_value FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1) AS member_commission_value,
+            COALESCE((SELECT m.vehicle_type FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1), '') AS member_vehicle_type,
             t.is_live,
             t.lat,
             t.lng,
@@ -5231,6 +5239,7 @@ export function createApiApp() {
           compass: isOnline ? String(r.compass || '') : '',
           commissionType: r.member_commission_type ? String(r.member_commission_type) : null,
           commissionValue: r.member_commission_value !== null && r.member_commission_value !== undefined ? Number(r.member_commission_value) : null,
+          vehicleType: String(r.member_vehicle_type || ''),
         };
       });
       const memberRuleMap = new Map<number, { commission_type: unknown; commission_value: unknown }>();
@@ -5377,6 +5386,15 @@ export function createApiApp() {
           requiredBy: d.required_by || null,
           scheduledPickupAt: d.scheduled_pickup_at || null,
           scheduledDropoffAt: d.scheduled_dropoff_at || null,
+          requestedVehicleType: String(d.requested_vehicle_type || ''),
+          assignedVehicleType: d.assigned_user_id
+            ? String(teamMembers.find((tm) => tm.userId === Number(d.assigned_user_id))?.vehicleType || '')
+            : '',
+          quoteStatus: String(d.quote_status || 'approved'),
+          quoteApprovedAt: d.quote_approved_at || null,
+          quoteNotes: String(d.quote_notes || ''),
+          deliveryWindowStart: d.delivery_window_start || null,
+          deliveryWindowEnd: d.delivery_window_end || null,
           startedAt: d.started_at,
           pickedUpAt: d.picked_up_at || null,
           completedAt: d.completed_at,
@@ -5550,11 +5568,14 @@ export function createApiApp() {
         return;
       }
       const target = targetRes.rows[0];
+      const vehicleType = String(req.body?.vehicleType || '').trim().slice(0, 64);
       await pool.query(
-        `INSERT INTO company_module_members (subscription_id, user_id, role)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (subscription_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
-        [sub.id, target.id, role]
+        `INSERT INTO company_module_members (subscription_id, user_id, role, vehicle_type)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (subscription_id, user_id) DO UPDATE SET
+           role = EXCLUDED.role,
+           vehicle_type = CASE WHEN EXCLUDED.vehicle_type <> '' THEN EXCLUDED.vehicle_type ELSE company_module_members.vehicle_type END`,
+        [sub.id, target.id, role, vehicleType]
       );
       res.json({ ok: true, member: { userId: Number(target.id), displayName: target.display_name, email: target.email, role } });
     } catch (err) {
@@ -5765,6 +5786,38 @@ export function createApiApp() {
     }
   });
 
+  // Dispatcher sets a team member's vehicle type (Car, Pickup, Cargo Van, Box Van, 5 Ton, Flat Deck, etc.)
+  app.put('/api/v1/modules/delivery/members/:userId/vehicle', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const sub = await findUserDeliverySubscription(pool, user.id, String(meRow.rows[0]?.organization || ''));
+      const role = await getDeliveryRole(pool, user, sub);
+      if (!sub || (role !== 'owner' && role !== 'dispatcher')) {
+        res.status(403).json({ error: 'Only dispatchers can update vehicle types.' });
+        return;
+      }
+      const targetId = Number(req.params.userId);
+      const vehicleType = String(req.body?.vehicleType || '').trim().slice(0, 64);
+      await pool.query(
+        `INSERT INTO company_module_members (subscription_id, user_id, role, vehicle_type)
+         VALUES ($1, $2, 'driver', $3)
+         ON CONFLICT (subscription_id, user_id)
+         DO UPDATE SET vehicle_type = EXCLUDED.vehicle_type`,
+        [sub.id, targetId, vehicleType]
+      );
+      res.json({ ok: true, userId: targetId, vehicleType });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save vehicle type.' });
+    }
+  });
+
   app.patch('/api/v1/modules/delivery/jobs/:id', async (req, res) => {
     const user = await getAuthenticatedUser(req);
     const pool = getPool();
@@ -5859,6 +5912,64 @@ export function createApiApp() {
           jobId,
           parsedReq && !Number.isNaN(parsedReq.getTime()) ? parsedReq.toISOString() : null,
         ]);
+      }
+      if (
+        canManagePricing &&
+        (b.quoteStatus !== undefined ||
+          b.quoteNotes !== undefined ||
+          b.deliveryWindowStart !== undefined ||
+          b.deliveryWindowEnd !== undefined ||
+          b.requestedVehicleType !== undefined)
+      ) {
+        const nextQuoteStatus =
+          b.quoteStatus !== undefined && ['pending_dispatch', 'quoted', 'approved'].includes(String(b.quoteStatus))
+            ? String(b.quoteStatus)
+            : String(cur.quote_status || 'approved');
+        const nextQuoteApprovedAt =
+          (nextQuoteStatus === 'quoted' || nextQuoteStatus === 'approved') && !cur.quote_approved_at
+            ? new Date().toISOString()
+            : cur.quote_approved_at || null;
+        const nextQuoteNotes =
+          b.quoteNotes !== undefined ? String(b.quoteNotes || '').trim().slice(0, 300) : String(cur.quote_notes || '');
+        const nextVeh =
+          b.requestedVehicleType !== undefined
+            ? String(b.requestedVehicleType || '').trim().slice(0, 64)
+            : String(cur.requested_vehicle_type || '');
+        const winStart =
+          b.deliveryWindowStart !== undefined
+            ? b.deliveryWindowStart
+              ? new Date(String(b.deliveryWindowStart))
+              : null
+            : cur.delivery_window_start
+              ? new Date(cur.delivery_window_start)
+              : null;
+        const winEnd =
+          b.deliveryWindowEnd !== undefined
+            ? b.deliveryWindowEnd
+              ? new Date(String(b.deliveryWindowEnd))
+              : null
+            : cur.delivery_window_end
+              ? new Date(cur.delivery_window_end)
+              : null;
+        await pool.query(
+          `UPDATE deliveries
+           SET quote_status = $2,
+               quote_approved_at = $3,
+               quote_notes = $4,
+               requested_vehicle_type = $5,
+               delivery_window_start = $6,
+               delivery_window_end = $7
+           WHERE id = $1`,
+          [
+            jobId,
+            nextQuoteStatus,
+            nextQuoteApprovedAt,
+            nextQuoteNotes,
+            nextVeh,
+            winStart && !Number.isNaN(winStart.getTime()) ? winStart.toISOString() : null,
+            winEnd && !Number.isNaN(winEnd.getTime()) ? winEnd.toISOString() : null,
+          ]
+        );
       }
       if (b.scheduledPickupAt !== undefined || b.scheduledDropoffAt !== undefined) {
         const parsedPick =
@@ -6392,6 +6503,7 @@ export function createApiApp() {
       const jobsRes = await pool.query(
         `SELECT d.*,
                 au.display_name AS assigned_name,
+                COALESCE(am.vehicle_type, '') AS assigned_vehicle_type,
                 lt.is_live AS assigned_is_live,
                 lt.lat AS assigned_lat,
                 lt.lng AS assigned_lng,
@@ -6399,6 +6511,7 @@ export function createApiApp() {
                 COALESCE(lt.lsd, '') AS assigned_lsd
          FROM deliveries d
          LEFT JOIN users au ON au.id = d.assigned_user_id
+         LEFT JOIN company_module_members am ON am.subscription_id = d.subscription_id AND am.user_id = d.assigned_user_id
          LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
          WHERE d.created_by_user_id = $1
             OR ($2 <> '' AND LOWER(TRIM(d.requested_by_email)) = LOWER($2))
@@ -6408,49 +6521,65 @@ export function createApiApp() {
         [user.id, myEmail, companyFilter]
       );
 
-      const deliveries = jobsRes.rows.map((d) => ({
-        id: Number(d.id),
-        subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
-        companyName: String(d.company_name || ''),
-        invoiceNumber: String(d.invoice_number || ''),
-        assignedName: String(d.assigned_name || ''),
-        assignedIsLive: Boolean(d.assigned_is_live),
-        assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
-        assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
-        assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
-        assignedLsd: String(d.assigned_lsd || ''),
-        customerName: String(d.customer_name || ''),
-        customerContact: String(d.customer_contact || ''),
-        pickupAddress: String(d.pickup_address || ''),
-        pickupLsd: String(d.pickup_lsd || ''),
-        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
-        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
-        dropoffAddress: String(d.dropoff_address || ''),
-        dropoffLsd: String(d.dropoff_lsd || ''),
-        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
-        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
-        itemDescription: String(d.item_description || ''),
-        notes: String(d.notes || ''),
-        poNumber: String(d.po_number || ''),
-        priority: String(d.priority || 'standard'),
-        requestedByCompany: String(d.requested_by_company || ''),
-        requestedByEmail: String(d.requested_by_email || ''),
-        placardsRequired: Boolean(d.placards_required),
-        placardClasses: String(d.placard_classes || ''),
-        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
-        status: String(d.status || 'pending'),
-        ratePerKm: Number(d.rate_per_km || 0),
-        ratePerHour: Number(d.rate_per_hour || 0),
-        flatFee: Number(d.flat_fee || 0),
-        taxRate: Number(d.tax_rate || 0),
-        trackedKm: Number(d.tracked_km || 0),
-        trackedHours: Number(d.tracked_hours || 0),
-        invoiceTotal: Number(d.invoice_total || 0),
-        requiredBy: d.required_by || null,
-        startedAt: d.started_at,
-        completedAt: d.completed_at,
-        createdAt: d.created_at,
-      }));
+      const deliveries = jobsRes.rows.map((d) => {
+        const quoteStatus = String(d.quote_status || 'approved');
+        const quoteReleased = quoteStatus !== 'pending_dispatch';
+        const driverLive = Boolean(d.assigned_is_live);
+        return {
+          id: Number(d.id),
+          subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
+          companyName: String(d.company_name || ''),
+          invoiceNumber: String(d.invoice_number || ''),
+          assignedName: String(d.assigned_name || ''),
+          assignedVehicleType: String(d.assigned_vehicle_type || ''),
+          requestedVehicleType: String(d.requested_vehicle_type || ''),
+          assignedIsLive: driverLive,
+          assignedLat: driverLive && d.assigned_lat !== null ? Number(d.assigned_lat) : null,
+          assignedLng: driverLive && d.assigned_lng !== null ? Number(d.assigned_lng) : null,
+          assignedSpeedKmh: driverLive ? Number(d.assigned_speed_kmh || 0) : 0,
+          assignedLsd: driverLive ? String(d.assigned_lsd || '') : '',
+          customerName: String(d.customer_name || ''),
+          customerContact: String(d.customer_contact || ''),
+          pickupAddress: String(d.pickup_address || ''),
+          pickupLsd: String(d.pickup_lsd || ''),
+          pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+          pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+          dropoffAddress: String(d.dropoff_address || ''),
+          dropoffLsd: String(d.dropoff_lsd || ''),
+          dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+          dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+          itemDescription: String(d.item_description || ''),
+          notes: String(d.notes || ''),
+          poNumber: String(d.po_number || ''),
+          priority: String(d.priority || 'standard'),
+          requestedByCompany: String(d.requested_by_company || ''),
+          requestedByEmail: String(d.requested_by_email || ''),
+          placardsRequired: Boolean(d.placards_required),
+          placardClasses: String(d.placard_classes || ''),
+          sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
+          status: String(d.status || 'pending'),
+          quoteStatus,
+          quoteApprovedAt: d.quote_approved_at || null,
+          quoteNotes: String(d.quote_notes || ''),
+          deliveryWindowStart: d.delivery_window_start || null,
+          deliveryWindowEnd: d.delivery_window_end || null,
+          scheduledPickupAt: d.scheduled_pickup_at || null,
+          scheduledDropoffAt: d.scheduled_dropoff_at || null,
+          driverAckAt: d.driver_ack_at || null,
+          pickedUpAt: d.picked_up_at || null,
+          ratePerKm: quoteReleased ? Number(d.rate_per_km || 0) : 0,
+          ratePerHour: quoteReleased ? Number(d.rate_per_hour || 0) : 0,
+          flatFee: quoteReleased ? Number(d.flat_fee || 0) : 0,
+          taxRate: quoteReleased ? Number(d.tax_rate || 0) : 0,
+          trackedKm: Number(d.tracked_km || 0),
+          trackedHours: Number(d.tracked_hours || 0),
+          invoiceTotal: quoteReleased ? Number(d.invoice_total || 0) : 0,
+          requiredBy: d.required_by || null,
+          startedAt: d.started_at,
+          completedAt: d.completed_at,
+          createdAt: d.created_at,
+        };
+      });
 
       res.json({
         clientCompany: myOrg || user.displayName,
@@ -6519,6 +6648,7 @@ export function createApiApp() {
       const placardsRequired = Boolean(b.placardsRequired);
       const placardClasses = String(b.placardClasses || '').trim().slice(0, 240);
       const sdsSheets = normalizeSdsSheets(b.sdsSheets);
+      const requestedVehicleType = String(b.requestedVehicleType || '').trim().slice(0, 64);
 
       const ins = await pool.query(
         `INSERT INTO deliveries (
@@ -6528,7 +6658,8 @@ export function createApiApp() {
           item_description, notes, po_number, priority, requested_by_company, requested_by_email,
           placards_required, placard_classes, sds_sheets,
           status, rate_per_km, rate_per_hour, flat_fee, tax_rate,
-          tracked_km, tracked_hours, invoice_total
+          tracked_km, tracked_hours, invoice_total,
+          requested_vehicle_type, quote_status
         ) VALUES (
           $1, $2, $3, $4, NULL,
           $5, $6, $7, $8, $9, $10,
@@ -6536,7 +6667,8 @@ export function createApiApp() {
           $15, $16, $17, $18, $19, $20,
           $21, $22, $23::jsonb,
           'pending', $24, $25, $26, $27,
-          $28, $29, $30
+          $28, $29, $30,
+          $31, 'pending_dispatch'
         ) RETURNING id, invoice_number, created_at`,
         [
           subId,
@@ -6569,6 +6701,7 @@ export function createApiApp() {
           trackedKm,
           trackedHours,
           invoiceTotal,
+          requestedVehicleType,
         ]
       );
 
@@ -6586,10 +6719,58 @@ export function createApiApp() {
         ok: true,
         id: Number(ins.rows[0].id),
         invoiceNumber: ins.rows[0].invoice_number,
-        estimatedTotal: invoiceTotal,
+        quoteStatus: 'pending_dispatch',
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to submit delivery request.' });
+    }
+  });
+
+  // Client approves a dispatch-released quote from the Company Client Portal
+  app.post('/api/v1/modules/delivery/portal/jobs/:id/accept-quote', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const jobId = Number(req.params.id);
+      const curRes = await pool.query(`SELECT * FROM deliveries WHERE id = $1`, [jobId]);
+      if (curRes.rows.length === 0) {
+        res.status(404).json({ error: 'Delivery request not found.' });
+        return;
+      }
+      const cur = curRes.rows[0];
+      const meRow = await pool.query(`SELECT organization, email FROM users WHERE id = $1`, [user.id]);
+      const myEmail = String(meRow.rows[0]?.email || '').toLowerCase();
+      const myOrg = String(meRow.rows[0]?.organization || '').toLowerCase();
+      const ownsRequest =
+        Number(cur.created_by_user_id) === user.id ||
+        (myEmail && String(cur.requested_by_email || '').toLowerCase() === myEmail) ||
+        (myOrg &&
+          (String(cur.customer_name || '').toLowerCase() === myOrg ||
+            String(cur.requested_by_company || '').toLowerCase() === myOrg));
+      if (!ownsRequest && !user.isAdmin) {
+        res.status(403).json({ error: 'You do not have permission to approve this quote.' });
+        return;
+      }
+      if (String(cur.quote_status || '') === 'pending_dispatch') {
+        res.status(400).json({ error: 'Dispatch has not released a quote for this request yet.' });
+        return;
+      }
+      await pool.query(
+        `UPDATE deliveries
+         SET quote_status = 'approved',
+             quote_approved_at = COALESCE(quote_approved_at, NOW()),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [jobId]
+      );
+      res.json({ ok: true, quoteStatus: 'approved' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to approve quote.' });
     }
   });
 

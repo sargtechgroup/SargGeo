@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { lsdToGps, parseLsdString } from '../engine/lsdConverter.ts';
 import { fetchRoadRoute, type RoadRouteResult } from '../engine/roadRouting.ts';
+import { DELIVERY_VEHICLE_TYPES } from '../engine/vehicleTypes.ts';
 import {
   calculateCompanyDeliveryQuote,
   DEFAULT_COMPANY_PRICING_CONFIG,
@@ -36,6 +37,8 @@ interface PortalDelivery {
   companyName: string;
   invoiceNumber: string;
   assignedName: string;
+  assignedVehicleType?: string;
+  requestedVehicleType?: string;
   assignedIsLive: boolean;
   assignedLat: number | null;
   assignedLng: number | null;
@@ -61,6 +64,15 @@ interface PortalDelivery {
   placardClasses?: string;
   sdsSheets?: SdsSheetItem[];
   status: string;
+  quoteStatus?: 'pending_dispatch' | 'quoted' | 'approved' | string;
+  quoteApprovedAt?: string | null;
+  quoteNotes?: string;
+  deliveryWindowStart?: string | null;
+  deliveryWindowEnd?: string | null;
+  scheduledPickupAt?: string | null;
+  scheduledDropoffAt?: string | null;
+  driverAckAt?: string | null;
+  pickedUpAt?: string | null;
   ratePerKm: number;
   ratePerHour: number;
   flatFee: number;
@@ -118,6 +130,7 @@ export function CompanyDeliveryPortal({
   const [contactEmail, setContactEmail] = useState(user?.email || '');
   const [poNumber, setPoNumber] = useState('');
   const [priority, setPriority] = useState<'standard' | 'rush' | 'scheduled'>('standard');
+  const [requestedVehicleType, setRequestedVehicleType] = useState<string>('Pickup Truck (1/2 Ton)');
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupLsd, setPickupLsd] = useState('');
   const [dropoffAddress, setDropoffAddress] = useState('');
@@ -131,6 +144,105 @@ export function CompanyDeliveryPortal({
   const [estHours, setEstHours] = useState('1.5');
   const [roadRoute, setRoadRoute] = useState<RoadRouteResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [approvingQuoteId, setApprovingQuoteId] = useState<number | null>(null);
+  const [liveEtaByJob, setLiveEtaByJob] = useState<
+    Record<number, { etaTime: string; durationLabel: string; distanceKm: number; fromLiveDriver: boolean }>
+  >({});
+
+  // Inline Client Portal Login / Register state (when signed out)
+  const [clientAuthMode, setClientAuthMode] = useState<'login' | 'register'>('login');
+  const [clientLoginEmail, setClientLoginEmail] = useState('');
+  const [clientLoginPassword, setClientLoginPassword] = useState('');
+  const [clientRegisterName, setClientRegisterName] = useState('');
+  const [clientAuthError, setClientAuthError] = useState<string | null>(null);
+  const [clientAuthBusy, setClientAuthBusy] = useState(false);
+
+  const handleClientPortalAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setClientAuthError(null);
+    setClientAuthBusy(true);
+    try {
+      const endpoint = clientAuthMode === 'register' ? '/api/v1/auth/register' : '/api/v1/auth/login';
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: clientLoginEmail,
+          password: clientLoginPassword,
+          ...(clientAuthMode === 'register' ? { displayName: clientRegisterName || clientLoginEmail.split('@')[0] } : {}),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setClientAuthError(data.error || 'Invalid credentials.');
+        return;
+      }
+      window.location.reload();
+    } catch {
+      setClientAuthError('Could not reach the server.');
+    } finally {
+      setClientAuthBusy(false);
+    }
+  };
+
+  // Compute live map-based ETA to arrival for any delivery that has been accepted by a driver
+  useEffect(() => {
+    const acceptedActive = deliveries.filter(
+      (d) =>
+        (Boolean(d.driverAckAt) || d.status === 'en_route' || d.status === 'picked_up') &&
+        !['delivered', 'invoiced', 'canceled'].includes(d.status) &&
+        d.dropoffLat !== null &&
+        d.dropoffLng !== null
+    );
+    if (acceptedActive.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const next: Record<number, { etaTime: string; durationLabel: string; distanceKm: number; fromLiveDriver: boolean }> = {};
+      for (const job of acceptedActive.slice(0, 6)) {
+        const hasDriverGps = job.assignedIsLive && job.assignedLat !== null && job.assignedLng !== null;
+        const fromLat = hasDriverGps ? job.assignedLat! : job.pickupLat;
+        const fromLng = hasDriverGps ? job.assignedLng! : job.pickupLng;
+        if (fromLat === null || fromLng === null || job.dropoffLat === null || job.dropoffLng === null) continue;
+        try {
+          const route = await fetchRoadRoute(fromLat, fromLng, job.dropoffLat, job.dropoffLng);
+          const etaDate = new Date(Date.now() + route.durationHours * 3600_000);
+          next[job.id] = {
+            etaTime: etaDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+            durationLabel: route.durationLabel,
+            distanceKm: route.distanceKm,
+            fromLiveDriver: hasDriverGps,
+          };
+        } catch {
+          // ignore transient routing failure
+        }
+      }
+      if (!cancelled && Object.keys(next).length > 0) {
+        setLiveEtaByJob((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [deliveries]);
+
+  const handleClientApproveQuote = async (jobId: number, invoiceNumber: string) => {
+    setApprovingQuoteId(jobId);
+    try {
+      const resp = await fetch(`/api/v1/modules/delivery/portal/jobs/${jobId}/accept-quote`, {
+        method: 'POST',
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        flash(data.error || 'Could not approve quote.');
+        return;
+      }
+      flash(`Quote approved for ${invoiceNumber}! Your delivery window is confirmed.`);
+      await fetchPortal(true);
+    } finally {
+      setApprovingQuoteId(null);
+    }
+  };
 
   useEffect(() => {
     setView(initialSubView);
@@ -285,6 +397,7 @@ export function CompanyDeliveryPortal({
           requestedByEmail: contactEmail.trim(),
           poNumber: poNumber.trim(),
           priority,
+          requestedVehicleType,
           pickupAddress: pickupAddress.trim(),
           pickupLsd: pickupCoords?.normalized || pickupLsd.trim().toUpperCase(),
           pickupLat: pickupCoords?.lat ?? null,
@@ -323,7 +436,7 @@ export function CompanyDeliveryPortal({
       setPlacardsRequired(false);
       setPlacardClasses('');
       setSdsSheets([]);
-      flash(`Delivery Request ${data.invoiceNumber} submitted! Dispatch has received it live.`);
+      flash(`Delivery Request ${data.invoiceNumber} submitted! Dispatch is reviewing your booking and will release your quote & delivery window shortly.`);
       await fetchPortal(true);
       setView('history');
     } finally {
@@ -491,19 +604,89 @@ export function CompanyDeliveryPortal({
       </div>
 
       {!user ? (
-        <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-3 shadow-sm">
-          <Building2 className="w-10 h-10 text-sky-600 mx-auto" />
-          <h2 className="text-lg font-extrabold text-slate-900">Sign In to Your Company Portal</h2>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Log in with your company account to request new deliveries directly to live dispatch, see your past delivery history, download invoices, and track costs.
-          </p>
-          <button
-            type="button"
-            onClick={onOpenAuth}
-            className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold"
-          >
-            Sign In / Create Company Account
-          </button>
+        <div className="max-w-md mx-auto rounded-3xl bg-white border border-slate-200 shadow-lg overflow-hidden">
+          <div className="bg-gradient-to-r from-slate-900 to-sky-900 px-6 py-5 text-white text-center">
+            <Building2 className="w-9 h-9 text-sky-300 mx-auto mb-2" />
+            <h2 className="text-lg font-black tracking-tight">Client Portal Login</h2>
+            <p className="text-xs text-slate-300 mt-1">
+              Sign in to book deliveries, receive dispatch-approved quotes, view delivery windows, and track live map ETA.
+            </p>
+          </div>
+          <form onSubmit={handleClientPortalAuth} className="p-6 space-y-3.5 text-xs">
+            <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 font-bold">
+              <button
+                type="button"
+                onClick={() => {
+                  setClientAuthMode('login');
+                  setClientAuthError(null);
+                }}
+                className={`py-1.5 rounded-lg transition ${clientAuthMode === 'login' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+              >
+                Client Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setClientAuthMode('register');
+                  setClientAuthError(null);
+                }}
+                className={`py-1.5 rounded-lg transition ${clientAuthMode === 'register' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+              >
+                Create Client Account
+              </button>
+            </div>
+            {clientAuthError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-rose-700 font-bold">
+                {clientAuthError}
+              </div>
+            )}
+            {clientAuthMode === 'register' && (
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Company / Your Name</label>
+                <input
+                  type="text"
+                  required
+                  value={clientRegisterName}
+                  onChange={(e) => setClientRegisterName(e.target.value)}
+                  placeholder="e.g. Keyera Energy / Jane Smith"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">Email Address</label>
+              <input
+                type="email"
+                required
+                value={clientLoginEmail}
+                onChange={(e) => setClientLoginEmail(e.target.value)}
+                placeholder="client@company.com"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5"
+              />
+            </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">Password</label>
+              <input
+                type="password"
+                required
+                value={clientLoginPassword}
+                onChange={(e) => setClientLoginPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={clientAuthBusy}
+              className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-black shadow-sm"
+            >
+              {clientAuthBusy
+                ? 'Signing In…'
+                : clientAuthMode === 'register'
+                  ? 'Create Client Account & Enter Portal'
+                  : 'Sign In to Client Portal'}
+            </button>
+          </form>
         </div>
       ) : view === 'form' ? (
         /* ==================== DEDICATED CREATE DELIVERY FORM PAGE ==================== */
@@ -591,6 +774,22 @@ export function CompanyDeliveryPortal({
                   </select>
                 </div>
               )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Vehicle Type Needed</label>
+                <select
+                  value={requestedVehicleType}
+                  onChange={(e) => setRequestedVehicleType(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-semibold"
+                >
+                  <option value="">Any Available Vehicle</option>
+                  {DELIVERY_VEHICLE_TYPES.map((vt) => (
+                    <option key={vt} value={vt}>
+                      {vt}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Delivery Priority</label>
@@ -801,8 +1000,8 @@ export function CompanyDeliveryPortal({
                 </div>
               </div>
 
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Final invoice adjusts automatically from the driver&apos;s actual GPS-tracked kilometres and hours when delivered.
+              <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                Dispatch reviews every booking first (for vehicle sizing, edits &amp; delivery window) and releases your official quote for approval in the portal.
               </p>
 
               {deliveries.length > 0 && (
@@ -946,14 +1145,131 @@ export function CompanyDeliveryPortal({
                     </div>
 
                     <div className="text-right">
-                      <div className="text-lg font-black font-mono text-slate-900">
-                        ${job.invoiceTotal.toFixed(2)}
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-500">
-                        {job.trackedKm.toFixed(2)} km × ${job.ratePerKm.toFixed(2)} • {job.trackedHours.toFixed(2)} hr × ${job.ratePerHour.toFixed(2)}
-                      </div>
+                      {job.quoteStatus === 'pending_dispatch' ? (
+                        <div>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-extrabold">
+                            <Clock className="w-3.5 h-3.5" />
+                            Quote Pending Dispatch Review
+                          </span>
+                          <div className="text-[10px] text-slate-500 mt-1">
+                            Dispatch will release your quote &amp; delivery window
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="text-lg font-black font-mono text-slate-900">
+                            ${job.invoiceTotal.toFixed(2)}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {job.trackedKm.toFixed(2)} km × ${job.ratePerKm.toFixed(2)} • {job.trackedHours.toFixed(2)} hr × ${job.ratePerHour.toFixed(2)}
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
+
+                  {/* Quote Released by Dispatch — Awaiting Client Approval */}
+                  {job.quoteStatus === 'quoted' && (
+                    <div className="rounded-xl bg-sky-50 border-2 border-sky-300 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-0.5 text-xs">
+                        <div className="font-black text-sky-900 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4 text-sky-600" />
+                          Dispatch Quote Ready — ${job.invoiceTotal.toFixed(2)}
+                        </div>
+                        {job.deliveryWindowStart && job.deliveryWindowEnd && (
+                          <div className="font-mono text-[11px] text-sky-800">
+                            Proposed Window:{' '}
+                            <strong>
+                              {new Date(job.deliveryWindowStart).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                              {' → '}
+                              {new Date(job.deliveryWindowEnd).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                            </strong>
+                          </div>
+                        )}
+                        {job.quoteNotes && <div className="text-slate-700">{job.quoteNotes}</div>}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={approvingQuoteId === job.id}
+                        onClick={() => handleClientApproveQuote(job.id, job.invoiceNumber)}
+                        className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-black shadow-sm shrink-0"
+                      >
+                        {approvingQuoteId === job.id ? 'Approving…' : 'Approve Quote & Confirm'}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Approved Delivery Time & Window (set by Dispatch) */}
+                  {job.quoteStatus === 'approved' && (job.deliveryWindowStart || job.scheduledPickupAt) && (
+                    <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 text-indigo-900 font-bold">
+                        <Clock className="w-4 h-4 text-indigo-600 shrink-0" />
+                        <span>
+                          Confirmed Delivery Window:{' '}
+                          <strong className="font-mono">
+                            {new Date(job.deliveryWindowStart || job.scheduledPickupAt!).toLocaleString([], {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: 'numeric',
+                              minute: '2-digit',
+                            })}
+                            {(job.deliveryWindowEnd || job.scheduledDropoffAt) &&
+                              ` → ${new Date(job.deliveryWindowEnd || job.scheduledDropoffAt!).toLocaleTimeString([], {
+                                hour: 'numeric',
+                                minute: '2-digit',
+                              })}`}
+                          </strong>
+                        </span>
+                      </div>
+                      {(job.assignedName || job.assignedVehicleType || job.requestedVehicleType) && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-indigo-800">
+                          <Truck className="w-3.5 h-3.5" />
+                          {job.assignedName || 'Driver Assigned'}
+                          {(job.assignedVehicleType || job.requestedVehicleType) &&
+                            ` • ${job.assignedVehicleType || job.requestedVehicleType}`}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Live Map ETA to Arrival (shown after driver accepts the delivery!) */}
+                  {(job.driverAckAt || job.status === 'en_route' || job.status === 'picked_up') &&
+                    !['delivered', 'invoiced', 'canceled'].includes(job.status) && (
+                      <div className="rounded-xl bg-emerald-50 border-2 border-emerald-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                          <div>
+                            <div className="font-black text-emerald-900">
+                              {liveEtaByJob[job.id]
+                                ? `Live Map ETA to Arrival: ${liveEtaByJob[job.id].etaTime} (${liveEtaByJob[job.id].durationLabel} • ${liveEtaByJob[job.id].distanceKm.toFixed(1)} km)`
+                                : `Driver Accepted • Est. Arrival in ~${Math.max(0.25, job.trackedHours || 1).toFixed(1)} hrs`}
+                            </div>
+                            <div className="text-[11px] text-emerald-800">
+                              {job.assignedName || 'Driver'}
+                              {job.assignedVehicleType ? ` (${job.assignedVehicleType})` : ''}
+                              {job.assignedIsLive ? ` • Live GPS (${job.assignedSpeedKmh} km/h)` : ' • Route-based map ETA'}
+                            </div>
+                          </div>
+                        </div>
+                        {job.assignedLat !== null && job.assignedLng !== null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onLocatePointOnMap(
+                                job.assignedLat!,
+                                job.assignedLng!,
+                                `${job.assignedName} (${job.assignedVehicleType || 'Live Driver'})`,
+                                job.assignedLsd
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold flex items-center gap-1"
+                          >
+                            <Navigation className="w-3 h-3" />
+                            View Live Map
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-100">
                     <div>

@@ -37,6 +37,7 @@ import {
   type SdsSheetItem,
 } from './HazmatSdsSection.tsx';
 import { AddDeliveryTeamWizard } from './AddDeliveryTeamWizard.tsx';
+import { DELIVERY_VEHICLE_TYPES } from '../engine/vehicleTypes.ts';
 import {
   SendInvoiceModal,
   PaymentStatusBadge,
@@ -64,6 +65,7 @@ interface TeamMember {
   compass: string;
   commissionType?: 'percent' | 'flat' | null;
   commissionValue?: number | null;
+  vehicleType?: string;
 }
 
 interface DeliveryJob {
@@ -121,6 +123,15 @@ interface DeliveryJob {
   commissionOverrideType?: 'percent' | 'flat' | null;
   commissionOverrideValue?: number | null;
   requiredBy?: string | null;
+  scheduledPickupAt?: string | null;
+  scheduledDropoffAt?: string | null;
+  requestedVehicleType?: string;
+  assignedVehicleType?: string;
+  quoteStatus?: 'pending_dispatch' | 'quoted' | 'approved' | string;
+  quoteApprovedAt?: string | null;
+  quoteNotes?: string;
+  deliveryWindowStart?: string | null;
+  deliveryWindowEnd?: string | null;
   startedAt: string | null;
   pickedUpAt?: string | null;
   completedAt: string | null;
@@ -235,6 +246,18 @@ export function DeliveryModule({
   // Add Member state (Delivery Driver, Hotshot Driver, Dispatcher)
   const [memberIdentifier, setMemberIdentifier] = useState('');
   const [memberRole, setMemberRole] = useState<'driver' | 'hotshot' | 'dispatcher'>('driver');
+  const [memberVehicleType, setMemberVehicleType] = useState<string>('Pickup Truck (1/2 Ton)');
+
+  // Dispatch Quote Review & Delivery Window Modal
+  const [quoteModalJob, setQuoteModalJob] = useState<DeliveryJob | null>(null);
+  const [qFlatFee, setQFlatFee] = useState('');
+  const [qRateKm, setQRateKm] = useState('');
+  const [qRateHr, setQRateHr] = useState('');
+  const [qTaxRate, setQTaxRate] = useState('');
+  const [qWinStart, setQWinStart] = useState('');
+  const [qWinEnd, setQWinEnd] = useState('');
+  const [qNotes, setQNotes] = useState('');
+  const [savingQuote, setSavingQuote] = useState(false);
 
   // New Delivery / Live Dispatch Form state
   const [customerName, setCustomerName] = useState('');
@@ -438,7 +461,11 @@ export function DeliveryModule({
     const resp = await fetch('/api/v1/modules/delivery/members', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: memberIdentifier.trim(), role: memberRole }),
+      body: JSON.stringify({
+        identifier: memberIdentifier.trim(),
+        role: memberRole,
+        vehicleType: memberRole === 'dispatcher' ? '' : memberVehicleType,
+      }),
     });
     const data = await resp.json();
     if (!resp.ok) {
@@ -655,6 +682,78 @@ export function DeliveryModule({
       fetchOverview(true);
     } else {
       flash('Could not save commission rate.');
+    }
+  };
+
+  const handleSaveMemberVehicle = async (memberUserId: number, vehicleType: string) => {
+    setTeamMembers((prev) => prev.map((m) => (m.userId === memberUserId ? { ...m, vehicleType } : m)));
+    const resp = await fetch(`/api/v1/modules/delivery/members/${memberUserId}/vehicle`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vehicleType }),
+    });
+    if (resp.ok) {
+      flash(vehicleType ? `Updated vehicle type to ${vehicleType}!` : 'Cleared vehicle type.');
+      fetchOverview(true);
+    } else {
+      flash('Could not save vehicle type.');
+      fetchOverview(true);
+    }
+  };
+
+  const openQuoteReviewModal = (job: DeliveryJob) => {
+    const toLocalInput = (iso?: string | null) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+    const defaultStart = job.deliveryWindowStart || job.scheduledPickupAt || new Date(Date.now() + 3600_000).toISOString();
+    const defaultEnd =
+      job.deliveryWindowEnd ||
+      job.scheduledDropoffAt ||
+      new Date(new Date(defaultStart).getTime() + Math.max(2, job.trackedHours || 2) * 3600_000).toISOString();
+    setQuoteModalJob(job);
+    setQFlatFee(String(job.flatFee ?? 0));
+    setQRateKm(String(job.ratePerKm ?? 2.25));
+    setQRateHr(String(job.ratePerHour ?? 95));
+    setQTaxRate(String(job.taxRate ?? 5));
+    setQWinStart(toLocalInput(defaultStart));
+    setQWinEnd(toLocalInput(defaultEnd));
+    setQNotes(job.quoteNotes || '');
+  };
+
+  const handleReleaseQuote = async (targetStatus: 'quoted' | 'approved') => {
+    if (!quoteModalJob) return;
+    setSavingQuote(true);
+    try {
+      const resp = await fetch(`/api/v1/modules/delivery/jobs/${quoteModalJob.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          flatFee: parseFloat(qFlatFee) || 0,
+          ratePerKm: parseFloat(qRateKm) || 0,
+          ratePerHour: parseFloat(qRateHr) || 0,
+          taxRate: parseFloat(qTaxRate) || 0,
+          deliveryWindowStart: qWinStart ? new Date(qWinStart).toISOString() : null,
+          deliveryWindowEnd: qWinEnd ? new Date(qWinEnd).toISOString() : null,
+          quoteNotes: qNotes,
+          quoteStatus: targetStatus,
+        }),
+      });
+      if (resp.ok) {
+        flash(
+          targetStatus === 'approved'
+            ? `Approved & confirmed delivery window for ${quoteModalJob.invoiceNumber}!`
+            : `Quote & delivery window sent to client for ${quoteModalJob.invoiceNumber}!`
+        );
+        setQuoteModalJob(null);
+        fetchOverview(true);
+      } else {
+        flash('Could not save quote & delivery window.');
+      }
+    } finally {
+      setSavingQuote(false);
     }
   };
 
@@ -1252,7 +1351,7 @@ export function DeliveryModule({
                     {teamMembers.map((m) => (
                       <option key={m.userId} value={m.userId}>
                         {m.isOnline ? '● ONLINE — ' : '○ Offline — '}
-                        {m.displayName} ({m.role})
+                        {m.displayName} ({m.role}{m.vehicleType ? ` · ${m.vehicleType}` : ''})
                         {m.lsd ? ` · ${m.lsd}` : ''}
                         {m.speedKmh > 0 ? ` · ${m.speedKmh} km/h` : ''}
                       </option>
@@ -1468,6 +1567,20 @@ export function DeliveryModule({
                     <option value="hotshot">Hotshot Personnel</option>
                     <option value="dispatcher">Dispatcher</option>
                   </select>
+                  {memberRole !== 'dispatcher' && (
+                    <select
+                      value={memberVehicleType}
+                      onChange={(e) => setMemberVehicleType(e.target.value)}
+                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold"
+                    >
+                      <option value="">Vehicle type...</option>
+                      {DELIVERY_VEHICLE_TYPES.map((vt) => (
+                        <option key={vt} value={vt}>
+                          {vt}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="submit"
                     className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold shrink-0"
@@ -1506,6 +1619,11 @@ export function DeliveryModule({
                           >
                             {m.role === 'hotshot' ? 'Hotshot' : m.role}
                           </span>
+                          {m.vehicleType && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800 font-bold">
+                              {m.vehicleType}
+                            </span>
+                          )}
                           {m.commissionValue !== null && m.commissionValue !== undefined && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-extrabold">
                               {m.commissionType === 'flat' ? `$${m.commissionValue} flat` : `${m.commissionValue}% comm`}
@@ -1519,6 +1637,22 @@ export function DeliveryModule({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {/* Dispatcher Per-Team-Member Vehicle Type Selector */}
+                        {isDispatcher && (
+                          <select
+                            value={m.vehicleType || ''}
+                            onChange={(e) => handleSaveMemberVehicle(m.userId, e.target.value)}
+                            className="rounded-lg border border-sky-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700"
+                            title="Driver vehicle type"
+                          >
+                            <option value="">Vehicle: Unset</option>
+                            {DELIVERY_VEHICLE_TYPES.map((vt) => (
+                              <option key={vt} value={vt}>
+                                {vt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         {/* Dispatcher Per-Team-Member Commission Editor */}
                         {isDispatcher && (
                           <div className="flex items-center gap-1 bg-white border border-emerald-200 rounded-lg p-1">
@@ -1557,7 +1691,12 @@ export function DeliveryModule({
                             >
                               Set
                             </button>
-                            {m.commissionValue !== null && m.commissionValue !== undefined && (
+                            {m.vehicleType && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800 font-bold">
+                              {m.vehicleType}
+                            </span>
+                          )}
+                          {m.commissionValue !== null && m.commissionValue !== undefined && (
                               <button
                                 type="button"
                                 onClick={() => handleSaveMemberCommission(m.userId, true)}
@@ -1832,6 +1971,38 @@ export function DeliveryModule({
                                 <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600 text-white animate-pulse">
                                   GPS KM &amp; HRS LIVE
                                 </span>
+                              )}
+                              {job.requestedVehicleType && (
+                                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                                  Req Vehicle: {job.requestedVehicleType}
+                                </span>
+                              )}
+                              {isDispatcher && job.quoteStatus === 'pending_dispatch' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openQuoteReviewModal(job)}
+                                  className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-amber-500 hover:bg-amber-600 text-slate-950 shadow-2xs"
+                                >
+                                  Review &amp; Release Client Quote →
+                                </button>
+                              )}
+                              {isDispatcher && job.quoteStatus === 'quoted' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openQuoteReviewModal(job)}
+                                  className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-300"
+                                >
+                                  Quote Sent · Edit Window
+                                </button>
+                              )}
+                              {isDispatcher && job.quoteStatus === 'approved' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openQuoteReviewModal(job)}
+                                  className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 hover:bg-sky-50 text-slate-600 hover:text-sky-700 border border-slate-200"
+                                >
+                                  {job.deliveryWindowStart ? 'Edit Delivery Window' : '+ Set Delivery Window'}
+                                </button>
                               )}
                             </div>
                             <div className="text-sm font-extrabold text-slate-900 mt-0.5">
@@ -2322,6 +2493,116 @@ export function DeliveryModule({
           </div>
         </div>
       )}
+      {/* Dispatch Quote Review & Delivery Window Modal */}
+      {quoteModalJob && isDispatcher && (
+        <div className="fixed inset-0 z-[1900] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">
+                  Dispatch Quote Approval &amp; Delivery Window
+                </div>
+                <div className="text-sm font-black">
+                  {quoteModalJob.invoiceNumber} — {quoteModalJob.customerName}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuoteModalJob(null)}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-bold"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1">
+                <div><strong>Pickup:</strong> {quoteModalJob.pickupAddress || quoteModalJob.pickupLsd || '—'}</div>
+                <div><strong>Dropoff:</strong> {quoteModalJob.dropoffAddress || quoteModalJob.dropoffLsd || '—'}</div>
+                {quoteModalJob.requestedVehicleType && (
+                  <div><strong>Requested Vehicle:</strong> <span className="font-extrabold text-sky-700">{quoteModalJob.requestedVehicleType}</span></div>
+                )}
+                <div className="font-mono text-[11px] text-slate-600">
+                  Route: {quoteModalJob.trackedKm.toFixed(1)} km • {quoteModalJob.trackedHours.toFixed(2)} hrs
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Flat Fee ($)</label>
+                  <input type="number" step="1" value={qFlatFee} onChange={(e) => setQFlatFee(e.target.value)} className="w-full rounded-lg border border-slate-200 px-2 py-1.5 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Rate $/km</label>
+                  <input type="number" step="0.05" value={qRateKm} onChange={(e) => setQRateKm(e.target.value)} className="w-full rounded-lg border border-slate-200 px-2 py-1.5 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Rate $/hr</label>
+                  <input type="number" step="1" value={qRateHr} onChange={(e) => setQRateHr(e.target.value)} className="w-full rounded-lg border border-slate-200 px-2 py-1.5 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Tax %</label>
+                  <input type="number" step="0.5" value={qTaxRate} onChange={(e) => setQTaxRate(e.target.value)} className="w-full rounded-lg border border-slate-200 px-2 py-1.5 font-mono" />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Delivery Window Start</label>
+                  <input type="datetime-local" value={qWinStart} onChange={(e) => setQWinStart(e.target.value)} className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Delivery Window End</label>
+                  <input type="datetime-local" value={qWinEnd} onChange={(e) => setQWinEnd(e.target.value)} className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono" />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Quote Notes for Client (optional)</label>
+                <input
+                  type="text"
+                  value={qNotes}
+                  onChange={(e) => setQNotes(e.target.value)}
+                  placeholder="e.g. Includes 5-ton tail-gate lift & 2-hour delivery window"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2"
+                />
+              </div>
+
+              {(() => {
+                const sub =
+                  (parseFloat(qFlatFee) || 0) +
+                  quoteModalJob.trackedKm * (parseFloat(qRateKm) || 0) +
+                  quoteModalJob.trackedHours * (parseFloat(qRateHr) || 0);
+                const tot = sub * (1 + (parseFloat(qTaxRate) || 0) / 100);
+                return (
+                  <div className="rounded-xl bg-sky-50 border border-sky-200 px-3.5 py-2.5 flex items-center justify-between">
+                    <span className="font-bold text-sky-900">Calculated Client Quote Total</span>
+                    <span className="text-lg font-black font-mono text-sky-700">${tot.toFixed(2)}</span>
+                  </div>
+                );
+              })()}
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingQuote}
+                onClick={() => handleReleaseQuote('quoted')}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold"
+              >
+                {savingQuote ? 'Saving…' : 'Send Quote to Client for Approval'}
+              </button>
+              <button
+                type="button"
+                disabled={savingQuote}
+                onClick={() => handleReleaseQuote('approved')}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold"
+              >
+                Approve &amp; Confirm Window Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Step-by-Step Add Team Member Wizard */}
       <AddDeliveryTeamWizard
         open={teamWizardOpen}

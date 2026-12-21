@@ -14,6 +14,7 @@ import {
   AlertCircle,
   Smartphone,
 } from 'lucide-react';
+import { DELIVERY_VEHICLE_TYPES } from '../engine/vehicleTypes.ts';
 
 interface ConnectedAccountItem {
   id: number;
@@ -98,6 +99,7 @@ export function AddDeliveryTeamWizard({
 }: AddDeliveryTeamWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [role, setRole] = useState<RoleType>('driver');
+  const [vehicleType, setVehicleType] = useState<string>('Pickup Truck (1/2 Ton)');
   const [manualInput, setManualInput] = useState('');
   const [selectedConnectedEmails, setSelectedConnectedEmails] = useState<string[]>([]);
   const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountItem[]>([]);
@@ -157,7 +159,7 @@ export function AddDeliveryTeamWizard({
           const resp = await fetch('/api/v1/modules/delivery/members', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ identifier, role }),
+            body: JSON.stringify({ identifier, role, vehicleType: role === 'dispatcher' ? '' : vehicleType }),
           });
           const data = await resp.json();
           if (resp.ok) {
@@ -328,6 +330,27 @@ export function AddDeliveryTeamWizard({
                   );
                 })}
               </div>
+
+              {role !== 'dispatcher' && (
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5">
+                  <label className="block text-xs font-extrabold text-slate-800 mb-1.5 flex items-center gap-1.5">
+                    <Truck className="w-3.5 h-3.5 text-sky-600" />
+                    Primary Vehicle Type
+                  </label>
+                  <select
+                    value={vehicleType}
+                    onChange={(e) => setVehicleType(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900"
+                  >
+                    <option value="">Select vehicle type (optional)...</option>
+                    {DELIVERY_VEHICLE_TYPES.map((vt) => (
+                      <option key={vt} value={vt}>
+                        {vt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           )}
 
