@@ -15,6 +15,7 @@ import {
   LayoutGrid,
   Columns,
   X,
+  Moon,
 } from 'lucide-react';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
@@ -66,54 +67,204 @@ interface DeliverySchedulePageProps {
   onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
 }
 
-const GANTT_START_HOUR = 6; // 6:00 AM
-const GANTT_END_HOUR = 22; // 10:00 PM
-const GANTT_TOTAL_HOURS = GANTT_END_HOUR - GANTT_START_HOUR; // 16 hours
-const GANTT_HOURS = Array.from({ length: GANTT_TOTAL_HOURS }, (_, i) => GANTT_START_HOUR + i);
+interface HosConfig {
+  includeRest: boolean;
+  maxDriveHrs: number; // e.g. 13h Canada HOS / 11h US HOS
+  restBreakHrs: number; // e.g. 10h mandatory off-duty rest
+}
+
+interface ScheduleSegment {
+  type: 'drive' | 'rest';
+  startMs: number;
+  endMs: number;
+  hours: number;
+}
+
+const DEFAULT_HOS_CONFIG: HosConfig = {
+  includeRest: true,
+  maxDriveHrs: 13,
+  restBreakHrs: 10,
+};
 
 function formatHourLabel(h: number): string {
-  if (h === 0) return '12 AM';
+  if (h === 0 || h === 24) return '12 AM';
   if (h === 12) return '12 PM';
   return h > 12 ? `${h - 12} PM` : `${h} AM`;
 }
 
-function assignGanttLanes(jobs: ScheduleJob[]): { job: ScheduleJob; lane: number; startFrac: number; widthFrac: number; pickup: Date; dropoff: Date; durHrs: number }[] {
+function buildDriveSchedule(
+  pickup: Date,
+  driveHrs: number,
+  hos: HosConfig,
+  extraRestHrs = 0
+): {
+  pickup: Date;
+  dropoff: Date;
+  driveHrs: number;
+  restHrs: number;
+  totalHrs: number;
+  segments: ScheduleSegment[];
+} {
+  const safeDrive = Math.max(0.5, driveHrs);
+  const segments: ScheduleSegment[] = [];
+  let cursor = pickup.getTime();
+  let remaining = safeDrive;
+  let totalRest = 0;
+
+  if (!hos.includeRest || hos.maxDriveHrs <= 0 || safeDrive <= hos.maxDriveHrs) {
+    const end = cursor + safeDrive * 3600_000;
+    segments.push({ type: 'drive', startMs: cursor, endMs: end, hours: safeDrive });
+    cursor = end;
+  } else {
+    const maxShift = Math.max(1, hos.maxDriveHrs);
+    const restDur = Math.max(0, hos.restBreakHrs);
+    let guard = 0;
+    while (remaining > 0.01 && guard < 40) {
+      guard += 1;
+      const chunk = Math.min(maxShift, remaining);
+      const driveEnd = cursor + chunk * 3600_000;
+      segments.push({ type: 'drive', startMs: cursor, endMs: driveEnd, hours: chunk });
+      cursor = driveEnd;
+      remaining -= chunk;
+      if (remaining > 0.01 && restDur > 0) {
+        const restEnd = cursor + restDur * 3600_000;
+        segments.push({ type: 'rest', startMs: cursor, endMs: restEnd, hours: restDur });
+        cursor = restEnd;
+        totalRest += restDur;
+      }
+    }
+  }
+
+  if (extraRestHrs > 0) {
+    const restEnd = cursor + extraRestHrs * 3600_000;
+    segments.push({ type: 'rest', startMs: cursor, endMs: restEnd, hours: extraRestHrs });
+    cursor = restEnd;
+    totalRest += extraRestHrs;
+  }
+
+  return {
+    pickup,
+    dropoff: new Date(cursor),
+    driveHrs: safeDrive,
+    restHrs: totalRest,
+    totalHrs: safeDrive + totalRest,
+    segments,
+  };
+}
+
+function getEstimatedTimes(job: ScheduleJob, hos: HosConfig) {
+  const driveHrs = Math.max(0.5, job.trackedHours || (job.trackedKm > 0 ? job.trackedKm / 80 : 1));
+  let pickup: Date;
+
+  if (job.scheduledPickupAt) {
+    pickup = new Date(job.scheduledPickupAt);
+  } else if (job.requiredBy) {
+    const req = new Date(job.requiredBy);
+    const probe = buildDriveSchedule(new Date(0), driveHrs, hos);
+    pickup = new Date(req.getTime() - probe.totalHrs * 3600_000);
+  } else {
+    pickup = new Date(job.createdAt);
+  }
+
+  const built = buildDriveSchedule(pickup, driveHrs, hos);
+
+  // If the saved scheduledDropoffAt is manually extended beyond the HOS calculation, preserve that extra buffer as rest/wait
+  if (job.scheduledPickupAt && job.scheduledDropoffAt) {
+    const savedDrop = new Date(job.scheduledDropoffAt);
+    if (!Number.isNaN(savedDrop.getTime()) && savedDrop.getTime() > built.dropoff.getTime() + 60_000) {
+      const extraHrs = (savedDrop.getTime() - built.dropoff.getTime()) / 3600_000;
+      return buildDriveSchedule(pickup, driveHrs, hos, extraHrs);
+    }
+  }
+
+  return built;
+}
+
+interface PlacedGanttJob {
+  job: ScheduleJob;
+  lane: number;
+  startFrac: number;
+  widthFrac: number;
+  pickup: Date;
+  dropoff: Date;
+  driveHrs: number;
+  restHrs: number;
+  totalHrs: number;
+  continuesBefore: boolean;
+  continuesAfter: boolean;
+  visibleSegments: { type: 'drive' | 'rest'; leftPctInBar: number; widthPctInBar: number; hours: number }[];
+}
+
+function assignGanttLanes(
+  jobs: ScheduleJob[],
+  windowStartMs: number,
+  windowEndMs: number,
+  hos: HosConfig
+): PlacedGanttJob[] {
+  const totalWindowMs = Math.max(3600_000, windowEndMs - windowStartMs);
+
   const items = jobs
     .map((job) => {
-      const { pickup, dropoff, durHrs } = getEstimatedTimes(job);
-      const startHrs = pickup.getHours() + pickup.getMinutes() / 60;
-      const clampedStart = Math.max(GANTT_START_HOUR, Math.min(GANTT_END_HOUR - 0.5, startHrs));
-      const clampedDur = Math.max(0.5, Math.min(GANTT_END_HOUR - clampedStart, durHrs));
+      const sched = getEstimatedTimes(job, hos);
+      const startMs = sched.pickup.getTime();
+      const endMs = sched.dropoff.getTime();
+      if (endMs <= windowStartMs || startMs >= windowEndMs) return null;
+
+      const clampedStart = Math.max(windowStartMs, startMs);
+      const clampedEnd = Math.min(windowEndMs, Math.max(clampedStart + 30 * 60_000, endMs));
+      const barSpanMs = Math.max(1, clampedEnd - clampedStart);
+
+      const visibleSegments = sched.segments
+        .map((seg) => {
+          const s = Math.max(clampedStart, seg.startMs);
+          const e = Math.min(clampedEnd, seg.endMs);
+          if (e <= s) return null;
+          return {
+            type: seg.type,
+            leftPctInBar: ((s - clampedStart) / barSpanMs) * 100,
+            widthPctInBar: ((e - s) / barSpanMs) * 100,
+            hours: seg.hours,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
       return {
         job,
-        pickup,
-        dropoff,
-        durHrs,
-        startHrs: clampedStart,
-        endHrs: clampedStart + clampedDur,
-        startFrac: ((clampedStart - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100,
-        widthFrac: (clampedDur / GANTT_TOTAL_HOURS) * 100,
+        sched,
+        clampedStart,
+        clampedEnd,
+        startFrac: ((clampedStart - windowStartMs) / totalWindowMs) * 100,
+        widthFrac: Math.max(3.5, ((clampedEnd - clampedStart) / totalWindowMs) * 100),
+        continuesBefore: startMs < windowStartMs,
+        continuesAfter: endMs > windowEndMs,
+        visibleSegments,
       };
     })
-    .sort((a, b) => a.startHrs - b.startHrs);
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => a.clampedStart - b.clampedStart);
 
   const laneEnds: number[] = [];
   return items.map((it) => {
-    let lane = laneEnds.findIndex((end) => end <= it.startHrs + 0.05);
+    let lane = laneEnds.findIndex((end) => end <= it.clampedStart + 60_000);
     if (lane === -1) {
       lane = laneEnds.length;
-      laneEnds.push(it.endHrs);
+      laneEnds.push(it.clampedEnd);
     } else {
-      laneEnds[lane] = it.endHrs;
+      laneEnds[lane] = it.clampedEnd;
     }
     return {
       job: it.job,
       lane,
       startFrac: it.startFrac,
-      widthFrac: Math.max(5.5, it.widthFrac),
-      pickup: it.pickup,
-      dropoff: it.dropoff,
-      durHrs: it.durHrs,
+      widthFrac: Math.min(100 - it.startFrac, it.widthFrac),
+      pickup: it.sched.pickup,
+      dropoff: it.sched.dropoff,
+      driveHrs: it.sched.driveHrs,
+      restHrs: it.sched.restHrs,
+      totalHrs: it.sched.totalHrs,
+      continuesBefore: it.continuesBefore,
+      continuesAfter: it.continuesAfter,
+      visibleSegments: it.visibleSegments,
     };
   });
 }
@@ -137,27 +288,6 @@ function toDatetimeLocalValue(iso: string | null | undefined): string {
   return `${y}-${m}-${day}T${hh}:${mm}`;
 }
 
-function getEstimatedTimes(job: ScheduleJob) {
-  const durHrs = Math.max(0.5, job.trackedHours || (job.trackedKm > 0 ? job.trackedKm / 80 : 1));
-  let pickup: Date;
-  let dropoff: Date;
-
-  if (job.scheduledPickupAt) {
-    pickup = new Date(job.scheduledPickupAt);
-    dropoff = job.scheduledDropoffAt
-      ? new Date(job.scheduledDropoffAt)
-      : new Date(pickup.getTime() + durHrs * 3600_000);
-  } else if (job.requiredBy) {
-    dropoff = new Date(job.requiredBy);
-    pickup = new Date(dropoff.getTime() - durHrs * 3600_000);
-  } else {
-    pickup = new Date(job.createdAt);
-    dropoff = new Date(pickup.getTime() + durHrs * 3600_000);
-  }
-
-  return { pickup, dropoff, durHrs };
-}
-
 export function DeliverySchedulePage({
   user,
   onOpenAuth,
@@ -170,7 +300,36 @@ export function DeliverySchedulePage({
   const [selectedDate, setSelectedDate] = useState<string>(() => toLocalDateStr(new Date()));
   const [showAllDays, setShowAllDays] = useState(true);
   const [viewMode, setViewMode] = useState<'gantt' | 'lanes'>('gantt');
+  const [ganttDays, setGanttDays] = useState<1 | 3 | 7>(3);
+  const [hosConfig, setHosConfig] = useState<HosConfig>(() => {
+    try {
+      const saved = localStorage.getItem('geocenter_hos_config');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          includeRest: parsed.includeRest !== false,
+          maxDriveHrs: Math.max(4, Math.min(24, Number(parsed.maxDriveHrs) || 13)),
+          restBreakHrs: Math.max(0, Math.min(24, Number(parsed.restBreakHrs ?? 10))),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_HOS_CONFIG;
+  });
   const [toast, setToast] = useState<string | null>(null);
+
+  const updateHosConfig = (patch: Partial<HosConfig>) => {
+    setHosConfig((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem('geocenter_hos_config', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   // Drag-and-drop state
   const [dragJobId, setDragJobId] = useState<number | null>(null);
@@ -182,6 +341,7 @@ export function DeliverySchedulePage({
   const [editDriverId, setEditDriverId] = useState<string>('');
   const [editPickupLocal, setEditPickupLocal] = useState<string>('');
   const [editDropoffLocal, setEditDropoffLocal] = useState<string>('');
+  const [editExtraRestHrs, setEditExtraRestHrs] = useState<string>('0');
   const [savingEdit, setSavingEdit] = useState(false);
 
   const flash = (msg: string) => {
@@ -224,13 +384,16 @@ export function DeliverySchedulePage({
   }, [user?.id]);
 
   const activeScheduleJobs = useMemo(() => {
+    const [y, m, day] = selectedDate.split('-').map(Number);
+    const dayStartMs = new Date(y, (m || 1) - 1, day || 1, 0, 0, 0).getTime();
+    const dayEndMs = dayStartMs + 24 * 3600_000;
     return deliveries.filter((d) => {
       if (d.archived || d.status === 'canceled') return false;
       if (showAllDays) return true;
-      const { pickup } = getEstimatedTimes(d);
-      return toLocalDateStr(pickup) === selectedDate;
+      const { pickup, dropoff } = getEstimatedTimes(d, hosConfig);
+      return dropoff.getTime() > dayStartMs && pickup.getTime() < dayEndMs;
     });
-  }, [deliveries, selectedDate, showAllDays]);
+  }, [deliveries, selectedDate, showAllDays, hosConfig]);
 
   const shiftDate = (deltaDays: number) => {
     const [y, m, day] = selectedDate.split('-').map(Number);
@@ -242,8 +405,7 @@ export function DeliverySchedulePage({
   const applyScheduleMove = async (
     jobId: number,
     targetDriverId: number | null,
-    slotStartHour?: number,
-    slotStartMin = 0
+    targetPickupDate?: Date
   ) => {
     if (!isDispatcher) return;
     const job = deliveries.find((d) => d.id === jobId);
@@ -254,13 +416,11 @@ export function DeliverySchedulePage({
       status: targetDriverId ? (job.status === 'pending' ? 'dispatched' : job.status) : 'pending',
     };
 
-    if (slotStartHour !== undefined) {
-      const [y, m, day] = selectedDate.split('-').map(Number);
-      const pickDate = new Date(y, (m || 1) - 1, day || 1, slotStartHour, slotStartMin, 0);
-      const durHrs = Math.max(0.5, job.trackedHours || (job.trackedKm > 0 ? job.trackedKm / 80 : 1));
-      const dropDate = new Date(pickDate.getTime() + durHrs * 3600_000);
-      patch.scheduledPickupAt = pickDate.toISOString();
-      patch.scheduledDropoffAt = dropDate.toISOString();
+    if (targetPickupDate) {
+      const driveHrs = Math.max(0.5, job.trackedHours || (job.trackedKm > 0 ? job.trackedKm / 80 : 1));
+      const built = buildDriveSchedule(targetPickupDate, driveHrs, hosConfig);
+      patch.scheduledPickupAt = built.pickup.toISOString();
+      patch.scheduledDropoffAt = built.dropoff.toISOString();
     }
 
     // Optimistic UI update so drag-and-drop feels instantaneous
@@ -288,11 +448,9 @@ export function DeliverySchedulePage({
 
     if (resp.ok) {
       const who = driverObj ? driverObj.displayName : 'Unassigned Queue';
-      const mmStr = String(slotStartMin).padStart(2, '0');
-      const timeTxt =
-        slotStartHour !== undefined
-          ? ` at ${slotStartHour > 12 ? `${slotStartHour - 12}:${mmStr} PM` : slotStartHour === 12 ? `12:${mmStr} PM` : `${slotStartHour}:${mmStr} AM`}`
-          : '';
+      const timeTxt = targetPickupDate
+        ? ` at ${targetPickupDate.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+        : '';
       flash(`Scheduled ${job.invoiceNumber} → ${who}${timeTxt}!`);
       fetchSchedule(true);
     } else {
@@ -302,11 +460,12 @@ export function DeliverySchedulePage({
   };
 
   const openQuickEdit = (job: ScheduleJob) => {
-    const { pickup, dropoff } = getEstimatedTimes(job);
+    const sched = getEstimatedTimes(job, hosConfig);
     setEditingJob(job);
     setEditDriverId(job.assignedUserId ? String(job.assignedUserId) : '');
-    setEditPickupLocal(toDatetimeLocalValue(job.scheduledPickupAt || pickup.toISOString()));
-    setEditDropoffLocal(toDatetimeLocalValue(job.scheduledDropoffAt || dropoff.toISOString()));
+    setEditPickupLocal(toDatetimeLocalValue(job.scheduledPickupAt || sched.pickup.toISOString()));
+    setEditDropoffLocal(toDatetimeLocalValue(sched.dropoff.toISOString()));
+    setEditExtraRestHrs('0');
   };
 
   const handleSaveQuickEdit = async (e: React.FormEvent) => {
@@ -340,7 +499,7 @@ export function DeliverySchedulePage({
   };
 
   const renderJobCard = (job: ScheduleJob, compact = false) => {
-    const { pickup, dropoff, durHrs } = getEstimatedTimes(job);
+    const { pickup, dropoff, driveHrs, restHrs } = getEstimatedTimes(job, hosConfig);
     const lateEta =
       job.requiredBy &&
       !['delivered', 'invoiced'].includes(job.status) &&
@@ -404,7 +563,13 @@ export function DeliverySchedulePage({
           <div className="flex items-center justify-between gap-2 text-emerald-800">
             <span className="font-bold">Est. Delivery:</span>
             <span className="font-extrabold">
-              {dropoff.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({durHrs.toFixed(1)}h)
+              {dropoff.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-slate-600">
+            <span className="font-bold">Duration:</span>
+            <span className="font-extrabold">
+              {driveHrs.toFixed(1)}h drive{restHrs > 0 ? ` + ${restHrs.toFixed(1)}h rest` : ''}
             </span>
           </div>
           {job.requiredBy && (
@@ -614,12 +779,72 @@ export function DeliverySchedulePage({
             </button>
           </div>
 
-          {isDispatcher && (
-            <div className="text-[11px] text-sky-200 font-semibold flex items-center gap-1.5">
-              <GripVertical className="w-3.5 h-3.5" />
-              Drag any delivery card onto a driver or time block to reschedule
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Multi-Day Gantt Zoom */}
+            {viewMode === 'gantt' && (
+              <div className="inline-flex p-0.5 rounded-lg bg-white/10 border border-white/15">
+                {([1, 3, 7] as const).map((days) => (
+                  <button
+                    key={days}
+                    type="button"
+                    onClick={() => setGanttDays(days)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold transition ${
+                      ganttDays === days ? 'bg-sky-500 text-white' : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    {days === 1 ? '1 Day (24h)' : `${days} Days`}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* HOS Rest Time Controls */}
+            <div className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 border border-white/15 text-[11px]">
+              <label className="inline-flex items-center gap-1.5 font-extrabold text-amber-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={hosConfig.includeRest}
+                  onChange={(e) => updateHosConfig({ includeRest: e.target.checked })}
+                  className="rounded accent-amber-400"
+                />
+                <Moon className="w-3 h-3" />
+                Include Rest Time
+              </label>
+              {hosConfig.includeRest && (
+                <>
+                  <span className="text-white/30">|</span>
+                  <label className="inline-flex items-center gap-1 text-slate-200 font-mono">
+                    Drive:
+                    <input
+                      type="number"
+                      min={4}
+                      max={24}
+                      step={1}
+                      value={hosConfig.maxDriveHrs}
+                      onChange={(e) => updateHosConfig({ maxDriveHrs: Math.max(4, Math.min(24, Number(e.target.value) || 13)) })}
+                      className="w-11 rounded bg-white text-slate-900 px-1 py-0.5 text-[11px] font-bold text-center"
+                      title="Max driving hours per shift before mandatory rest (13h Canada / 11h US)"
+                    />
+                    h
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-slate-200 font-mono">
+                    Rest:
+                    <input
+                      type="number"
+                      min={0}
+                      max={24}
+                      step={0.5}
+                      value={hosConfig.restBreakHrs}
+                      onChange={(e) => updateHosConfig({ restBreakHrs: Math.max(0, Math.min(24, Number(e.target.value) || 0)) })}
+                      className="w-11 rounded bg-white text-slate-900 px-1 py-0.5 text-[11px] font-bold text-center"
+                      title="Off-duty rest hours between driving shifts"
+                    />
+                    h
+                  </label>
+                </>
+              )}
             </div>
-          )}
+          </div>
         </div>
       </div>
 
@@ -628,13 +853,34 @@ export function DeliverySchedulePage({
           Loading live delivery schedule...
         </div>
       ) : viewMode === 'gantt' ? (
-        /* ==================== VIEW 1: INTERACTIVE DRAG-AND-DROP GANTT CHART ==================== */
+        /* ==================== VIEW 1: INTERACTIVE MULTI-DAY DRAG-AND-DROP GANTT CHART ==================== */
         (() => {
-          const now = new Date();
-          const nowHrs = now.getHours() + now.getMinutes() / 60;
+          const [sy, sm, sd] = selectedDate.split('-').map(Number);
+          const windowStart = new Date(sy, (sm || 1) - 1, sd || 1, 0, 0, 0);
+          const windowStartMs = windowStart.getTime();
+          const totalWindowHrs = ganttDays * 24;
+          const windowEndMs = windowStartMs + totalWindowHrs * 3600_000;
+
+          const dayColumns = Array.from({ length: ganttDays }, (_, idx) => {
+            const d = new Date(sy, (sm || 1) - 1, (sd || 1) + idx, 0, 0, 0);
+            return {
+              key: toLocalDateStr(d),
+              date: d,
+              label: d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }),
+              isToday: toLocalDateStr(d) === toLocalDateStr(new Date()),
+            };
+          });
+
+          // Tick intervals: 1 Day -> every 1h (24 cols), 3 Days -> every 4h (18 cols), 7 Days -> every 12h (14 cols)
+          const tickHours = ganttDays === 1 ? 1 : ganttDays === 3 ? 4 : 12;
+          const totalTicks = totalWindowHrs / tickHours;
+          const tickList = Array.from({ length: totalTicks }, (_, i) => (i * tickHours) % 24);
+          const snapMins = ganttDays === 1 ? 15 : ganttDays === 3 ? 30 : 60;
+
+          const nowMs = Date.now();
           const nowPct =
-            nowHrs >= GANTT_START_HOUR && nowHrs <= GANTT_END_HOUR
-              ? ((nowHrs - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100
+            nowMs >= windowStartMs && nowMs <= windowEndMs
+              ? ((nowMs - windowStartMs) / (windowEndMs - windowStartMs)) * 100
               : null;
 
           const ganttRows = [
@@ -652,16 +898,22 @@ export function DeliverySchedulePage({
             })),
           ];
 
-          const calcDropTimeFromEvent = (e: React.DragEvent<HTMLDivElement>) => {
+          // On the Gantt chart, include ALL non-archived active jobs that overlap the visible date window
+          const ganttJobs = deliveries.filter((d) => !d.archived && d.status !== 'canceled');
+
+          const calcDropDateFromEvent = (e: React.DragEvent<HTMLDivElement>) => {
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-            const totalMins = Math.round((relX * GANTT_TOTAL_HOURS * 60) / 15) * 15;
-            const hour = Math.min(GANTT_END_HOUR - 1, GANTT_START_HOUR + Math.floor(totalMins / 60));
-            const min = totalMins % 60;
-            const pct = ((hour + min / 60 - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100;
-            const mm = String(min).padStart(2, '0');
-            const label = hour > 12 ? `${hour - 12}:${mm} PM` : hour === 12 ? `12:${mm} PM` : `${hour}:${mm} AM`;
-            return { hour, min, pct, label };
+            const rawMins = relX * totalWindowHrs * 60;
+            const snappedMins = Math.round(rawMins / snapMins) * snapMins;
+            const dropDate = new Date(windowStartMs + snappedMins * 60_000);
+            const pct = Math.max(0, Math.min(100, ((dropDate.getTime() - windowStartMs) / (windowEndMs - windowStartMs)) * 100));
+            const label = dropDate.toLocaleString([], {
+              ...(ganttDays > 1 ? { weekday: 'short', month: 'short', day: 'numeric' } : {}),
+              hour: 'numeric',
+              minute: '2-digit',
+            });
+            return { dropDate, pct, label };
           };
 
           return (
@@ -674,31 +926,64 @@ export function DeliverySchedulePage({
                   <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-indigo-600" /> Picked Up</span>
                   <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-emerald-600" /> Delivered</span>
                   <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-rose-600" /> Late vs Req By</span>
+                  {hosConfig.includeRest && (
+                    <span className="flex items-center gap-1.5 text-amber-800">
+                      <span
+                        className="w-4 h-2.5 rounded border border-amber-400"
+                        style={{
+                          backgroundImage:
+                            'repeating-linear-gradient(45deg, rgba(251,191,36,0.55) 0, rgba(251,191,36,0.55) 3px, rgba(15,23,42,0.55) 3px, rgba(15,23,42,0.55) 6px)',
+                        }}
+                      />
+                      Rest / Off-Duty ({hosConfig.restBreakHrs}h)
+                    </span>
+                  )}
                 </div>
                 {isDispatcher && (
                   <span className="text-[11px] font-bold text-sky-700">
-                    Drag any bar left/right or across drivers (snaps to 15-min intervals)
+                    Drag any bar across drivers or days ({snapMins}-min snap) • Multi-day drives stay booked across all days
                   </span>
                 )}
               </div>
 
               <div className="overflow-x-auto">
-                <div className="min-w-[1040px]">
-                  {/* Hourly Time Axis Header */}
-                  <div className="flex border-b border-slate-200 bg-slate-50/90 sticky top-0 z-20">
-                    <div className="w-52 shrink-0 px-4 py-2.5 border-r border-slate-200 text-[11px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                <div className={ganttDays === 1 ? 'min-w-[1280px]' : 'min-w-[1080px]'}>
+                  {/* Multi-Day + Hourly Time Axis Header */}
+                  <div className="flex border-b border-slate-200 bg-slate-50/95 sticky top-0 z-20">
+                    <div className="w-56 shrink-0 px-4 py-2.5 border-r border-slate-200 text-[11px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5 text-sky-600" />
                       Person / Driver
                     </div>
-                    <div className="flex-1 grid" style={{ gridTemplateColumns: `repeat(${GANTT_TOTAL_HOURS}, minmax(0, 1fr))` }}>
-                      {GANTT_HOURS.map((h) => (
-                        <div
-                          key={h}
-                          className="px-1.5 py-2.5 border-r border-slate-200/70 text-[10px] font-mono font-extrabold text-slate-500 text-left"
-                        >
-                          {formatHourLabel(h)}
-                        </div>
-                      ))}
+                    <div className="flex-1 flex flex-col">
+                      {/* Day Header Row */}
+                      <div className="grid border-b border-slate-200/80" style={{ gridTemplateColumns: `repeat(${ganttDays}, minmax(0, 1fr))` }}>
+                        {dayColumns.map((dc) => (
+                          <div
+                            key={dc.key}
+                            className={`px-2.5 py-1.5 border-r border-slate-200 text-[11px] font-extrabold flex items-center justify-between ${
+                              dc.isToday ? 'bg-sky-50 text-sky-800' : 'text-slate-700'
+                            }`}
+                          >
+                            <span>{dc.label}</span>
+                            {dc.isToday && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white text-[9px] font-black uppercase">
+                                Today
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {/* Hour Sub-Ticks Row */}
+                      <div className="grid" style={{ gridTemplateColumns: `repeat(${totalTicks}, minmax(0, 1fr))` }}>
+                        {tickList.map((h, i) => (
+                          <div
+                            key={i}
+                            className="px-1 py-1.5 border-r border-slate-200/70 text-[9px] font-mono font-bold text-slate-500 text-left truncate"
+                          >
+                            {formatHourLabel(h)}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
 
@@ -706,17 +991,18 @@ export function DeliverySchedulePage({
                   <div className="divide-y divide-slate-200">
                     {ganttRows.map((row) => {
                       const rowKey = `gantt-${row.userId ?? 'unassigned'}`;
-                      const rowJobs = activeScheduleJobs.filter((j) => (j.assignedUserId ?? null) === row.userId);
-                      const placed = assignGanttLanes(rowJobs);
+                      const rowJobs = ganttJobs.filter((j) => (j.assignedUserId ?? null) === row.userId);
+                      const placed = assignGanttLanes(rowJobs, windowStartMs, windowEndMs, hosConfig);
                       const laneCount = Math.max(1, placed.reduce((m, p) => Math.max(m, p.lane + 1), 0));
-                      const rowHeightPx = Math.max(68, laneCount * 54 + 14);
-                      const totalHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j).durHrs, 0);
+                      const rowHeightPx = Math.max(72, laneCount * 58 + 14);
+                      const totalDriveHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).driveHrs, 0);
+                      const totalRestHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).restHrs, 0);
 
                       return (
                         <div key={rowKey} className="flex">
                           {/* Sticky Left Person Label */}
                           <div
-                            className={`w-52 shrink-0 px-4 py-3 border-r border-slate-200 flex flex-col justify-center ${
+                            className={`w-56 shrink-0 px-4 py-3 border-r border-slate-200 flex flex-col justify-center ${
                               row.userId === null ? 'bg-amber-50/50' : 'bg-white'
                             }`}
                           >
@@ -731,8 +1017,14 @@ export function DeliverySchedulePage({
                               <span className="truncate">{row.displayName}</span>
                             </div>
                             <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                              {row.role} • {rowJobs.length} {rowJobs.length === 1 ? 'job' : 'jobs'} • {totalHrs.toFixed(1)}h
+                              {row.role} • {rowJobs.length} {rowJobs.length === 1 ? 'job' : 'jobs'} • {totalDriveHrs.toFixed(1)}h drive
                             </div>
+                            {totalRestHrs > 0 && (
+                              <div className="text-[10px] font-mono font-bold text-amber-700 mt-0.5 flex items-center gap-1">
+                                <Moon className="w-2.5 h-2.5" />
+                                +{totalRestHrs.toFixed(1)}h rest ({(totalDriveHrs + totalRestHrs).toFixed(1)}h booked)
+                              </div>
+                            )}
                           </div>
 
                           {/* Interactive Timeline Drop Track */}
@@ -741,7 +1033,7 @@ export function DeliverySchedulePage({
                             onDragOver={(e) => {
                               if (!isDispatcher) return;
                               e.preventDefault();
-                              const info = calcDropTimeFromEvent(e);
+                              const info = calcDropDateFromEvent(e);
                               setDropTargetKey(rowKey);
                               setHoverTimeLabel({ rowKey, pct: info.pct, label: info.label });
                             }}
@@ -753,10 +1045,10 @@ export function DeliverySchedulePage({
                               if (!isDispatcher) return;
                               e.preventDefault();
                               const id = Number(e.dataTransfer.getData('text/plain') || dragJobId);
-                              const info = calcDropTimeFromEvent(e);
+                              const info = calcDropDateFromEvent(e);
                               setDropTargetKey(null);
                               setHoverTimeLabel(null);
-                              if (id) applyScheduleMove(id, row.userId, info.hour, info.min);
+                              if (id) applyScheduleMove(id, row.userId, info.dropDate);
                             }}
                             className={`flex-1 relative transition ${
                               dropTargetKey === rowKey
@@ -766,13 +1058,16 @@ export function DeliverySchedulePage({
                                   : 'bg-white'
                             }`}
                           >
-                            {/* Vertical Hour Gridlines */}
+                            {/* Vertical Tick Gridlines */}
                             <div
                               className="absolute inset-0 grid pointer-events-none"
-                              style={{ gridTemplateColumns: `repeat(${GANTT_TOTAL_HOURS}, minmax(0, 1fr))` }}
+                              style={{ gridTemplateColumns: `repeat(${totalTicks}, minmax(0, 1fr))` }}
                             >
-                              {GANTT_HOURS.map((h) => (
-                                <div key={h} className="border-r border-slate-100 h-full" />
+                              {tickList.map((h, i) => (
+                                <div
+                                  key={i}
+                                  className={`h-full border-r ${h === 0 && i > 0 ? 'border-slate-300' : 'border-slate-100'}`}
+                                />
                               ))}
                             </div>
 
@@ -806,8 +1101,8 @@ export function DeliverySchedulePage({
                               </div>
                             )}
 
-                            {/* Horizontal Gantt Delivery Bars */}
-                            {placed.map(({ job, lane, startFrac, widthFrac, pickup, dropoff }) => {
+                            {/* Horizontal Gantt Delivery Bars with Inline Drive + Rest Segments */}
+                            {placed.map(({ job, lane, startFrac, widthFrac, pickup, dropoff, driveHrs, restHrs, continuesBefore, continuesAfter, visibleSegments }) => {
                               const lateEta =
                                 job.requiredBy &&
                                 !['delivered', 'invoiced'].includes(job.status) &&
@@ -823,8 +1118,17 @@ export function DeliverySchedulePage({
                                       ? 'bg-amber-500 hover:bg-amber-600 border-amber-600'
                                       : 'bg-sky-600 hover:bg-sky-700 border-sky-700';
 
-                              const pTime = pickup.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-                              const dTime = dropoff.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+                              const multiDaySpan = toLocalDateStr(pickup) !== toLocalDateStr(dropoff);
+                              const pTime = pickup.toLocaleString([], {
+                                ...(multiDaySpan ? { month: 'short', day: 'numeric' } : {}),
+                                hour: 'numeric',
+                                minute: '2-digit',
+                              });
+                              const dTime = dropoff.toLocaleString([], {
+                                ...(multiDaySpan ? { month: 'short', day: 'numeric' } : {}),
+                                hour: 'numeric',
+                                minute: '2-digit',
+                              });
 
                               return (
                                 <div
@@ -844,35 +1148,65 @@ export function DeliverySchedulePage({
                                   onClick={() => (isDispatcher ? openQuickEdit(job) : undefined)}
                                   style={{
                                     left: `${startFrac}%`,
-                                    width: `${Math.min(100 - startFrac, widthFrac)}%`,
-                                    top: `${lane * 54 + 8}px`,
-                                    height: '46px',
+                                    width: `${widthFrac}%`,
+                                    top: `${lane * 58 + 8}px`,
+                                    height: '50px',
                                   }}
-                                  title={`${job.invoiceNumber} — ${job.customerName}\nEst. Pickup: ${pTime} → Est. Delivery: ${dTime}\nPickup: ${job.pickupAddress || job.pickupLsd || '—'}\nDropoff: ${job.dropoffAddress || job.dropoffLsd || '—'}${job.requiredBy ? `\nRequired By: ${new Date(job.requiredBy).toLocaleString()}` : ''}`}
-                                  className={`absolute z-20 rounded-xl border text-white px-2.5 py-1 shadow-sm flex flex-col justify-center overflow-hidden select-none transition ${barColor} ${
+                                  title={`${job.invoiceNumber} — ${job.customerName}\nEst. Pickup: ${pTime} → Est. Delivery: ${dTime}\nDriving: ${driveHrs.toFixed(1)}h${restHrs > 0 ? ` + Rest: ${restHrs.toFixed(1)}h (${(driveHrs + restHrs).toFixed(1)}h booked)` : ''}\nPickup: ${job.pickupAddress || job.pickupLsd || '—'}\nDropoff: ${job.dropoffAddress || job.dropoffLsd || '—'}${job.requiredBy ? `\nRequired By: ${new Date(job.requiredBy).toLocaleString()}` : ''}`}
+                                  className={`absolute z-20 border text-white shadow-sm flex flex-col justify-center overflow-hidden select-none transition ${barColor} ${
+                                    continuesBefore ? 'rounded-l-none border-l-2 border-l-white/70' : 'rounded-l-xl'
+                                  } ${
+                                    continuesAfter ? 'rounded-r-none border-r-2 border-r-white/70' : 'rounded-r-xl'
+                                  } ${
                                     isDispatcher ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
                                   } ${dragJobId === job.id ? 'opacity-40 ring-2 ring-white' : ''}`}
                                 >
-                                  <div className="flex items-center justify-between gap-1 text-[11px] font-extrabold leading-tight truncate">
-                                    <span className="flex items-center gap-1 truncate">
-                                      {isDispatcher && <GripVertical className="w-3 h-3 shrink-0 opacity-75" />}
-                                      <span className="truncate">{job.customerName}</span>
-                                    </span>
-                                    <span className="font-mono text-[9px] opacity-90 shrink-0">
-                                      {!isDispatcher && typeof job.driverCommission === 'number'
-                                        ? `+$${job.driverCommission.toFixed(0)}`
-                                        : job.invoiceNumber}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-1 text-[10px] font-mono opacity-90 leading-tight truncate mt-0.5">
-                                    <span className="truncate">
-                                      {pTime} → {dTime}
-                                    </span>
-                                    {job.placardsRequired && (
-                                      <span className="px-1 rounded bg-amber-300 text-amber-950 text-[8px] font-black shrink-0">
-                                        TDG
+                                  {/* Striped Rest / Off-Duty Overlay Segments */}
+                                  {visibleSegments
+                                    .filter((s) => s.type === 'rest')
+                                    .map((seg, idx) => (
+                                      <div
+                                        key={idx}
+                                        style={{
+                                          left: `${seg.leftPctInBar}%`,
+                                          width: `${seg.widthPctInBar}%`,
+                                          backgroundImage:
+                                            'repeating-linear-gradient(45deg, rgba(251,191,36,0.38) 0, rgba(251,191,36,0.38) 5px, rgba(15,23,42,0.52) 5px, rgba(15,23,42,0.52) 10px)',
+                                        }}
+                                        className="absolute inset-y-0 border-x border-amber-300/70 pointer-events-none flex items-end justify-center pb-0.5"
+                                      >
+                                        {seg.widthPctInBar >= 11 && (
+                                          <span className="px-1 rounded bg-slate-950/75 text-amber-200 text-[8px] font-mono font-black leading-tight whitespace-nowrap">
+                                            REST {seg.hours.toFixed(0)}h
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+
+                                  <div className="relative z-10 px-2.5 py-1 flex flex-col justify-center">
+                                    <div className="flex items-center justify-between gap-1 text-[11px] font-extrabold leading-tight truncate">
+                                      <span className="flex items-center gap-1 truncate">
+                                        {continuesBefore && <span className="text-[9px] opacity-85">←</span>}
+                                        {isDispatcher && <GripVertical className="w-3 h-3 shrink-0 opacity-75" />}
+                                        <span className="truncate">{job.customerName}</span>
                                       </span>
-                                    )}
+                                      <span className="font-mono text-[9px] opacity-95 shrink-0 flex items-center gap-1">
+                                        {!isDispatcher && typeof job.driverCommission === 'number'
+                                          ? `+$${job.driverCommission.toFixed(0)}`
+                                          : job.invoiceNumber}
+                                        {continuesAfter && <span>→</span>}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1 text-[10px] font-mono opacity-95 leading-tight truncate mt-0.5">
+                                      <span className="truncate">
+                                        {pTime} → {dTime} ({driveHrs.toFixed(1)}h{restHrs > 0 ? ` + ${restHrs.toFixed(0)}h rest` : ''})
+                                      </span>
+                                      {job.placardsRequired && (
+                                        <span className="px-1 rounded bg-amber-300 text-amber-950 text-[8px] font-black shrink-0">
+                                          TDG
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
                                 </div>
                               );
@@ -939,9 +1273,10 @@ export function DeliverySchedulePage({
           ).map((member) => {
             const memberJobs = activeScheduleJobs
               .filter((j) => j.assignedUserId === member.userId)
-              .sort((a, b) => getEstimatedTimes(a).pickup.getTime() - getEstimatedTimes(b).pickup.getTime());
+              .sort((a, b) => getEstimatedTimes(a, hosConfig).pickup.getTime() - getEstimatedTimes(b, hosConfig).pickup.getTime());
             const laneKey = `lane-${member.userId}`;
-            const totalHrs = memberJobs.reduce((s, j) => s + getEstimatedTimes(j).durHrs, 0);
+            const totalDriveHrs = memberJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).driveHrs, 0);
+            const totalRestHrs = memberJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).restHrs, 0);
 
             return (
               <div
@@ -976,7 +1311,7 @@ export function DeliverySchedulePage({
                       <span className="truncate">{member.displayName}</span>
                     </div>
                     <div className="text-[10px] text-slate-500 font-mono">
-                      {member.role} • {member.isOnline ? 'ONLINE' : 'Offline'} • ~{totalHrs.toFixed(1)} hrs
+                      {member.role} • {member.isOnline ? 'ONLINE' : 'Offline'} • {totalDriveHrs.toFixed(1)}h drive{totalRestHrs > 0 ? ` + ${totalRestHrs.toFixed(1)}h rest` : ''}
                     </div>
                   </div>
                   <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-black shrink-0">
@@ -1049,15 +1384,70 @@ export function DeliverySchedulePage({
                     setEditPickupLocal(e.target.value);
                     if (e.target.value) {
                       const p = new Date(e.target.value);
-                      const durHrs = Math.max(0.5, editingJob.trackedHours || 1);
+                      const driveHrs = Math.max(0.5, editingJob.trackedHours || (editingJob.trackedKm > 0 ? editingJob.trackedKm / 80 : 1));
+                      const extra = Math.max(0, Number(editExtraRestHrs) || 0);
                       if (!Number.isNaN(p.getTime())) {
-                        setEditDropoffLocal(toDatetimeLocalValue(new Date(p.getTime() + durHrs * 3600_000).toISOString()));
+                        const built = buildDriveSchedule(p, driveHrs, hosConfig, extra);
+                        setEditDropoffLocal(toDatetimeLocalValue(built.dropoff.toISOString()));
                       }
                     }
                   }}
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
                 />
               </div>
+
+              {/* Driving Hours + HOS Rest Time Breakdown */}
+              {(() => {
+                const driveHrs = Math.max(0.5, editingJob.trackedHours || (editingJob.trackedKm > 0 ? editingJob.trackedKm / 80 : 1));
+                const extra = Math.max(0, Number(editExtraRestHrs) || 0);
+                const p = editPickupLocal ? new Date(editPickupLocal) : new Date();
+                const preview = buildDriveSchedule(Number.isNaN(p.getTime()) ? new Date() : p, driveHrs, hosConfig, extra);
+                return (
+                  <div className="rounded-xl bg-amber-50/70 border border-amber-200 p-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-amber-900 flex items-center gap-1.5">
+                        <Moon className="w-3.5 h-3.5 text-amber-600" />
+                        Drive &amp; Rest Time Calculation
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setEditDropoffLocal(toDatetimeLocalValue(preview.dropoff.toISOString()))}
+                        className="px-2 py-0.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-extrabold"
+                      >
+                        Apply Auto ETA
+                      </button>
+                    </div>
+                    <div className="font-mono text-[11px] text-amber-900">
+                      Driving: <strong>{preview.driveHrs.toFixed(1)}h</strong> • Rest:{' '}
+                      <strong>{preview.restHrs.toFixed(1)}h</strong> • Total Booked:{' '}
+                      <strong>{preview.totalHrs.toFixed(1)}h</strong>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-bold text-amber-900 shrink-0">Extra Rest / Wait (hrs):</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={72}
+                        step={0.5}
+                        value={editExtraRestHrs}
+                        onChange={(e) => {
+                          setEditExtraRestHrs(e.target.value);
+                          const ex = Math.max(0, Number(e.target.value) || 0);
+                          if (editPickupLocal) {
+                            const pd = new Date(editPickupLocal);
+                            if (!Number.isNaN(pd.getTime())) {
+                              const built = buildDriveSchedule(pd, driveHrs, hosConfig, ex);
+                              setEditDropoffLocal(toDatetimeLocalValue(built.dropoff.toISOString()));
+                            }
+                          }
+                        }}
+                        className="w-20 rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Estimated Delivery Date &amp; Time</label>
                 <input
