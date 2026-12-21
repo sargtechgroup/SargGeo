@@ -765,6 +765,26 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                   >
                     Delivered
                   </button>
+                  {isDispatcher && job.assignedUserId && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await fetch(`/api/v1/modules/delivery/jobs/${job.id}`, {
+                          method: 'PATCH',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ resendForApproval: true }),
+                        });
+                        if (r.ok) {
+                          flash(`Resent ${job.invoiceNumber} to ${job.assignedName || 'driver'} for approval!`);
+                          fetchDispatchData();
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold"
+                      title="Re-prompt driver on their phone/app to approve this delivery"
+                    >
+                      Resend Approval
+                    </button>
+                  )}
                   {job.pickupLat !== null && job.pickupLng !== null && (
                     <button
                       type="button"
