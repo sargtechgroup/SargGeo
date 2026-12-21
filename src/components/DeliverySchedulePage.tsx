@@ -16,6 +16,8 @@ import {
   Columns,
   X,
   Moon,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import type { GeoCenterUser } from './AuthModal.tsx';
 
@@ -59,6 +61,29 @@ interface ScheduleJob {
   driverAckAt?: string | null;
   archived?: boolean;
   createdAt: string;
+}
+
+interface RestBlock {
+  id: number;
+  userId: number;
+  userName?: string;
+  startAt: string;
+  endAt: string;
+  restType: string;
+  notes: string;
+  createdAt?: string;
+}
+
+const REST_TYPE_PRESETS: { value: string; label: string; defaultHours: number }[] = [
+  { value: 'hos_rest', label: 'Mandatory HOS Rest', defaultHours: 10 },
+  { value: 'sleeper_berth', label: 'Sleeper Berth', defaultHours: 8 },
+  { value: 'cycle_reset', label: '36h Cycle Reset', defaultHours: 36 },
+  { value: 'day_off', label: 'Off-Duty / Day Off', defaultHours: 24 },
+  { value: 'break', label: 'Short Break / Meal', defaultHours: 1 },
+];
+
+function restTypeLabel(code: string): string {
+  return REST_TYPE_PRESETS.find((p) => p.value === code)?.label || 'Assigned Rest';
 }
 
 interface DeliverySchedulePageProps {
@@ -181,6 +206,7 @@ function getEstimatedTimes(job: ScheduleJob, hos: HosConfig) {
 }
 
 interface PlacedGanttJob {
+  kind: 'job';
   job: ScheduleJob;
   lane: number;
   startFrac: number;
@@ -195,15 +221,31 @@ interface PlacedGanttJob {
   visibleSegments: { type: 'drive' | 'rest'; leftPctInBar: number; widthPctInBar: number; hours: number }[];
 }
 
+interface PlacedGanttRest {
+  kind: 'rest';
+  rest: RestBlock;
+  lane: number;
+  startFrac: number;
+  widthFrac: number;
+  start: Date;
+  end: Date;
+  hours: number;
+  continuesBefore: boolean;
+  continuesAfter: boolean;
+}
+
+type PlacedGanttItem = PlacedGanttJob | PlacedGanttRest;
+
 function assignGanttLanes(
   jobs: ScheduleJob[],
+  rests: RestBlock[],
   windowStartMs: number,
   windowEndMs: number,
   hos: HosConfig
-): PlacedGanttJob[] {
+): PlacedGanttItem[] {
   const totalWindowMs = Math.max(3600_000, windowEndMs - windowStartMs);
 
-  const items = jobs
+  const jobItems = jobs
     .map((job) => {
       const sched = getEstimatedTimes(job, hos);
       const startMs = sched.pickup.getTime();
@@ -229,6 +271,7 @@ function assignGanttLanes(
         .filter((x): x is NonNullable<typeof x> => x !== null);
 
       return {
+        kind: 'job' as const,
         job,
         sched,
         clampedStart,
@@ -240,11 +283,40 @@ function assignGanttLanes(
         visibleSegments,
       };
     })
-    .filter((x): x is NonNullable<typeof x> => x !== null)
-    .sort((a, b) => a.clampedStart - b.clampedStart);
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  const restItems = rests
+    .map((rest) => {
+      const start = new Date(rest.startAt);
+      const end = new Date(rest.endAt);
+      const startMs = start.getTime();
+      const endMs = end.getTime();
+      if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= windowStartMs || startMs >= windowEndMs) return null;
+
+      const clampedStart = Math.max(windowStartMs, startMs);
+      const clampedEnd = Math.min(windowEndMs, Math.max(clampedStart + 30 * 60_000, endMs));
+      const hours = Math.max(0.5, (endMs - startMs) / 3600_000);
+
+      return {
+        kind: 'rest' as const,
+        rest,
+        start,
+        end,
+        hours,
+        clampedStart,
+        clampedEnd,
+        startFrac: ((clampedStart - windowStartMs) / totalWindowMs) * 100,
+        widthFrac: Math.max(3.5, ((clampedEnd - clampedStart) / totalWindowMs) * 100),
+        continuesBefore: startMs < windowStartMs,
+        continuesAfter: endMs > windowEndMs,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  const combined = [...jobItems, ...restItems].sort((a, b) => a.clampedStart - b.clampedStart);
 
   const laneEnds: number[] = [];
-  return items.map((it) => {
+  return combined.map((it) => {
     let lane = laneEnds.findIndex((end) => end <= it.clampedStart + 60_000);
     if (lane === -1) {
       lane = laneEnds.length;
@@ -252,7 +324,22 @@ function assignGanttLanes(
     } else {
       laneEnds[lane] = it.clampedEnd;
     }
+    if (it.kind === 'rest') {
+      return {
+        kind: 'rest' as const,
+        rest: it.rest,
+        lane,
+        startFrac: it.startFrac,
+        widthFrac: Math.min(100 - it.startFrac, it.widthFrac),
+        start: it.start,
+        end: it.end,
+        hours: it.hours,
+        continuesBefore: it.continuesBefore,
+        continuesAfter: it.continuesAfter,
+      };
+    }
     return {
+      kind: 'job' as const,
       job: it.job,
       lane,
       startFrac: it.startFrac,
@@ -297,6 +384,7 @@ export function DeliverySchedulePage({
   const [isDispatcher, setIsDispatcher] = useState(true);
   const [teamMembers, setTeamMembers] = useState<ScheduleMember[]>([]);
   const [deliveries, setDeliveries] = useState<ScheduleJob[]>([]);
+  const [restBlocks, setRestBlocks] = useState<RestBlock[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>(() => toLocalDateStr(new Date()));
   const [showAllDays, setShowAllDays] = useState(true);
   const [viewMode, setViewMode] = useState<'gantt' | 'lanes'>('gantt');
@@ -333,8 +421,20 @@ export function DeliverySchedulePage({
 
   // Drag-and-drop state
   const [dragJobId, setDragJobId] = useState<number | null>(null);
+  const [dragRestId, setDragRestId] = useState<number | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [hoverTimeLabel, setHoverTimeLabel] = useState<{ rowKey: string; pct: number; label: string } | null>(null);
+
+  // Assign / Edit Rest Time Modal
+  const [restModalOpen, setRestModalOpen] = useState(false);
+  const [editingRestId, setEditingRestId] = useState<number | null>(null);
+  const [restDriverId, setRestDriverId] = useState<string>('');
+  const [restType, setRestType] = useState<string>('hos_rest');
+  const [restStartLocal, setRestStartLocal] = useState<string>('');
+  const [restDurationHrs, setRestDurationHrs] = useState<string>('10');
+  const [restEndLocal, setRestEndLocal] = useState<string>('');
+  const [restNotes, setRestNotes] = useState<string>('');
+  const [savingRest, setSavingRest] = useState(false);
 
   // Quick Reschedule / Assign Modal (great for touch / fine time tuning!)
   const [editingJob, setEditingJob] = useState<ScheduleJob | null>(null);
@@ -362,6 +462,7 @@ export function DeliverySchedulePage({
         setIsDispatcher(Boolean(data.isDispatcher));
         setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
         setDeliveries(Array.isArray(data.deliveries) ? data.deliveries : []);
+        setRestBlocks(Array.isArray(data.restBlocks) ? data.restBlocks : []);
       }
     } catch {
       // ignore offline
@@ -455,6 +556,118 @@ export function DeliverySchedulePage({
       fetchSchedule(true);
     } else {
       flash('Could not update schedule.');
+      fetchSchedule(true);
+    }
+  };
+
+  const openAssignRestModal = (presetDriverId?: number | null, existing?: RestBlock) => {
+    if (existing) {
+      const s = new Date(existing.startAt);
+      const e = new Date(existing.endAt);
+      const hrs = Math.max(0.5, Math.round(((e.getTime() - s.getTime()) / 3600_000) * 10) / 10);
+      setEditingRestId(existing.id);
+      setRestDriverId(String(existing.userId));
+      setRestType(existing.restType || 'hos_rest');
+      setRestStartLocal(toDatetimeLocalValue(existing.startAt));
+      setRestEndLocal(toDatetimeLocalValue(existing.endAt));
+      setRestDurationHrs(String(hrs));
+      setRestNotes(existing.notes || '');
+    } else {
+      const defaultDriver = presetDriverId || teamMembers[0]?.userId || '';
+      const start = new Date();
+      start.setMinutes(0, 0, 0);
+      const dur = hosConfig.restBreakHrs || 10;
+      const end = new Date(start.getTime() + dur * 3600_000);
+      setEditingRestId(null);
+      setRestDriverId(defaultDriver ? String(defaultDriver) : '');
+      setRestType('hos_rest');
+      setRestStartLocal(toDatetimeLocalValue(start.toISOString()));
+      setRestEndLocal(toDatetimeLocalValue(end.toISOString()));
+      setRestDurationHrs(String(dur));
+      setRestNotes('');
+    }
+    setRestModalOpen(true);
+  };
+
+  const handleSaveRestBlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!restDriverId || !restStartLocal) return;
+    setSavingRest(true);
+    try {
+      const startIso = new Date(restStartLocal).toISOString();
+      const endIso = restEndLocal
+        ? new Date(restEndLocal).toISOString()
+        : new Date(new Date(restStartLocal).getTime() + Math.max(0.5, Number(restDurationHrs) || 10) * 3600_000).toISOString();
+      const url = editingRestId
+        ? `/api/v1/modules/delivery/rest-blocks/${editingRestId}`
+        : '/api/v1/modules/delivery/rest-blocks';
+      const method = editingRestId ? 'PATCH' : 'POST';
+      const resp = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: Number(restDriverId),
+          startAt: startIso,
+          endAt: endIso,
+          hours: Number(restDurationHrs) || 10,
+          restType,
+          notes: restNotes,
+        }),
+      });
+      if (resp.ok) {
+        const who = teamMembers.find((m) => m.userId === Number(restDriverId))?.displayName || 'Driver';
+        flash(editingRestId ? `Updated rest time for ${who}!` : `Assigned rest time to ${who}!`);
+        setRestModalOpen(false);
+        fetchSchedule(true);
+      } else {
+        flash('Could not save rest time.');
+      }
+    } finally {
+      setSavingRest(false);
+    }
+  };
+
+  const handleDeleteRestBlock = async (id: number) => {
+    setRestBlocks((prev) => prev.filter((r) => r.id !== id));
+    const resp = await fetch(`/api/v1/modules/delivery/rest-blocks/${id}`, { method: 'DELETE' });
+    if (resp.ok) {
+      flash('Removed rest time block.');
+      setRestModalOpen(false);
+      fetchSchedule(true);
+    } else {
+      fetchSchedule(true);
+    }
+  };
+
+  const applyRestBlockMove = async (restId: number, targetDriverId: number | null, targetStartDate?: Date) => {
+    if (!isDispatcher || !targetDriverId) return;
+    const rb = restBlocks.find((r) => r.id === restId);
+    if (!rb) return;
+    const origDurMs = Math.max(1800_000, new Date(rb.endAt).getTime() - new Date(rb.startAt).getTime());
+    const nextStart = targetStartDate || new Date(rb.startAt);
+    const nextEnd = new Date(nextStart.getTime() + origDurMs);
+
+    setRestBlocks((prev) =>
+      prev.map((r) =>
+        r.id === restId
+          ? { ...r, userId: targetDriverId, startAt: nextStart.toISOString(), endAt: nextEnd.toISOString() }
+          : r
+      )
+    );
+    const resp = await fetch(`/api/v1/modules/delivery/rest-blocks/${restId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: targetDriverId,
+        startAt: nextStart.toISOString(),
+        endAt: nextEnd.toISOString(),
+      }),
+    });
+    if (resp.ok) {
+      const who = teamMembers.find((m) => m.userId === targetDriverId)?.displayName || 'Driver';
+      flash(`Moved rest time → ${who}!`);
+      fetchSchedule(true);
+    } else {
       fetchSchedule(true);
     }
   };
@@ -693,6 +906,16 @@ export function DeliverySchedulePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isDispatcher && (
+              <button
+                type="button"
+                onClick={() => openAssignRestModal()}
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-sm transition"
+              >
+                <Moon className="w-3.5 h-3.5" />
+                Assign Rest Time
+              </button>
+            )}
             <div className="inline-flex p-1 rounded-xl bg-white/10 border border-white/15">
               <button
                 type="button"
@@ -992,11 +1215,17 @@ export function DeliverySchedulePage({
                     {ganttRows.map((row) => {
                       const rowKey = `gantt-${row.userId ?? 'unassigned'}`;
                       const rowJobs = ganttJobs.filter((j) => (j.assignedUserId ?? null) === row.userId);
-                      const placed = assignGanttLanes(rowJobs, windowStartMs, windowEndMs, hosConfig);
+                      const rowRests = row.userId !== null ? restBlocks.filter((r) => r.userId === row.userId) : [];
+                      const placed = assignGanttLanes(rowJobs, rowRests, windowStartMs, windowEndMs, hosConfig);
                       const laneCount = Math.max(1, placed.reduce((m, p) => Math.max(m, p.lane + 1), 0));
                       const rowHeightPx = Math.max(72, laneCount * 58 + 14);
                       const totalDriveHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).driveHrs, 0);
-                      const totalRestHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).restHrs, 0);
+                      const assignedRestHrs = rowRests.reduce(
+                        (s, r) => s + Math.max(0, (new Date(r.endAt).getTime() - new Date(r.startAt).getTime()) / 3600_000),
+                        0
+                      );
+                      const totalRestHrs =
+                        rowJobs.reduce((s, j) => s + getEstimatedTimes(j, hosConfig).restHrs, 0) + assignedRestHrs;
 
                       return (
                         <div key={rowKey} className="flex">
@@ -1006,15 +1235,28 @@ export function DeliverySchedulePage({
                               row.userId === null ? 'bg-amber-50/50' : 'bg-white'
                             }`}
                           >
-                            <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5 truncate">
-                              {row.userId !== null && (
-                                <span
-                                  className={`w-2 h-2 rounded-full shrink-0 ${
-                                    row.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                                  }`}
-                                />
+                            <div className="flex items-center justify-between gap-1">
+                              <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5 truncate">
+                                {row.userId !== null && (
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${
+                                      row.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                    }`}
+                                  />
+                                )}
+                                <span className="truncate">{row.displayName}</span>
+                              </div>
+                              {isDispatcher && row.userId !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAssignRestModal(row.userId)}
+                                  className="px-1.5 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-[9px] font-extrabold shrink-0 flex items-center gap-0.5"
+                                  title={`Assign rest time to ${row.displayName}`}
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                  Rest
+                                </button>
                               )}
-                              <span className="truncate">{row.displayName}</span>
                             </div>
                             <div className="text-[10px] font-mono text-slate-500 mt-0.5">
                               {row.role} • {rowJobs.length} {rowJobs.length === 1 ? 'job' : 'jobs'} • {totalDriveHrs.toFixed(1)}h drive
@@ -1044,11 +1286,19 @@ export function DeliverySchedulePage({
                             onDrop={(e) => {
                               if (!isDispatcher) return;
                               e.preventDefault();
-                              const id = Number(e.dataTransfer.getData('text/plain') || dragJobId);
+                              const raw = e.dataTransfer.getData('text/plain');
                               const info = calcDropDateFromEvent(e);
                               setDropTargetKey(null);
                               setHoverTimeLabel(null);
-                              if (id) applyScheduleMove(id, row.userId, info.dropDate);
+                              if (raw.startsWith('rest:')) {
+                                const rId = Number(raw.slice(5));
+                                if (rId && row.userId !== null) applyRestBlockMove(rId, row.userId, info.dropDate);
+                              } else if (dragRestId && row.userId !== null && !raw) {
+                                applyRestBlockMove(dragRestId, row.userId, info.dropDate);
+                              } else {
+                                const id = Number(raw.replace(/^job:/, '') || dragJobId);
+                                if (id) applyScheduleMove(id, row.userId, info.dropDate);
+                              }
                             }}
                             className={`flex-1 relative transition ${
                               dropTargetKey === rowKey
@@ -1101,8 +1351,71 @@ export function DeliverySchedulePage({
                               </div>
                             )}
 
-                            {/* Horizontal Gantt Delivery Bars with Inline Drive + Rest Segments */}
-                            {placed.map(({ job, lane, startFrac, widthFrac, pickup, dropoff, driveHrs, restHrs, continuesBefore, continuesAfter, visibleSegments }) => {
+                            {/* Horizontal Gantt Delivery & Assigned Rest Bars */}
+                            {placed.map((item) => {
+                              if (item.kind === 'rest') {
+                                const { rest, lane, startFrac, widthFrac, start, end, hours, continuesBefore, continuesAfter } = item;
+                                const multiDay = toLocalDateStr(start) !== toLocalDateStr(end);
+                                const sTime = start.toLocaleString([], {
+                                  ...(multiDay ? { month: 'short', day: 'numeric' } : {}),
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                });
+                                const eTime = end.toLocaleString([], {
+                                  ...(multiDay ? { month: 'short', day: 'numeric' } : {}),
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                });
+                                return (
+                                  <div
+                                    key={`rest-${rest.id}`}
+                                    draggable={isDispatcher}
+                                    onDragStart={(e) => {
+                                      if (!isDispatcher) return;
+                                      setDragRestId(rest.id);
+                                      e.dataTransfer.setData('text/plain', `rest:${rest.id}`);
+                                      e.dataTransfer.effectAllowed = 'move';
+                                    }}
+                                    onDragEnd={() => {
+                                      setDragRestId(null);
+                                      setDropTargetKey(null);
+                                      setHoverTimeLabel(null);
+                                    }}
+                                    onClick={() => (isDispatcher ? openAssignRestModal(rest.userId, rest) : undefined)}
+                                    style={{
+                                      left: `${startFrac}%`,
+                                      width: `${widthFrac}%`,
+                                      top: `${lane * 58 + 8}px`,
+                                      height: '50px',
+                                      backgroundImage:
+                                        'repeating-linear-gradient(45deg, rgba(245,158,11,0.28) 0, rgba(245,158,11,0.28) 6px, rgba(30,41,59,0.92) 6px, rgba(30,41,59,0.92) 12px)',
+                                    }}
+                                    title={`${restTypeLabel(rest.restType)} (${hours.toFixed(1)}h)\n${sTime} → ${eTime}${rest.notes ? `\nNotes: ${rest.notes}` : ''}`}
+                                    className={`absolute z-20 border-2 border-amber-400 text-amber-100 shadow-sm flex flex-col justify-center overflow-hidden select-none transition ${
+                                      continuesBefore ? 'rounded-l-none' : 'rounded-l-xl'
+                                    } ${continuesAfter ? 'rounded-r-none' : 'rounded-r-xl'} ${
+                                      isDispatcher ? 'cursor-grab active:cursor-grabbing hover:border-amber-300' : 'cursor-default'
+                                    } ${dragRestId === rest.id ? 'opacity-40 ring-2 ring-amber-300' : ''}`}
+                                  >
+                                    <div className="px-2.5 py-1 flex flex-col justify-center">
+                                      <div className="flex items-center justify-between gap-1 text-[11px] font-black leading-tight truncate text-amber-200">
+                                        <span className="flex items-center gap-1 truncate">
+                                          <Moon className="w-3 h-3 shrink-0 text-amber-300" />
+                                          <span className="truncate">{restTypeLabel(rest.restType)}</span>
+                                        </span>
+                                        <span className="font-mono text-[9px] bg-amber-400/20 px-1 rounded shrink-0">
+                                          {hours.toFixed(1)}h
+                                        </span>
+                                      </div>
+                                      <div className="text-[10px] font-mono text-amber-100/90 leading-tight truncate mt-0.5">
+                                        {sTime} → {eTime}{rest.notes ? ` • ${rest.notes}` : ''}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              const { job, lane, startFrac, widthFrac, pickup, dropoff, driveHrs, restHrs, continuesBefore, continuesAfter, visibleSegments } = item;
                               const lateEta =
                                 job.requiredBy &&
                                 !['delivered', 'invoiced'].includes(job.status) &&
@@ -1290,9 +1603,15 @@ export function DeliverySchedulePage({
                 onDrop={(e) => {
                   if (!isDispatcher) return;
                   e.preventDefault();
-                  const id = Number(e.dataTransfer.getData('text/plain') || dragJobId);
+                  const raw = e.dataTransfer.getData('text/plain');
                   setDropTargetKey(null);
-                  if (id) applyScheduleMove(id, member.userId);
+                  if (raw.startsWith('rest:')) {
+                    const rId = Number(raw.slice(5));
+                    if (rId) applyRestBlockMove(rId, member.userId);
+                  } else {
+                    const id = Number(raw.replace(/^job:/, '') || dragJobId);
+                    if (id) applyScheduleMove(id, member.userId);
+                  }
                 }}
                 className={`rounded-2xl border-2 p-3.5 space-y-3 min-h-[260px] transition ${
                   dropTargetKey === laneKey
@@ -1319,12 +1638,48 @@ export function DeliverySchedulePage({
                   </span>
                 </div>
 
-                {memberJobs.length === 0 ? (
+                {memberJobs.length === 0 && restBlocks.filter((r) => r.userId === member.userId).length === 0 ? (
                   <div className="py-10 text-center text-[11px] text-slate-400 border border-dashed border-slate-200 rounded-xl">
                     {isDispatcher ? `Drop a delivery here to assign to ${member.displayName}` : 'No scheduled deliveries'}
                   </div>
                 ) : (
-                  <div className="space-y-2.5">{memberJobs.map((j) => renderJobCard(j))}</div>
+                  <div className="space-y-2.5">
+                    {restBlocks
+                      .filter((r) => r.userId === member.userId)
+                      .map((rb) => {
+                        const s = new Date(rb.startAt);
+                        const e = new Date(rb.endAt);
+                        const hrs = Math.max(0.5, (e.getTime() - s.getTime()) / 3600_000);
+                        return (
+                          <div
+                            key={`lane-rest-${rb.id}`}
+                            className="rounded-xl bg-slate-900 border-2 border-amber-400 p-3 text-amber-100 text-xs space-y-1 shadow-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-black text-amber-300 flex items-center gap-1.5">
+                                <Moon className="w-3.5 h-3.5" />
+                                {restTypeLabel(rb.restType)} ({hrs.toFixed(1)}h)
+                              </span>
+                              {isDispatcher && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAssignRestModal(rb.userId, rb)}
+                                  className="text-[10px] font-bold text-amber-200 hover:underline"
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                            <div className="font-mono text-[10px] text-amber-100/90">
+                              {s.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} →{' '}
+                              {e.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                            </div>
+                            {rb.notes && <div className="text-[11px] text-slate-300">{rb.notes}</div>}
+                          </div>
+                        );
+                      })}
+                    {memberJobs.map((j) => renderJobCard(j))}
+                  </div>
                 )}
               </div>
             );
@@ -1475,6 +1830,187 @@ export function DeliverySchedulePage({
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 {savingEdit ? 'Saving...' : 'Save Schedule'}
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Assign / Edit Rest Time Modal */}
+      {restModalOpen && (
+        <div className="fixed inset-0 z-[1900] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveRestBlock}
+            className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <Moon className="w-3.5 h-3.5" />
+                  {editingRestId ? 'Edit Assigned Rest Time' : 'Assign Driver Rest / Off-Duty Time'}
+                </div>
+                <div className="text-sm font-black">Block Off-Duty &amp; HOS Rest on Schedule</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Driver / Person *</label>
+                <select
+                  required
+                  value={restDriverId}
+                  onChange={(e) => setRestDriverId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold"
+                >
+                  <option value="">Select driver...</option>
+                  {teamMembers.map((m) => (
+                    <option key={m.userId} value={m.userId}>
+                      {m.isOnline ? '● ONLINE — ' : '○ Offline — '}
+                      {m.displayName} ({m.role})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Rest Type</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {REST_TYPE_PRESETS.map((p) => (
+                    <button
+                      key={p.value}
+                      type="button"
+                      onClick={() => {
+                        setRestType(p.value);
+                        setRestDurationHrs(String(p.defaultHours));
+                        if (restStartLocal) {
+                          const s = new Date(restStartLocal);
+                          if (!Number.isNaN(s.getTime())) {
+                            setRestEndLocal(toDatetimeLocalValue(new Date(s.getTime() + p.defaultHours * 3600_000).toISOString()));
+                          }
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                        restType === p.value
+                          ? 'bg-amber-500 border-amber-600 text-slate-950'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-amber-50'
+                      }`}
+                    >
+                      {p.label} ({p.defaultHours}h)
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Start Date &amp; Time *</label>
+                  <input
+                    required
+                    type="datetime-local"
+                    value={restStartLocal}
+                    onChange={(e) => {
+                      setRestStartLocal(e.target.value);
+                      if (e.target.value) {
+                        const s = new Date(e.target.value);
+                        const hrs = Math.max(0.5, Number(restDurationHrs) || 10);
+                        if (!Number.isNaN(s.getTime())) {
+                          setRestEndLocal(toDatetimeLocalValue(new Date(s.getTime() + hrs * 3600_000).toISOString()));
+                        }
+                      }
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Duration (hours)</label>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={168}
+                    step={0.5}
+                    value={restDurationHrs}
+                    onChange={(e) => {
+                      setRestDurationHrs(e.target.value);
+                      const hrs = Math.max(0.5, Number(e.target.value) || 10);
+                      if (restStartLocal) {
+                        const s = new Date(restStartLocal);
+                        if (!Number.isNaN(s.getTime())) {
+                          setRestEndLocal(toDatetimeLocalValue(new Date(s.getTime() + hrs * 3600_000).toISOString()));
+                        }
+                      }
+                    }}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">End Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={restEndLocal}
+                  onChange={(e) => {
+                    setRestEndLocal(e.target.value);
+                    if (restStartLocal && e.target.value) {
+                      const s = new Date(restStartLocal);
+                      const en = new Date(e.target.value);
+                      if (!Number.isNaN(s.getTime()) && !Number.isNaN(en.getTime()) && en.getTime() > s.getTime()) {
+                        setRestDurationHrs(String(Math.round(((en.getTime() - s.getTime()) / 3600_000) * 10) / 10));
+                      }
+                    }
+                  }}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Notes (optional)</label>
+                <input
+                  type="text"
+                  value={restNotes}
+                  onChange={(e) => setRestNotes(e.target.value)}
+                  placeholder="e.g. Hotel in Red Deer, 36h HOS cycle reset..."
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+              {editingRestId ? (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteRestBlock(editingRestId)}
+                  className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-extrabold flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRestModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingRest || !restDriverId}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 text-xs font-black flex items-center gap-1.5"
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  {savingRest ? 'Saving...' : editingRestId ? 'Save Rest Time' : 'Assign Rest Time'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

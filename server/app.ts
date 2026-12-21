@@ -4801,6 +4801,19 @@ export function createApiApp() {
         created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_delivery_driver_alerts_user ON delivery_driver_alerts(user_id, acknowledged_at);
+      CREATE TABLE IF NOT EXISTS delivery_rest_blocks (
+        id                 BIGSERIAL PRIMARY KEY,
+        subscription_id    BIGINT REFERENCES company_module_subscriptions(id) ON DELETE CASCADE,
+        user_id            BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_by_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        start_at           TIMESTAMPTZ NOT NULL,
+        end_at             TIMESTAMPTZ NOT NULL,
+        rest_type          TEXT NOT NULL DEFAULT 'hos_rest',
+        notes              TEXT NOT NULL DEFAULT '',
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_rest_blocks_sub ON delivery_rest_blocks(subscription_id, start_at);
+      CREATE INDEX IF NOT EXISTS idx_delivery_rest_blocks_user ON delivery_rest_blocks(user_id, start_at);
     `);
     deliveryTablesReady = true;
   }
@@ -5372,6 +5385,35 @@ export function createApiApp() {
         };
       });
 
+      const restRows = await pool.query(
+        isDispatcher
+          ? `SELECT rb.*, u.display_name AS user_name
+             FROM delivery_rest_blocks rb
+             LEFT JOIN users u ON u.id = rb.user_id
+             WHERE ($2::bigint IS NOT NULL AND rb.subscription_id = $2::bigint)
+                OR rb.created_by_user_id = $1
+                OR rb.user_id = $1
+             ORDER BY rb.start_at ASC
+             LIMIT 200`
+          : `SELECT rb.*, u.display_name AS user_name
+             FROM delivery_rest_blocks rb
+             LEFT JOIN users u ON u.id = rb.user_id
+             WHERE rb.user_id = $1
+             ORDER BY rb.start_at ASC
+             LIMIT 200`,
+        isDispatcher ? [user.id, sub ? Number(sub.id) : null] : [user.id]
+      );
+      const restBlocks = restRows.rows.map((r) => ({
+        id: Number(r.id),
+        userId: Number(r.user_id),
+        userName: String(r.user_name || ''),
+        startAt: r.start_at,
+        endAt: r.end_at,
+        restType: String(r.rest_type || 'hos_rest'),
+        notes: String(r.notes || ''),
+        createdAt: r.created_at,
+      }));
+
       res.json({
         hasAccess: Boolean(sub || user.isAdmin),
         myRole,
@@ -5391,6 +5433,7 @@ export function createApiApp() {
           : null,
         teamMembers,
         deliveries,
+        restBlocks,
       });
     } catch (err) {
       console.error('[modules/delivery/overview] error:', err);
@@ -6217,6 +6260,107 @@ export function createApiApp() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to acknowledge alert.' });
+    }
+  });
+
+  // Assign a Rest / Off-Duty Time Block to a Driver on the Schedule
+  app.post('/api/v1/modules/delivery/rest-blocks', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const b = req.body || {};
+      const targetUserId = Number(b.userId);
+      const startAt = b.startAt ? new Date(String(b.startAt)) : null;
+      let endAt = b.endAt ? new Date(String(b.endAt)) : null;
+      const hours = Number(b.hours || 0);
+      if (!targetUserId || !startAt || Number.isNaN(startAt.getTime())) {
+        res.status(400).json({ error: 'Valid driver and start time are required.' });
+        return;
+      }
+      if (!endAt || Number.isNaN(endAt.getTime()) || endAt.getTime() <= startAt.getTime()) {
+        const dur = Math.max(0.5, hours || 10);
+        endAt = new Date(startAt.getTime() + dur * 3600_000);
+      }
+      const uRes = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const myOrg = String(uRes.rows[0]?.organization || '');
+      const sub = await findUserDeliverySubscription(pool, user.id, myOrg);
+      const role = await getDeliveryRole(pool, user, sub);
+      if (role !== 'owner' && role !== 'dispatcher') {
+        res.status(403).json({ error: 'Only dispatchers can assign rest time.' });
+        return;
+      }
+      const restType = String(b.restType || 'hos_rest').slice(0, 48);
+      const notes = String(b.notes || '').trim().slice(0, 240);
+      const ins = await pool.query(
+        `INSERT INTO delivery_rest_blocks (subscription_id, user_id, created_by_user_id, start_at, end_at, rest_type, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, start_at, end_at, rest_type, notes, created_at`,
+        [sub ? Number(sub.id) : null, targetUserId, user.id, startAt.toISOString(), endAt.toISOString(), restType, notes]
+      );
+      res.json({ ok: true, id: Number(ins.rows[0].id), restBlock: ins.rows[0] });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to assign rest time.' });
+    }
+  });
+
+  // Update / Drag-Move an Assigned Rest Block
+  app.patch('/api/v1/modules/delivery/rest-blocks/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const id = Number(req.params.id);
+      const curRes = await pool.query(`SELECT * FROM delivery_rest_blocks WHERE id = $1`, [id]);
+      if (curRes.rows.length === 0) {
+        res.status(404).json({ error: 'Rest block not found.' });
+        return;
+      }
+      const cur = curRes.rows[0];
+      const b = req.body || {};
+      const nextUserId = b.userId !== undefined ? Number(b.userId) : Number(cur.user_id);
+      const nextStart = b.startAt ? new Date(String(b.startAt)) : new Date(cur.start_at);
+      let nextEnd = b.endAt ? new Date(String(b.endAt)) : new Date(cur.end_at);
+      if (nextEnd.getTime() <= nextStart.getTime()) {
+        const origDur = Math.max(1800_000, new Date(cur.end_at).getTime() - new Date(cur.start_at).getTime());
+        nextEnd = new Date(nextStart.getTime() + origDur);
+      }
+      const nextType = b.restType !== undefined ? String(b.restType || 'hos_rest').slice(0, 48) : String(cur.rest_type || 'hos_rest');
+      const nextNotes = b.notes !== undefined ? String(b.notes || '').trim().slice(0, 240) : String(cur.notes || '');
+      await pool.query(
+        `UPDATE delivery_rest_blocks
+         SET user_id = $2, start_at = $3, end_at = $4, rest_type = $5, notes = $6
+         WHERE id = $1`,
+        [id, nextUserId, nextStart.toISOString(), nextEnd.toISOString(), nextType, nextNotes]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update rest block.' });
+    }
+  });
+
+  // Delete an Assigned Rest Block
+  app.delete('/api/v1/modules/delivery/rest-blocks/:id', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      await pool.query(`DELETE FROM delivery_rest_blocks WHERE id = $1`, [Number(req.params.id)]);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete rest block.' });
     }
   });
 
