@@ -66,12 +66,57 @@ interface DeliverySchedulePageProps {
   onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
 }
 
-const TIME_SLOTS = [
-  { id: 'morning', label: 'Morning', range: '6:00 AM – 10:00 AM', startHour: 8 },
-  { id: 'midday', label: 'Midday', range: '10:00 AM – 2:00 PM', startHour: 11 },
-  { id: 'afternoon', label: 'Afternoon', range: '2:00 PM – 6:00 PM', startHour: 14 },
-  { id: 'evening', label: 'Evening', range: '6:00 PM – 10:00 PM', startHour: 18 },
-] as const;
+const GANTT_START_HOUR = 6; // 6:00 AM
+const GANTT_END_HOUR = 22; // 10:00 PM
+const GANTT_TOTAL_HOURS = GANTT_END_HOUR - GANTT_START_HOUR; // 16 hours
+const GANTT_HOURS = Array.from({ length: GANTT_TOTAL_HOURS }, (_, i) => GANTT_START_HOUR + i);
+
+function formatHourLabel(h: number): string {
+  if (h === 0) return '12 AM';
+  if (h === 12) return '12 PM';
+  return h > 12 ? `${h - 12} PM` : `${h} AM`;
+}
+
+function assignGanttLanes(jobs: ScheduleJob[]): { job: ScheduleJob; lane: number; startFrac: number; widthFrac: number; pickup: Date; dropoff: Date; durHrs: number }[] {
+  const items = jobs
+    .map((job) => {
+      const { pickup, dropoff, durHrs } = getEstimatedTimes(job);
+      const startHrs = pickup.getHours() + pickup.getMinutes() / 60;
+      const clampedStart = Math.max(GANTT_START_HOUR, Math.min(GANTT_END_HOUR - 0.5, startHrs));
+      const clampedDur = Math.max(0.5, Math.min(GANTT_END_HOUR - clampedStart, durHrs));
+      return {
+        job,
+        pickup,
+        dropoff,
+        durHrs,
+        startHrs: clampedStart,
+        endHrs: clampedStart + clampedDur,
+        startFrac: ((clampedStart - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100,
+        widthFrac: (clampedDur / GANTT_TOTAL_HOURS) * 100,
+      };
+    })
+    .sort((a, b) => a.startHrs - b.startHrs);
+
+  const laneEnds: number[] = [];
+  return items.map((it) => {
+    let lane = laneEnds.findIndex((end) => end <= it.startHrs + 0.05);
+    if (lane === -1) {
+      lane = laneEnds.length;
+      laneEnds.push(it.endHrs);
+    } else {
+      laneEnds[lane] = it.endHrs;
+    }
+    return {
+      job: it.job,
+      lane,
+      startFrac: it.startFrac,
+      widthFrac: Math.max(5.5, it.widthFrac),
+      pickup: it.pickup,
+      dropoff: it.dropoff,
+      durHrs: it.durHrs,
+    };
+  });
+}
 
 function toLocalDateStr(d: Date): string {
   const y = d.getFullYear();
@@ -113,13 +158,6 @@ function getEstimatedTimes(job: ScheduleJob) {
   return { pickup, dropoff, durHrs };
 }
 
-function getSlotIdForHour(h: number): (typeof TIME_SLOTS)[number]['id'] {
-  if (h < 10) return 'morning';
-  if (h < 14) return 'midday';
-  if (h < 18) return 'afternoon';
-  return 'evening';
-}
-
 export function DeliverySchedulePage({
   user,
   onOpenAuth,
@@ -131,12 +169,13 @@ export function DeliverySchedulePage({
   const [deliveries, setDeliveries] = useState<ScheduleJob[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>(() => toLocalDateStr(new Date()));
   const [showAllDays, setShowAllDays] = useState(true);
-  const [viewMode, setViewMode] = useState<'lanes' | 'timeline'>('lanes');
+  const [viewMode, setViewMode] = useState<'gantt' | 'lanes'>('gantt');
   const [toast, setToast] = useState<string | null>(null);
 
   // Drag-and-drop state
   const [dragJobId, setDragJobId] = useState<number | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+  const [hoverTimeLabel, setHoverTimeLabel] = useState<{ rowKey: string; pct: number; label: string } | null>(null);
 
   // Quick Reschedule / Assign Modal (great for touch / fine time tuning!)
   const [editingJob, setEditingJob] = useState<ScheduleJob | null>(null);
@@ -198,7 +237,8 @@ export function DeliverySchedulePage({
   const applyScheduleMove = async (
     jobId: number,
     targetDriverId: number | null,
-    slotStartHour?: number
+    slotStartHour?: number,
+    slotStartMin = 0
   ) => {
     if (!isDispatcher) return;
     const job = deliveries.find((d) => d.id === jobId);
@@ -211,7 +251,7 @@ export function DeliverySchedulePage({
 
     if (slotStartHour !== undefined) {
       const [y, m, day] = selectedDate.split('-').map(Number);
-      const pickDate = new Date(y, (m || 1) - 1, day || 1, slotStartHour, 0, 0);
+      const pickDate = new Date(y, (m || 1) - 1, day || 1, slotStartHour, slotStartMin, 0);
       const durHrs = Math.max(0.5, job.trackedHours || (job.trackedKm > 0 ? job.trackedKm / 80 : 1));
       const dropDate = new Date(pickDate.getTime() + durHrs * 3600_000);
       patch.scheduledPickupAt = pickDate.toISOString();
@@ -243,9 +283,10 @@ export function DeliverySchedulePage({
 
     if (resp.ok) {
       const who = driverObj ? driverObj.displayName : 'Unassigned Queue';
+      const mmStr = String(slotStartMin).padStart(2, '0');
       const timeTxt =
         slotStartHour !== undefined
-          ? ` at ${slotStartHour > 12 ? `${slotStartHour - 12}:00 PM` : `${slotStartHour}:00 AM`}`
+          ? ` at ${slotStartHour > 12 ? `${slotStartHour - 12}:${mmStr} PM` : slotStartHour === 12 ? `12:${mmStr} PM` : `${slotStartHour}:${mmStr} AM`}`
           : '';
       flash(`Scheduled ${job.invoiceNumber} → ${who}${timeTxt}!`);
       fetchSchedule(true);
@@ -482,30 +523,28 @@ export function DeliverySchedulePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {isDispatcher && (
-              <div className="inline-flex p-1 rounded-xl bg-white/10 border border-white/15">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('lanes')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition ${
-                    viewMode === 'lanes' ? 'bg-sky-500 text-white' : 'text-slate-200 hover:bg-white/10'
-                  }`}
-                >
-                  <Columns className="w-3.5 h-3.5" />
-                  By Person
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('timeline')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition ${
-                    viewMode === 'timeline' ? 'bg-sky-500 text-white' : 'text-slate-200 hover:bg-white/10'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  Time Grid
-                </button>
-              </div>
-            )}
+            <div className="inline-flex p-1 rounded-xl bg-white/10 border border-white/15">
+              <button
+                type="button"
+                onClick={() => setViewMode('gantt')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition ${
+                  viewMode === 'gantt' ? 'bg-sky-500 text-white' : 'text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                Gantt Chart
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('lanes')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition ${
+                  viewMode === 'lanes' ? 'bg-sky-500 text-white' : 'text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                <Columns className="w-3.5 h-3.5" />
+                By Person
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => fetchSchedule(false)}
@@ -583,8 +622,268 @@ export function DeliverySchedulePage({
         <div className="p-10 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-500">
           Loading live delivery schedule...
         </div>
-      ) : viewMode === 'lanes' || !isDispatcher ? (
-        /* ==================== VIEW 1: DRAG & DROP BY PERSON / DRIVER LANES ==================== */
+      ) : viewMode === 'gantt' ? (
+        /* ==================== VIEW 1: INTERACTIVE DRAG-AND-DROP GANTT CHART ==================== */
+        (() => {
+          const now = new Date();
+          const nowHrs = now.getHours() + now.getMinutes() / 60;
+          const nowPct =
+            nowHrs >= GANTT_START_HOUR && nowHrs <= GANTT_END_HOUR
+              ? ((nowHrs - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100
+              : null;
+
+          const ganttRows = [
+            ...(isDispatcher
+              ? [{ userId: null as number | null, displayName: 'Unassigned Queue', role: 'queue', isOnline: false }]
+              : []),
+            ...(isDispatcher
+              ? teamMembers
+              : teamMembers.filter((m) => m.userId === user.id || m.email === user.email)
+            ).map((m) => ({
+              userId: m.userId as number | null,
+              displayName: m.displayName,
+              role: m.role,
+              isOnline: m.isOnline,
+            })),
+          ];
+
+          const calcDropTimeFromEvent = (e: React.DragEvent<HTMLDivElement>) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            const totalMins = Math.round((relX * GANTT_TOTAL_HOURS * 60) / 15) * 15;
+            const hour = Math.min(GANTT_END_HOUR - 1, GANTT_START_HOUR + Math.floor(totalMins / 60));
+            const min = totalMins % 60;
+            const pct = ((hour + min / 60 - GANTT_START_HOUR) / GANTT_TOTAL_HOURS) * 100;
+            const mm = String(min).padStart(2, '0');
+            const label = hour > 12 ? `${hour - 12}:${mm} PM` : hour === 12 ? `12:${mm} PM` : `${hour}:${mm} AM`;
+            return { hour, min, pct, label };
+          };
+
+          return (
+            <div className="rounded-2xl bg-white border border-slate-200 shadow-sm overflow-hidden">
+              {/* Gantt Legend Strip */}
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-3 font-bold text-slate-600">
+                  <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-sky-600" /> Dispatched</span>
+                  <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-amber-500" /> En Route</span>
+                  <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-indigo-600" /> Picked Up</span>
+                  <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-emerald-600" /> Delivered</span>
+                  <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded bg-rose-600" /> Late vs Req By</span>
+                </div>
+                {isDispatcher && (
+                  <span className="text-[11px] font-bold text-sky-700">
+                    Drag any bar left/right or across drivers (snaps to 15-min intervals)
+                  </span>
+                )}
+              </div>
+
+              <div className="overflow-x-auto">
+                <div className="min-w-[1040px]">
+                  {/* Hourly Time Axis Header */}
+                  <div className="flex border-b border-slate-200 bg-slate-50/90 sticky top-0 z-20">
+                    <div className="w-52 shrink-0 px-4 py-2.5 border-r border-slate-200 text-[11px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-sky-600" />
+                      Person / Driver
+                    </div>
+                    <div className="flex-1 grid" style={{ gridTemplateColumns: `repeat(${GANTT_TOTAL_HOURS}, minmax(0, 1fr))` }}>
+                      {GANTT_HOURS.map((h) => (
+                        <div
+                          key={h}
+                          className="px-1.5 py-2.5 border-r border-slate-200/70 text-[10px] font-mono font-extrabold text-slate-500 text-left"
+                        >
+                          {formatHourLabel(h)}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Gantt Rows */}
+                  <div className="divide-y divide-slate-200">
+                    {ganttRows.map((row) => {
+                      const rowKey = `gantt-${row.userId ?? 'unassigned'}`;
+                      const rowJobs = activeScheduleJobs.filter((j) => (j.assignedUserId ?? null) === row.userId);
+                      const placed = assignGanttLanes(rowJobs);
+                      const laneCount = Math.max(1, placed.reduce((m, p) => Math.max(m, p.lane + 1), 0));
+                      const rowHeightPx = Math.max(68, laneCount * 54 + 14);
+                      const totalHrs = rowJobs.reduce((s, j) => s + getEstimatedTimes(j).durHrs, 0);
+
+                      return (
+                        <div key={rowKey} className="flex">
+                          {/* Sticky Left Person Label */}
+                          <div
+                            className={`w-52 shrink-0 px-4 py-3 border-r border-slate-200 flex flex-col justify-center ${
+                              row.userId === null ? 'bg-amber-50/50' : 'bg-white'
+                            }`}
+                          >
+                            <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5 truncate">
+                              {row.userId !== null && (
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    row.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                  }`}
+                                />
+                              )}
+                              <span className="truncate">{row.displayName}</span>
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              {row.role} • {rowJobs.length} {rowJobs.length === 1 ? 'job' : 'jobs'} • {totalHrs.toFixed(1)}h
+                            </div>
+                          </div>
+
+                          {/* Interactive Timeline Drop Track */}
+                          <div
+                            style={{ height: `${rowHeightPx}px` }}
+                            onDragOver={(e) => {
+                              if (!isDispatcher) return;
+                              e.preventDefault();
+                              const info = calcDropTimeFromEvent(e);
+                              setDropTargetKey(rowKey);
+                              setHoverTimeLabel({ rowKey, pct: info.pct, label: info.label });
+                            }}
+                            onDragLeave={() => {
+                              if (dropTargetKey === rowKey) setDropTargetKey(null);
+                              if (hoverTimeLabel?.rowKey === rowKey) setHoverTimeLabel(null);
+                            }}
+                            onDrop={(e) => {
+                              if (!isDispatcher) return;
+                              e.preventDefault();
+                              const id = Number(e.dataTransfer.getData('text/plain') || dragJobId);
+                              const info = calcDropTimeFromEvent(e);
+                              setDropTargetKey(null);
+                              setHoverTimeLabel(null);
+                              if (id) applyScheduleMove(id, row.userId, info.hour, info.min);
+                            }}
+                            className={`flex-1 relative transition ${
+                              dropTargetKey === rowKey
+                                ? 'bg-sky-50/90 ring-2 ring-inset ring-sky-400'
+                                : row.userId === null
+                                  ? 'bg-amber-50/20'
+                                  : 'bg-white'
+                            }`}
+                          >
+                            {/* Vertical Hour Gridlines */}
+                            <div
+                              className="absolute inset-0 grid pointer-events-none"
+                              style={{ gridTemplateColumns: `repeat(${GANTT_TOTAL_HOURS}, minmax(0, 1fr))` }}
+                            >
+                              {GANTT_HOURS.map((h) => (
+                                <div key={h} className="border-r border-slate-100 h-full" />
+                              ))}
+                            </div>
+
+                            {/* Live Current-Time Vertical Red Marker */}
+                            {nowPct !== null && (
+                              <div
+                                style={{ left: `${nowPct}%` }}
+                                className="absolute top-0 bottom-0 w-0.5 bg-rose-500/80 z-10 pointer-events-none"
+                                title="Current time"
+                              >
+                                <span className="absolute -top-1 -left-1 w-2.5 h-2.5 rounded-full bg-rose-500" />
+                              </div>
+                            )}
+
+                            {/* Live Drop-Time Vertical Preview Indicator */}
+                            {hoverTimeLabel?.rowKey === rowKey && (
+                              <div
+                                style={{ left: `${hoverTimeLabel.pct}%` }}
+                                className="absolute top-0 bottom-0 w-0.5 bg-sky-600 z-30 pointer-events-none"
+                              >
+                                <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-sky-600 text-white text-[10px] font-mono font-extrabold whitespace-nowrap shadow">
+                                  Drop: {hoverTimeLabel.label}
+                                </span>
+                              </div>
+                            )}
+
+                            {/* Empty Row Hint */}
+                            {placed.length === 0 && (
+                              <div className="absolute inset-0 flex items-center justify-center text-[11px] text-slate-300 pointer-events-none">
+                                {isDispatcher ? `Drop delivery bar here to schedule for ${row.displayName}` : 'No scheduled deliveries'}
+                              </div>
+                            )}
+
+                            {/* Horizontal Gantt Delivery Bars */}
+                            {placed.map(({ job, lane, startFrac, widthFrac, pickup, dropoff }) => {
+                              const lateEta =
+                                job.requiredBy &&
+                                !['delivered', 'invoiced'].includes(job.status) &&
+                                dropoff.getTime() > new Date(job.requiredBy).getTime();
+
+                              const barColor = lateEta
+                                ? 'bg-rose-600 hover:bg-rose-700 border-rose-700'
+                                : job.status === 'delivered' || job.status === 'invoiced'
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-700'
+                                  : job.status === 'picked_up'
+                                    ? 'bg-indigo-600 hover:bg-indigo-700 border-indigo-700'
+                                    : job.status === 'en_route'
+                                      ? 'bg-amber-500 hover:bg-amber-600 border-amber-600'
+                                      : 'bg-sky-600 hover:bg-sky-700 border-sky-700';
+
+                              const pTime = pickup.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+                              const dTime = dropoff.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+                              return (
+                                <div
+                                  key={job.id}
+                                  draggable={isDispatcher}
+                                  onDragStart={(e) => {
+                                    if (!isDispatcher) return;
+                                    setDragJobId(job.id);
+                                    e.dataTransfer.setData('text/plain', String(job.id));
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onDragEnd={() => {
+                                    setDragJobId(null);
+                                    setDropTargetKey(null);
+                                    setHoverTimeLabel(null);
+                                  }}
+                                  onClick={() => (isDispatcher ? openQuickEdit(job) : undefined)}
+                                  style={{
+                                    left: `${startFrac}%`,
+                                    width: `${Math.min(100 - startFrac, widthFrac)}%`,
+                                    top: `${lane * 54 + 8}px`,
+                                    height: '46px',
+                                  }}
+                                  title={`${job.invoiceNumber} — ${job.customerName}\nEst. Pickup: ${pTime} → Est. Delivery: ${dTime}\nPickup: ${job.pickupAddress || job.pickupLsd || '—'}\nDropoff: ${job.dropoffAddress || job.dropoffLsd || '—'}${job.requiredBy ? `\nRequired By: ${new Date(job.requiredBy).toLocaleString()}` : ''}`}
+                                  className={`absolute z-20 rounded-xl border text-white px-2.5 py-1 shadow-sm flex flex-col justify-center overflow-hidden select-none transition ${barColor} ${
+                                    isDispatcher ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+                                  } ${dragJobId === job.id ? 'opacity-40 ring-2 ring-white' : ''}`}
+                                >
+                                  <div className="flex items-center justify-between gap-1 text-[11px] font-extrabold leading-tight truncate">
+                                    <span className="flex items-center gap-1 truncate">
+                                      {isDispatcher && <GripVertical className="w-3 h-3 shrink-0 opacity-75" />}
+                                      <span className="truncate">{job.customerName}</span>
+                                    </span>
+                                    <span className="font-mono text-[9px] opacity-90 shrink-0">
+                                      {!isDispatcher && typeof job.driverCommission === 'number'
+                                        ? `+$${job.driverCommission.toFixed(0)}`
+                                        : job.invoiceNumber}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-1 text-[10px] font-mono opacity-90 leading-tight truncate mt-0.5">
+                                    <span className="truncate">
+                                      {pTime} → {dTime}
+                                    </span>
+                                    {job.placardsRequired && (
+                                      <span className="px-1 rounded bg-amber-300 text-amber-950 text-[8px] font-black shrink-0">
+                                        TDG
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      ) : (
+        /* ==================== VIEW 2: DRAG & DROP BY PERSON / DRIVER LANES ==================== */
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 items-start">
           {/* Unassigned Queue Lane (Dispatch Only) */}
           {isDispatcher && (
@@ -690,87 +989,6 @@ export function DeliverySchedulePage({
               </div>
             );
           })}
-        </div>
-      ) : (
-        /* ==================== VIEW 2: DRAG & DROP TIME GRID (DRIVER × TIME BLOCKS) ==================== */
-        <div className="rounded-2xl bg-white border border-slate-200 shadow-xs overflow-x-auto">
-          <table className="w-full min-w-[820px] border-collapse">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200">
-                <th className="p-3 text-left text-[11px] font-extrabold uppercase tracking-wider text-slate-600 w-48">
-                  <span className="flex items-center gap-1.5">
-                    <Users className="w-3.5 h-3.5 text-sky-600" />
-                    Driver / Person
-                  </span>
-                </th>
-                {TIME_SLOTS.map((slot) => (
-                  <th key={slot.id} className="p-3 text-left border-l border-slate-200">
-                    <div className="text-xs font-extrabold text-slate-900">{slot.label}</div>
-                    <div className="text-[10px] font-mono text-slate-500">{slot.range}</div>
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {[
-                { userId: null as number | null, displayName: 'Unassigned Queue', role: 'queue', isOnline: false },
-                ...teamMembers.map((m) => ({
-                  userId: m.userId as number | null,
-                  displayName: m.displayName,
-                  role: m.role,
-                  isOnline: m.isOnline,
-                })),
-              ].map((row) => (
-                <tr key={row.userId ?? 'unassigned'} className="align-top">
-                  <td className="p-3 bg-slate-50/50">
-                    <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                      {row.userId !== null && (
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            row.isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                          }`}
-                        />
-                      )}
-                      {row.displayName}
-                    </div>
-                    <div className="text-[10px] text-slate-500 uppercase font-bold mt-0.5">{row.role}</div>
-                  </td>
-                  {TIME_SLOTS.map((slot) => {
-                    const cellKey = `cell-${row.userId ?? 'unassigned'}-${slot.id}`;
-                    const cellJobs = activeScheduleJobs.filter((j) => {
-                      const matchesDriver = (j.assignedUserId ?? null) === row.userId;
-                      if (!matchesDriver) return false;
-                      const { pickup } = getEstimatedTimes(j);
-                      return getSlotIdForHour(pickup.getHours()) === slot.id;
-                    });
-                    return (
-                      <td
-                        key={slot.id}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setDropTargetKey(cellKey);
-                        }}
-                        onDragLeave={() => setDropTargetKey(null)}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const id = Number(e.dataTransfer.getData('text/plain') || dragJobId);
-                          setDropTargetKey(null);
-                          if (id) applyScheduleMove(id, row.userId, slot.startHour);
-                        }}
-                        className={`p-2 border-l border-slate-200 min-h-[110px] transition ${
-                          dropTargetKey === cellKey ? 'bg-sky-100/80 ring-2 ring-inset ring-sky-500' : 'bg-white'
-                        }`}
-                      >
-                        <div className="space-y-2 min-h-[90px]">
-                          {cellJobs.map((j) => renderJobCard(j, true))}
-                        </div>
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
         </div>
       )}
 
