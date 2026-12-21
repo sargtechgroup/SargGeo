@@ -62,6 +62,8 @@ interface TeamMember {
   speedKmh: number;
   lsd: string;
   compass: string;
+  commissionType?: 'percent' | 'flat' | null;
+  commissionValue?: number | null;
 }
 
 interface DeliveryJob {
@@ -112,6 +114,12 @@ interface DeliveryJob {
   trackedKm: number;
   trackedHours: number;
   invoiceTotal: number;
+  driverCommission?: number;
+  commissionType?: 'percent' | 'flat';
+  commissionValue?: number;
+  commissionSource?: 'delivery' | 'customer' | 'member' | 'company';
+  commissionOverrideType?: 'percent' | 'flat' | null;
+  commissionOverrideValue?: number | null;
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
@@ -139,6 +147,7 @@ interface DeliveryModuleProps {
   onOpenAuth: () => void;
   onLocatePointOnMap: (lat: number, lng: number, label: string, lsd?: string) => void;
   onSubscriptionChange?: (active: boolean) => void;
+  onRoleChange?: (isDispatcher: boolean) => void;
   externalAction?: DeliveryModuleExternalAction | null;
 }
 
@@ -157,10 +166,13 @@ export function DeliveryModule({
   onOpenAuth,
   onLocatePointOnMap,
   onSubscriptionChange,
+  onRoleChange,
   externalAction,
 }: DeliveryModuleProps) {
   const [loading, setLoading] = useState(true);
   const [hasAccess, setHasAccess] = useState(false);
+  const [isDispatcher, setIsDispatcher] = useState(true);
+  const [myRole, setMyRole] = useState<'owner' | 'dispatcher' | 'driver' | 'hotshot'>('driver');
   const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
@@ -239,6 +251,12 @@ export function DeliveryModule({
   const [ratePerKm, setRatePerKm] = useState<string>('2.25');
   const [ratePerHour, setRatePerHour] = useState<string>('95.00');
   const [taxRate, setTaxRate] = useState<string>('5');
+  const [jobCommType, setJobCommType] = useState<'percent' | 'flat'>('percent');
+  const [jobCommValue, setJobCommValue] = useState<string>('');
+  const [memberCommDrafts, setMemberCommDrafts] = useState<Record<number, { type: 'percent' | 'flat'; value: string }>>({});
+  const [editingJobCommId, setEditingJobCommId] = useState<number | null>(null);
+  const [editJobCommType, setEditJobCommType] = useState<'percent' | 'flat'>('percent');
+  const [editJobCommVal, setEditJobCommVal] = useState<string>('');
   const [submittingJob, setSubmittingJob] = useState(false);
 
   // Live GPS KM & Hours tracker for an active en-route delivery on this device
@@ -264,8 +282,17 @@ export function DeliveryModule({
       if (r.ok) {
         const data = await r.json();
         setHasAccess(Boolean(data.hasAccess));
+        const disp = Boolean(data.isDispatcher);
+        setIsDispatcher(disp);
+        setMyRole(data.myRole || (disp ? 'dispatcher' : 'driver'));
+        onRoleChange?.(disp);
         setSubscription(data.subscription || null);
         onSubscriptionChange?.(Boolean(data.subscription || data.hasAccess));
+        if (!disp) {
+          setShowRateCard(false);
+          setShowPricingSetup(false);
+          setActiveSection((prev) => (prev === 'archive' ? 'archive' : 'board'));
+        }
         setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
         const nextDeliveries: DeliveryJob[] = Array.isArray(data.deliveries) ? data.deliveries : [];
         for (const d of nextDeliveries) {
@@ -482,6 +509,7 @@ export function DeliveryModule({
           taxRate: parseFloat(taxRate) || 0,
           trackedKm: estKm,
           trackedHours: estHours,
+          ...(jobCommValue.trim() !== '' ? { commissionType: jobCommType, commissionValue: parseFloat(jobCommValue) || 0 } : {}),
         }),
       });
       const data = await resp.json();
@@ -500,6 +528,7 @@ export function DeliveryModule({
       setPlacardsRequired(false);
       setPlacardClasses('');
       setSdsSheets([]);
+      setJobCommValue('');
       setActiveSection('board');
       flash(`Dispatched & saved ${data.invoiceNumber} live to database!`);
       fetchOverview(true);
@@ -581,21 +610,42 @@ export function DeliveryModule({
     handleUpdateJob(job.id, { deliveryPhotos: updated }, 'Removed delivery photo.');
   };
 
+  const handleSaveMemberCommission = async (memberUserId: number, clear = false) => {
+    const draft = memberCommDrafts[memberUserId];
+    const resp = await fetch(`/api/v1/modules/delivery/members/${memberUserId}/commission`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        clear
+          ? { value: null }
+          : { type: draft?.type || 'percent', value: parseFloat(draft?.value || '0') || 0 }
+      ),
+    });
+    if (resp.ok) {
+      flash(clear ? 'Reset team member to company default commission.' : 'Saved team member commission rate!');
+      fetchOverview(true);
+    } else {
+      flash('Could not save commission rate.');
+    }
+  };
+
   const groupDeliveriesByDay = (list: DeliveryJob[]) => {
     const todayKey = new Date().toISOString().slice(0, 10);
     const yesterdayKey = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
-    const map = new Map<string, { dayKey: string; label: string; jobs: DeliveryJob[]; total: number }>();
+    const map = new Map<string, { dayKey: string; label: string; jobs: DeliveryJob[]; total: number; commissionTotal: number }>();
     for (const j of list) {
       const d = new Date(j.createdAt);
       const dayKey = Number.isNaN(d.getTime()) ? todayKey : d.toISOString().slice(0, 10);
+      const comm = Number(j.driverCommission || 0);
       const existing = map.get(dayKey);
       if (existing) {
         existing.jobs.push(j);
         existing.total += j.invoiceTotal;
+        existing.commissionTotal += comm;
       } else {
         const pretty = d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
         const prefix = dayKey === todayKey ? 'Today — ' : dayKey === yesterdayKey ? 'Yesterday — ' : '';
-        map.set(dayKey, { dayKey, label: `${prefix}${pretty}`, jobs: [j], total: j.invoiceTotal });
+        map.set(dayKey, { dayKey, label: `${prefix}${pretty}`, jobs: [j], total: j.invoiceTotal, commissionTotal: comm });
       }
     }
     return Array.from(map.values()).sort((a, b) => b.dayKey.localeCompare(a.dayKey));
@@ -613,6 +663,10 @@ export function DeliveryModule({
   const totalKm = deliveries.reduce((s, d) => s + d.trackedKm, 0);
   const totalHours = deliveries.reduce((s, d) => s + d.trackedHours, 0);
   const totalRevenue = deliveries.reduce((s, d) => s + d.invoiceTotal, 0);
+  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  const todayDeliveries = deliveries.filter((d) => String(d.createdAt || '').slice(0, 10) === todayIsoDate);
+  const todayCommissionTotal = todayDeliveries.reduce((s, d) => s + Number(d.driverCommission || 0), 0);
+  const allCommissionTotal = deliveries.reduce((s, d) => s + Number(d.driverCommission || 0), 0);
 
   const activeBoardDeliveries = deliveries.filter((d) => !d.archived && d.status !== 'canceled');
   const archivedDeliveries = deliveries.filter((d) => Boolean(d.archived) || d.status === 'canceled');
@@ -681,7 +735,7 @@ export function DeliveryModule({
               </button>
             ) : (
               <>
-                {subscription && (
+                {subscription && isDispatcher && (
                   <button
                     type="button"
                     onClick={() => setTeamWizardOpen(true)}
@@ -691,7 +745,7 @@ export function DeliveryModule({
                     Add Team Wizard
                   </button>
                 )}
-                {subscription && isSubscriptionOwner && (
+                {subscription && isDispatcher && (
                   <button
                     type="button"
                     onClick={() => setShowRateCard((v) => !v)}
@@ -937,46 +991,83 @@ export function DeliveryModule({
       {/* Main Live Delivery Workspace (for subscribed companies, members & admins) */}
       {user && hasAccess && (
         <>
-          {/* Live KPI Row */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
-              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                <Users className="w-3.5 h-3.5 text-emerald-600" /> Online Drivers
+          {/* Live KPI Row — Dispatch sees Company Totals; Drivers see Uber/Instacart-style Daily Commission & Deliveries */}
+          {isDispatcher ? (
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Users className="w-3.5 h-3.5 text-emerald-600" /> Online Drivers
+                </div>
+                <div className="text-2xl font-black text-emerald-600 font-mono mt-1">{onlineCount}</div>
+                <div className="text-[10px] text-slate-400">of {teamMembers.length} team users</div>
               </div>
-              <div className="text-2xl font-black text-emerald-600 font-mono mt-1">{onlineCount}</div>
-              <div className="text-[10px] text-slate-400">of {teamMembers.length} team users</div>
-            </div>
-            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
-              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                <Truck className="w-3.5 h-3.5 text-sky-600" /> Active Dispatches
+              <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Truck className="w-3.5 h-3.5 text-sky-600" /> Active Dispatches
+                </div>
+                <div className="text-2xl font-black text-sky-700 font-mono mt-1">{activeJobsCount}</div>
+                <div className="text-[10px] text-slate-400">{deliveries.length} total jobs</div>
               </div>
-              <div className="text-2xl font-black text-sky-700 font-mono mt-1">{activeJobsCount}</div>
-              <div className="text-[10px] text-slate-400">{deliveries.length} total jobs</div>
-            </div>
-            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
-              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                <Route className="w-3.5 h-3.5 text-indigo-600" /> Live KM Tracked
+              <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Route className="w-3.5 h-3.5 text-indigo-600" /> Live KM Tracked
+                </div>
+                <div className="text-2xl font-black text-indigo-700 font-mono mt-1">{totalKm.toFixed(1)}</div>
+                <div className="text-[10px] text-slate-400">kilometres logged</div>
               </div>
-              <div className="text-2xl font-black text-indigo-700 font-mono mt-1">{totalKm.toFixed(1)}</div>
-              <div className="text-[10px] text-slate-400">kilometres logged</div>
-            </div>
-            <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
-              <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                <Clock className="w-3.5 h-3.5 text-amber-600" /> Hours Logged
+              <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5 text-amber-600" /> Hours Logged
+                </div>
+                <div className="text-2xl font-black text-amber-700 font-mono mt-1">{totalHours.toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">billable field hrs</div>
               </div>
-              <div className="text-2xl font-black text-amber-700 font-mono mt-1">{totalHours.toFixed(2)}</div>
-              <div className="text-[10px] text-slate-400">billable field hrs</div>
-            </div>
-            <div className="col-span-2 lg:col-span-1 rounded-2xl bg-slate-900 text-white p-3.5 shadow-xs">
-              <div className="text-[10px] font-bold uppercase text-emerald-300 flex items-center gap-1">
-                <DollarSign className="w-3.5 h-3.5" /> Total Invoiced
+              <div className="col-span-2 lg:col-span-1 rounded-2xl bg-slate-900 text-white p-3.5 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-emerald-300 flex items-center gap-1">
+                  <DollarSign className="w-3.5 h-3.5" /> Total Invoiced
+                </div>
+                <div className="text-2xl font-black font-mono mt-1">${totalRevenue.toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">
+                  driver comm: ${allCommissionTotal.toFixed(2)}
+                </div>
               </div>
-              <div className="text-2xl font-black font-mono mt-1">${totalRevenue.toFixed(2)}</div>
-              <div className="text-[10px] text-slate-400">saved live to DB</div>
             </div>
-          </div>
+          ) : (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="col-span-2 lg:col-span-1 rounded-2xl bg-gradient-to-br from-emerald-600 to-emerald-700 text-white p-4 shadow-sm">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-100 flex items-center gap-1">
+                  <DollarSign className="w-3.5 h-3.5" /> Today&apos;s Commission
+                </div>
+                <div className="text-3xl font-black font-mono mt-1">${todayCommissionTotal.toFixed(2)}</div>
+                <div className="text-[11px] text-emerald-100 mt-0.5">
+                  {todayDeliveries.length} {todayDeliveries.length === 1 ? 'delivery' : 'deliveries'} today • {myRole}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Truck className="w-3.5 h-3.5 text-sky-600" /> Active Assigned
+                </div>
+                <div className="text-2xl font-black text-sky-700 font-mono mt-1">{activeJobsCount}</div>
+                <div className="text-[10px] text-slate-400">{deliveries.length} total assigned</div>
+              </div>
+              <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <DollarSign className="w-3.5 h-3.5 text-emerald-600" /> Total Earned
+                </div>
+                <div className="text-2xl font-black text-emerald-700 font-mono mt-1">${allCommissionTotal.toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">all-time commission</div>
+              </div>
+              <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
+                <div className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                  <Route className="w-3.5 h-3.5 text-indigo-600" /> Distance &amp; Time
+                </div>
+                <div className="text-2xl font-black text-indigo-700 font-mono mt-1">{totalKm.toFixed(1)} km</div>
+                <div className="text-[10px] text-slate-400">{totalHours.toFixed(2)} hrs logged</div>
+              </div>
+            </div>
+          )}
 
-          {/* Dedicated Section Switcher (Active / Archive / Invoicing / Add Delivery / Personnel) */}
+          {/* Dedicated Section Switcher (Dispatch sees all 5 tabs; Drivers see My Deliveries & Archive only!) */}
           <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-1.5 rounded-2xl border border-slate-200 shadow-2xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -989,7 +1080,7 @@ export function DeliveryModule({
                 }`}
               >
                 <FileText className="w-3.5 h-3.5" />
-                Active ({activeBoardDeliveries.length})
+                {isDispatcher ? `Active (${activeBoardDeliveries.length})` : `My Deliveries & Earnings (${activeBoardDeliveries.length})`}
               </button>
               <button
                 type="button"
@@ -1003,42 +1094,46 @@ export function DeliveryModule({
                 <Archive className="w-3.5 h-3.5" />
                 Archive ({archivedDeliveries.length})
               </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('invoicing')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
-                  activeSection === 'invoicing'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                <DollarSign className="w-3.5 h-3.5" />
-                Invoicing &amp; Payments
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('add_delivery')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
-                  activeSection === 'add_delivery'
-                    ? 'bg-sky-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Delivery
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('personnel')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
-                  activeSection === 'personnel'
-                    ? 'bg-sky-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                Personnel ({teamMembers.length})
-              </button>
+              {isDispatcher && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('invoicing')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                      activeSection === 'invoicing'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <DollarSign className="w-3.5 h-3.5" />
+                    Invoicing &amp; Payments
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('add_delivery')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                      activeSection === 'add_delivery'
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Delivery
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('personnel')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${
+                      activeSection === 'personnel'
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    Personnel ({teamMembers.length})
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -1216,6 +1311,37 @@ export function DeliveryModule({
                   </div>
                 </div>
 
+                {/* Optional Per-Delivery Driver Commission Override */}
+                <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold text-emerald-950">
+                      Driver Commission Override (Optional)
+                    </span>
+                    <span className="text-[10px] text-emerald-700">
+                      Leave blank to auto-use Customer / Team Member / Company rate
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={jobCommType}
+                      onChange={(e) => setJobCommType(e.target.value === 'flat' ? 'flat' : 'percent')}
+                      className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold"
+                    >
+                      <option value="percent">% of Delivery</option>
+                      <option value="flat">Flat $ Payout</option>
+                    </select>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={jobCommValue}
+                      onChange={(e) => setJobCommValue(e.target.value)}
+                      placeholder="Auto (Customer / Member / Default)"
+                      className="flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
                 <button
                   type="submit"
                   disabled={submittingJob}
@@ -1279,11 +1405,16 @@ export function DeliveryModule({
                   </button>
                 </form>
 
-                <div className="space-y-1.5 max-h-60 overflow-y-auto">
-                  {teamMembers.map((m) => (
+                <div className="space-y-2 max-h-[520px] overflow-y-auto">
+                  {teamMembers.map((m) => {
+                    const draft = memberCommDrafts[m.userId] || {
+                      type: (m.commissionType === 'flat' ? 'flat' : 'percent') as 'percent' | 'flat',
+                      value: m.commissionValue !== null && m.commissionValue !== undefined ? String(m.commissionValue) : '',
+                    };
+                    return (
                     <div
                       key={m.userId}
-                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                      className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-slate-900 flex items-center gap-1.5 truncate">
@@ -1304,6 +1435,11 @@ export function DeliveryModule({
                           >
                             {m.role === 'hotshot' ? 'Hotshot' : m.role}
                           </span>
+                          {m.commissionValue !== null && m.commissionValue !== undefined && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-extrabold">
+                              {m.commissionType === 'flat' ? `$${m.commissionValue} flat` : `${m.commissionValue}% comm`}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[10px] text-slate-500 font-mono truncate">
                           {m.isOnline ? 'ONLINE' : 'Offline'}
@@ -1311,7 +1447,57 @@ export function DeliveryModule({
                           {m.lsd ? ` • ${m.lsd}` : ''}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {/* Dispatcher Per-Team-Member Commission Editor */}
+                        {isDispatcher && (
+                          <div className="flex items-center gap-1 bg-white border border-emerald-200 rounded-lg p-1">
+                            <select
+                              value={draft.type}
+                              onChange={(e) =>
+                                setMemberCommDrafts((p) => ({
+                                  ...p,
+                                  [m.userId]: { ...draft, type: e.target.value === 'flat' ? 'flat' : 'percent' },
+                                }))
+                              }
+                              className="rounded bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold text-slate-700"
+                            >
+                              <option value="percent">%</option>
+                              <option value="flat">$</option>
+                            </select>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              value={draft.value}
+                              onChange={(e) =>
+                                setMemberCommDrafts((p) => ({
+                                  ...p,
+                                  [m.userId]: { ...draft, value: e.target.value },
+                                }))
+                              }
+                              placeholder={`${companyPricing.driverCommissionValue ?? 30}`}
+                              className="w-14 rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-mono text-right"
+                              title="Driver commission rate"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveMemberCommission(m.userId, false)}
+                              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                            >
+                              Set
+                            </button>
+                            {m.commissionValue !== null && m.commissionValue !== undefined && (
+                              <button
+                                type="button"
+                                onClick={() => handleSaveMemberCommission(m.userId, true)}
+                                className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-bold"
+                                title="Reset to company default"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {m.lat !== null && m.lng !== null && (
                           <button
                             type="button"
@@ -1333,7 +1519,8 @@ export function DeliveryModule({
                         )}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1389,16 +1576,18 @@ export function DeliveryModule({
                 <div className="flex flex-wrap items-center gap-2">
                   {activeSection === 'board' && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => setActiveSection('add_delivery')}
-                        className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-xs"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        New Delivery
-                      </button>
+                      {isDispatcher && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('add_delivery')}
+                          className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-xs"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          New Delivery
+                        </button>
+                      )}
                       <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
-                        {(['all', 'active', 'delivered', 'invoiced'] as const).map((f) => (
+                        {(isDispatcher ? (['all', 'active', 'delivered', 'invoiced'] as const) : (['all', 'active', 'delivered'] as const)).map((f) => (
                           <button
                             key={f}
                             type="button"
@@ -1467,9 +1656,20 @@ export function DeliveryModule({
                             </span>
                           </div>
                           <div className="flex items-center gap-3">
-                            <span className="font-mono text-xs font-extrabold text-slate-700">
-                              ${dayGroup.total.toFixed(2)}
-                            </span>
+                            {isDispatcher ? (
+                              <div className="text-right">
+                                <span className="font-mono text-xs font-extrabold text-slate-800">
+                                  ${dayGroup.total.toFixed(2)}
+                                </span>
+                                <span className="ml-2 font-mono text-[10px] font-bold text-emerald-700">
+                                  (Comm: ${dayGroup.commissionTotal.toFixed(2)})
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="font-mono text-xs font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                                +${dayGroup.commissionTotal.toFixed(2)} earned
+                              </span>
+                            )}
                             <ChevronDown
                               className={`w-4 h-4 text-slate-400 transition-transform duration-200 ${
                                 isDayOpen ? 'rotate-0' : '-rotate-90'
@@ -1508,8 +1708,8 @@ export function DeliveryModule({
                               <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${statusBadge}`}>
                                 {job.status.replace('_', ' ')}
                               </span>
-                              <PaymentStatusBadge status={job.paymentStatus} />
-                              {job.invoiceSentAt && (
+                              {isDispatcher && <PaymentStatusBadge status={job.paymentStatus} />}
+                              {isDispatcher && job.invoiceSentAt && (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
                                   Sent {new Date(job.invoiceSentAt).toLocaleDateString()}
                                 </span>
@@ -1543,14 +1743,102 @@ export function DeliveryModule({
                           </div>
 
                           <div className="text-right">
-                            <div className="text-lg font-black font-mono text-slate-900">
-                              ${job.invoiceTotal.toFixed(2)}
-                            </div>
-                            <div className="text-[10px] text-slate-500 font-mono">
-                              {job.trackedKm.toFixed(2)} km • {job.trackedHours.toFixed(2)} hrs
-                            </div>
+                            {isDispatcher ? (
+                              <>
+                                <div className="text-lg font-black font-mono text-slate-900">
+                                  ${job.invoiceTotal.toFixed(2)}
+                                </div>
+                                <div className="text-[10px] text-slate-500 font-mono">
+                                  {job.trackedKm.toFixed(2)} km • {job.trackedHours.toFixed(2)} hrs
+                                </div>
+                                <div className="mt-1 flex items-center justify-end gap-1.5">
+                                  <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono">
+                                    Driver Comm: ${(job.driverCommission || 0).toFixed(2)}
+                                    {job.commissionSource ? ` (${job.commissionType === 'flat' ? `$${job.commissionValue}` : `${job.commissionValue}%`} · ${job.commissionSource})` : ''}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingJobCommId(editingJobCommId === job.id ? null : job.id);
+                                      setEditJobCommType(job.commissionOverrideType || job.commissionType || 'percent');
+                                      setEditJobCommVal(
+                                        job.commissionOverrideValue !== null && job.commissionOverrideValue !== undefined
+                                          ? String(job.commissionOverrideValue)
+                                          : String(job.commissionValue ?? '')
+                                      );
+                                    }}
+                                    className="text-[10px] font-bold text-sky-700 hover:underline"
+                                  >
+                                    Edit
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                                  Your Commission
+                                </div>
+                                <div className="text-xl font-black font-mono text-emerald-700">
+                                  ${(job.driverCommission || 0).toFixed(2)}
+                                </div>
+                                <div className="text-[10px] text-slate-500 font-mono">
+                                  {job.trackedKm.toFixed(2)} km • {job.trackedHours.toFixed(2)} hrs
+                                </div>
+                              </>
+                            )}
                           </div>
                         </div>
+
+                        {/* Inline Per-Delivery Commission Override Editor (Dispatcher Only) */}
+                        {isDispatcher && editingJobCommId === job.id && (
+                          <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-2.5 flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-extrabold text-emerald-950">Override Commission for {job.invoiceNumber}:</span>
+                            <select
+                              value={editJobCommType}
+                              onChange={(e) => setEditJobCommType(e.target.value === 'flat' ? 'flat' : 'percent')}
+                              className="rounded-lg border border-emerald-200 bg-white px-2 py-1 text-xs font-semibold"
+                            >
+                              <option value="percent">% of Job</option>
+                              <option value="flat">Flat $</option>
+                            </select>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              value={editJobCommVal}
+                              onChange={(e) => setEditJobCommVal(e.target.value)}
+                              className="w-20 rounded-lg border border-emerald-200 bg-white px-2 py-1 text-xs font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleUpdateJob(
+                                  job.id,
+                                  { commissionType: editJobCommType, commissionValue: parseFloat(editJobCommVal) || 0 },
+                                  `Updated commission override on ${job.invoiceNumber}!`
+                                );
+                                setEditingJobCommId(null);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleUpdateJob(
+                                  job.id,
+                                  { commissionValue: null },
+                                  `Reset ${job.invoiceNumber} to auto commission rule.`
+                                );
+                                setEditingJobCommId(null);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-slate-600 text-xs font-bold"
+                            >
+                              Use Auto
+                            </button>
+                          </div>
+                        )}
 
                         {/* Route & Driver Details */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-100">
@@ -1614,6 +1902,7 @@ export function DeliveryModule({
                                     >
                                       <img src={p.dataUrl} alt={p.name} className="w-full h-full object-cover hover:scale-105 transition" />
                                     </button>
+                                    {isDispatcher && (
                                     <div className="p-1.5 flex items-center justify-between gap-1">
                                       <button
                                         type="button"
@@ -1636,6 +1925,7 @@ export function DeliveryModule({
                                         <Trash2 className="w-3 h-3" />
                                       </button>
                                     </div>
+                                    )}
                                   </div>
                                 );
                               })}
@@ -1656,7 +1946,8 @@ export function DeliveryModule({
                               {job.assignedLsd && ` • ${job.assignedLsd}`}
                             </span>
                           </div>
-                          {/* Paid / Not Paid / Delinquent Quick Selector */}
+                          {/* Paid / Not Paid / Delinquent Quick Selector (Dispatch Only) */}
+                          {isDispatcher && (
                           <div className="flex items-center gap-1">
                             {([
                               { id: 'unpaid', label: 'Not Paid', activeCls: 'bg-amber-500 text-white' },
@@ -1680,10 +1971,29 @@ export function DeliveryModule({
                               );
                             })}
                           </div>
+                          )}
                         </div>
 
                         {/* Live Action Buttons */}
                         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                          {/* Uber / Instacart-style 1-Tap Accept Assigned Delivery Button for Drivers */}
+                          {!isDispatcher && !job.driverAckAt && job.status !== 'delivered' && job.status !== 'invoiced' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateJob(
+                                  job.id,
+                                  { status: 'en_route', acknowledge: true },
+                                  `Accepted delivery ${job.invoiceNumber} — Dispatch notified!`
+                                )
+                              }
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-sm flex items-center gap-1.5"
+                            >
+                              <CheckCircle2 className="w-4 h-4" />
+                              Accept Delivery · Earn ${(job.driverCommission || 0).toFixed(2)}
+                            </button>
+                          )}
+
                           {job.status !== 'delivered' && job.status !== 'invoiced' && (
                             <>
                               {!isTrackingThis ? (
@@ -1746,23 +2056,27 @@ export function DeliveryModule({
                             />
                           </label>
 
-                          <button
-                            type="button"
-                            onClick={() => setSendInvoiceJob(job)}
-                            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1 shadow-2xs"
-                          >
-                            <Send className="w-3.5 h-3.5" />
-                            Send Invoice
-                          </button>
+                          {isDispatcher && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setSendInvoiceJob(job)}
+                                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1 shadow-2xs"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                Send Invoice
+                              </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handlePrintInvoice(job)}
-                            className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            PDF
-                          </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePrintInvoice(job)}
+                                className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center gap-1"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                PDF
+                              </button>
+                            </>
+                          )}
 
                           {job.dropoffLat !== null && job.dropoffLng !== null && (
                             <button
@@ -1800,30 +2114,34 @@ export function DeliveryModule({
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateJob(
-                                job.id,
-                                { archived: !job.archived },
-                                job.archived ? `Restored ${job.invoiceNumber} to Active.` : `Archived ${job.invoiceNumber}.`
-                              )
-                            }
-                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1"
-                            title={job.archived ? 'Restore to Active' : 'Move to Archive'}
-                          >
-                            {job.archived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
-                            {job.archived ? 'Restore' : 'Archive'}
-                          </button>
+                          {isDispatcher && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateJob(
+                                    job.id,
+                                    { archived: !job.archived },
+                                    job.archived ? `Restored ${job.invoiceNumber} to Active.` : `Archived ${job.invoiceNumber}.`
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1"
+                                title={job.archived ? 'Restore to Active' : 'Move to Archive'}
+                              >
+                                {job.archived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+                                {job.archived ? 'Restore' : 'Archive'}
+                              </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteJob(job.id)}
-                            className="ml-auto p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            title="Delete delivery"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteJob(job.id)}
+                                className="ml-auto p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                title="Delete delivery"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );

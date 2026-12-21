@@ -41,6 +41,7 @@ export interface AssignedPickupAlert {
   status: string;
   trackedKm: number;
   trackedHours: number;
+  driverCommission?: number;
   createdAt: string;
 }
 
@@ -247,6 +248,23 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
 
         {/* Scrollable Details Body */}
         <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto">
+          {/* Uber / Instacart Style Driver Commission Payout Strip */}
+          {typeof activeJob.driverCommission === 'number' && activeJob.driverCommission > 0 && (
+            <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                  Your Estimated Commission
+                </div>
+                <div className="text-xs text-emerald-800">
+                  Added to your daily earnings total on completion
+                </div>
+              </div>
+              <div className="text-2xl font-black font-mono text-emerald-700 shrink-0">
+                ${activeJob.driverCommission.toFixed(2)}
+              </div>
+            </div>
+          )}
+
           {/* PLACARDS REQUIRED SAFETY BANNER */}
           {activeJob.placardsRequired && (
             <div className="rounded-2xl bg-amber-50 border-2 border-amber-400 p-3.5 flex items-start gap-2.5">

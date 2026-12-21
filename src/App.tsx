@@ -148,6 +148,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [geoDudeOpen, setGeoDudeOpen] = useState(false);
   const [deliveryActive, setDeliveryActive] = useState(false);
+  const [isDeliveryDispatcher, setIsDeliveryDispatcher] = useState(false);
   const [deliveryAction, setDeliveryAction] = useState<DeliveryModuleExternalAction | null>(null);
   const [openDeliveryGroups, setOpenDeliveryGroups] = useState<Record<string, boolean>>({
     'del-dispatch': true,
@@ -317,9 +318,11 @@ export default function App() {
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         setDeliveryActive(Boolean(data?.subscription || data?.hasAccess));
+        setIsDeliveryDispatcher(Boolean(data?.isDispatcher));
       })
       .catch(() => {
         setDeliveryActive(false);
+        setIsDeliveryDispatcher(false);
       });
   }, [authUser?.id]);
 
@@ -581,7 +584,8 @@ export default function App() {
             ) : (
               <div className="space-y-2 pt-1">
                 {(
-                  [
+                  isDeliveryDispatcher
+                    ? ([
                     {
                       id: 'del-dispatch',
                       title: 'Dispatch & Live Map',
@@ -646,7 +650,7 @@ export default function App() {
                         {
                           id: 'del-personnel',
                           label: 'Delivery & Hotshot Personnel',
-                          desc: 'Add & manage drivers & crew',
+                          desc: 'Add crew & set commissions',
                           icon: Shield,
                           active: activeTab === 'delivery' && deliveryAction?.kind === 'personnel',
                           onClick: () => {
@@ -693,7 +697,7 @@ export default function App() {
                         {
                           id: 'del-company-pricing',
                           label: 'Company Pricing',
-                          desc: 'Per km/mi, surcharges & rates',
+                          desc: 'Per km/mi, surcharges & comm.',
                           icon: Coins,
                           active: activeTab === 'delivery' && deliveryAction?.kind === 'company-pricing',
                           onClick: () => {
@@ -744,7 +748,77 @@ export default function App() {
                         },
                       ],
                     },
-                  ] as const
+                  ] as const)
+                    : ([
+                    {
+                      id: 'del-dispatch',
+                      title: 'My Deliveries & Earnings',
+                      items: [
+                        {
+                          id: 'delivery',
+                          label: 'My Deliveries & Earnings',
+                          desc: 'Daily commission & accept jobs',
+                          icon: Truck,
+                          active:
+                            activeTab === 'delivery' &&
+                            (!deliveryAction || deliveryAction.kind === 'board'),
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'board', ts: Date.now() });
+                          },
+                        },
+                        {
+                          id: 'delivery_map',
+                          label: 'Delivery Map',
+                          desc: 'Pickup, dropoff & live routes',
+                          icon: MapIcon,
+                          active: activeTab === 'delivery_map',
+                          onClick: () => selectTab('delivery_map'),
+                        },
+                        {
+                          id: 'del-archive',
+                          label: 'Completed Archive',
+                          desc: 'Past deliveries & earnings',
+                          icon: FolderKanban,
+                          active: activeTab === 'delivery' && deliveryAction?.kind === 'archive',
+                          onClick: () => {
+                            selectTab('delivery');
+                            setDeliveryAction({ kind: 'archive', ts: Date.now() });
+                          },
+                        },
+                      ],
+                    },
+                    {
+                      id: 'del-help',
+                      title: 'Team & Support',
+                      items: [
+                        {
+                          id: 'del-connect',
+                          label: 'Account Connect',
+                          desc: 'Link accounts & sync phone',
+                          icon: ArrowLeftRight,
+                          active: activeTab === 'connect',
+                          onClick: () => selectTab('connect'),
+                        },
+                        {
+                          id: 'del-faq',
+                          label: 'Instructions & FAQ',
+                          desc: 'Driver & Delivery guides',
+                          icon: HelpCircle,
+                          active: activeTab === 'faq',
+                          onClick: () => selectTab('faq'),
+                        },
+                        {
+                          id: 'del-geodude',
+                          label: 'Ask GEO Dude',
+                          desc: 'Quick help & conversions',
+                          icon: MessageSquare,
+                          active: geoDudeOpen,
+                          onClick: () => setGeoDudeOpen(true),
+                        },
+                      ],
+                    },
+                  ] as const)
                 ).map((group) => {
                   const isOpen = openDeliveryGroups[group.id] !== false;
                   const hasActive = group.items.some((i) => i.active);
@@ -2094,6 +2168,7 @@ export default function App() {
             user={authUser}
             onOpenAuth={() => setAuthModalOpen(true)}
             onSubscriptionChange={(active) => setDeliveryActive(active)}
+            onRoleChange={(isDisp) => setIsDeliveryDispatcher(isDisp)}
             externalAction={deliveryAction}
             onLocatePointOnMap={(lat, lng, label, lsd) => {
               setDeliveryMapFocus({ lat, lng, label, lsd, ts: Date.now() });

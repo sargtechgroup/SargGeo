@@ -4776,6 +4776,10 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS invoice_due_date TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_photos JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_type TEXT;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
+      ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_type TEXT;
+      ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
     `);
@@ -4858,6 +4862,8 @@ export function createApiApp() {
     flatFee: 50.0,
     taxRateActive: true,
     taxRate: 5.0,
+    driverCommissionType: 'percent',
+    driverCommissionValue: 30,
     surcharges: [
       { id: 'fuel', name: 'Fuel Surcharge', type: 'percent', amount: 12, active: false },
       { id: 'hotshot', name: 'Rush / Hotshot Surcharge', type: 'flat', amount: 50, active: false },
@@ -4881,6 +4887,10 @@ export function createApiApp() {
       flatFee: Number.isFinite(Number(b.flatFee)) ? Math.max(0, Number(b.flatFee)) : 50,
       taxRateActive: b.taxRateActive !== false,
       taxRate: Number.isFinite(Number(b.taxRate)) ? Math.max(0, Number(b.taxRate)) : 5,
+      driverCommissionType: b.driverCommissionType === 'flat' ? 'flat' : 'percent',
+      driverCommissionValue: Number.isFinite(Number(b.driverCommissionValue))
+        ? Math.max(0, Number(b.driverCommissionValue))
+        : 30,
       surcharges: Array.isArray(b.surcharges)
         ? b.surcharges.slice(0, 20).map((s: Record<string, unknown>, i: number) => ({
             id: String(s.id || `sur-${i}`),
@@ -4899,7 +4909,68 @@ export function createApiApp() {
             active: Boolean(c.active),
           }))
         : DEFAULT_COMPANY_PRICING.customItems,
+      customerCommissions: Array.isArray(b.customerCommissions)
+        ? b.customerCommissions
+            .slice(0, 50)
+            .map((c: Record<string, unknown>, i: number) => ({
+              id: String(c.id || `cc-${i}`),
+              customerName: String(c.customerName || '').trim().slice(0, 140),
+              type: c.type === 'flat' ? 'flat' : 'percent',
+              value: Number.isFinite(Number(c.value)) ? Math.max(0, Number(c.value)) : 0,
+              active: c.active !== false,
+            }))
+            .filter((c: { customerName: string }) => c.customerName)
+        : [],
     };
+  }
+
+  type CommissionRule = { type: 'percent' | 'flat'; value: number; source: 'delivery' | 'customer' | 'member' | 'company' };
+
+  // Priority: Delivery override → Customer rule → Team member rate → Company default
+  function resolveCommissionRule(
+    delivery: { commission_type?: unknown; commission_value?: unknown; customer_name?: unknown },
+    member: { commission_type?: unknown; commission_value?: unknown } | null | undefined,
+    pricingCfg: ReturnType<typeof normalizePricingConfig>
+  ): CommissionRule {
+    const asRule = (t: unknown, v: unknown, source: CommissionRule['source']): CommissionRule | null => {
+      if (t === null || t === undefined || v === null || v === undefined || v === '') return null;
+      const num = Number(v);
+      if (!Number.isFinite(num)) return null;
+      return { type: t === 'flat' ? 'flat' : 'percent', value: Math.max(0, num), source };
+    };
+    const fromDelivery = asRule(delivery.commission_type, delivery.commission_value, 'delivery');
+    if (fromDelivery) return fromDelivery;
+    const cust = String(delivery.customer_name || '').trim().toLowerCase();
+    if (cust) {
+      const match = (pricingCfg.customerCommissions || []).find(
+        (c: { customerName: string; active: boolean }) => c.active && c.customerName.trim().toLowerCase() === cust
+      );
+      if (match) return { type: match.type === 'flat' ? 'flat' : 'percent', value: Number(match.value) || 0, source: 'customer' };
+    }
+    const fromMember = member ? asRule(member.commission_type, member.commission_value, 'member') : null;
+    if (fromMember) return fromMember;
+    return {
+      type: pricingCfg.driverCommissionType === 'flat' ? 'flat' : 'percent',
+      value: Number(pricingCfg.driverCommissionValue) || 0,
+      source: 'company',
+    };
+  }
+
+  async function getDeliveryRole(
+    pool: NonNullable<ReturnType<typeof getPool>>,
+    user: { id: number; isAdmin?: boolean },
+    sub: { id: unknown; owner_user_id: unknown } | null
+  ): Promise<'owner' | 'dispatcher' | 'driver' | 'hotshot'> {
+    if (user.isAdmin || (sub && Number(sub.owner_user_id) === user.id)) return 'owner';
+    if (!sub) return 'driver';
+    const roleRes = await pool.query(
+      `SELECT role FROM company_module_members WHERE subscription_id = $1 AND user_id = $2 LIMIT 1`,
+      [sub.id, user.id]
+    );
+    const r = String(roleRes.rows[0]?.role || 'driver').toLowerCase();
+    if (r === 'dispatcher') return 'dispatcher';
+    if (r === 'hotshot') return 'hotshot';
+    return 'driver';
   }
 
   function computeInvoiceTotal(
@@ -4916,6 +4987,30 @@ export function createApiApp() {
       (Number.isFinite(trackedHours) ? trackedHours : 0) * (Number.isFinite(ratePerHour) ? ratePerHour : 0);
     const total = subtotal * (1 + (Number.isFinite(taxRate) ? taxRate : 0) / 100);
     return Math.round(total * 100) / 100;
+  }
+
+  function computeDriverCommission(
+    flatFee: number,
+    trackedKm: number,
+    ratePerKm: number,
+    trackedHours: number,
+    ratePerHour: number,
+    pricingCfg: { driverCommissionType?: string; driverCommissionValue?: number } | CommissionRule
+  ): number {
+    if (pricingCfg && 'source' in pricingCfg) {
+      pricingCfg = { driverCommissionType: pricingCfg.type, driverCommissionValue: pricingCfg.value };
+    }
+    const subtotal =
+      (Number.isFinite(flatFee) ? flatFee : 0) +
+      (Number.isFinite(trackedKm) ? trackedKm : 0) * (Number.isFinite(ratePerKm) ? ratePerKm : 0) +
+      (Number.isFinite(trackedHours) ? trackedHours : 0) * (Number.isFinite(ratePerHour) ? ratePerHour : 0);
+    const val = Number.isFinite(Number(pricingCfg?.driverCommissionValue))
+      ? Math.max(0, Number(pricingCfg.driverCommissionValue))
+      : 30;
+    if (pricingCfg?.driverCommissionType === 'flat') {
+      return Math.round(val * 100) / 100;
+    }
+    return Math.round(subtotal * (val / 100) * 100) / 100;
   }
 
   async function findUserDeliverySubscription(pool: NonNullable<ReturnType<typeof getPool>>, userId: number, org: string) {
@@ -5044,6 +5139,8 @@ export function createApiApp() {
               (SELECT m.role FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1),
               CASE WHEN u.id = $1 THEN 'owner' ELSE 'driver' END
             ) AS module_role,
+            (SELECT m.commission_type FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1) AS member_commission_type,
+            (SELECT m.commission_value FROM company_module_members m WHERE m.user_id = u.id AND $2::bigint IS NOT NULL AND m.subscription_id = $2::bigint LIMIT 1) AS member_commission_value,
             t.is_live,
             t.lat,
             t.lng,
@@ -5092,100 +5189,171 @@ export function createApiApp() {
           speedKmh: Number(r.speed_kmh || 0),
           lsd: String(r.lsd || ''),
           compass: String(r.compass || ''),
+          commissionType: r.member_commission_type ? String(r.member_commission_type) : null,
+          commissionValue: r.member_commission_value !== null && r.member_commission_value !== undefined ? Number(r.member_commission_value) : null,
+        };
+      });
+      const memberRuleMap = new Map<number, { commission_type: unknown; commission_value: unknown }>();
+      for (const r of teamRes.rows) {
+        memberRuleMap.set(Number(r.user_id), {
+          commission_type: r.member_commission_type,
+          commission_value: r.member_commission_value,
+        });
+      }
+
+      // Determine caller's role in this Delivery subscription (only owners, dispatchers & admins see client pricing/totals!)
+      const myRole = await getDeliveryRole(pool, user, sub);
+      const isDispatcher = myRole === 'owner' || myRole === 'dispatcher';
+      const subPricing = normalizePricingConfig(sub?.pricing_config);
+      if (!isDispatcher) {
+        for (const tm of teamMembers) {
+          if (!tm.isSelf) {
+            tm.commissionType = null;
+            tm.commissionValue = null;
+          }
+        }
+      }
+
+      // Fetch deliveries: dispatchers see all company jobs; drivers/hotshot see only their assigned deliveries
+      const jobsRes = await pool.query(
+        isDispatcher
+          ? `SELECT d.*,
+                    cu.display_name AS created_by_name,
+                    au.display_name AS assigned_name,
+                    au.email AS assigned_email,
+                    lt.is_live AS assigned_is_live,
+                    lt.lat AS assigned_lat,
+                    lt.lng AS assigned_lng,
+                    COALESCE(lt.speed_kmh, 0) AS assigned_speed_kmh,
+                    COALESCE(lt.lsd, '') AS assigned_lsd
+             FROM deliveries d
+             LEFT JOIN users cu ON cu.id = d.created_by_user_id
+             LEFT JOIN users au ON au.id = d.assigned_user_id
+             LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
+             WHERE ($2::bigint IS NOT NULL AND d.subscription_id = $2::bigint)
+                OR d.created_by_user_id = $1
+                OR d.assigned_user_id = $1
+             ORDER BY d.created_at DESC
+             LIMIT 200`
+          : `SELECT d.*,
+                    cu.display_name AS created_by_name,
+                    au.display_name AS assigned_name,
+                    au.email AS assigned_email,
+                    lt.is_live AS assigned_is_live,
+                    lt.lat AS assigned_lat,
+                    lt.lng AS assigned_lng,
+                    COALESCE(lt.speed_kmh, 0) AS assigned_speed_kmh,
+                    COALESCE(lt.lsd, '') AS assigned_lsd
+             FROM deliveries d
+             LEFT JOIN users cu ON cu.id = d.created_by_user_id
+             LEFT JOIN users au ON au.id = d.assigned_user_id
+             LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
+             WHERE d.assigned_user_id = $1
+             ORDER BY d.created_at DESC
+             LIMIT 200`,
+        isDispatcher ? [user.id, sub ? Number(sub.id) : null] : [user.id]
+      );
+
+      const deliveries = jobsRes.rows.map((d) => {
+        const flatFee = Number(d.flat_fee || 0);
+        const ratePerKm = Number(d.rate_per_km || 0);
+        const ratePerHour = Number(d.rate_per_hour || 0);
+        const trackedKm = Number(d.tracked_km || 0);
+        const trackedHours = Number(d.tracked_hours || 0);
+        const rule = resolveCommissionRule(
+          d,
+          d.assigned_user_id ? memberRuleMap.get(Number(d.assigned_user_id)) : null,
+          subPricing
+        );
+        const driverCommission = computeDriverCommission(
+          flatFee,
+          trackedKm,
+          ratePerKm,
+          trackedHours,
+          ratePerHour,
+          rule
+        );
+        return {
+          commissionType: rule.type,
+          commissionValue: rule.value,
+          commissionSource: rule.source,
+          commissionOverrideType: isDispatcher && d.commission_type ? String(d.commission_type) : null,
+          commissionOverrideValue:
+            isDispatcher && d.commission_value !== null && d.commission_value !== undefined ? Number(d.commission_value) : null,
+          id: Number(d.id),
+          subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
+          companyName: String(d.company_name || ''),
+          invoiceNumber: String(d.invoice_number || ''),
+          createdByUserId: Number(d.created_by_user_id),
+          createdByName: String(d.created_by_name || ''),
+          assignedUserId: d.assigned_user_id ? Number(d.assigned_user_id) : null,
+          assignedName: String(d.assigned_name || ''),
+          assignedEmail: String(d.assigned_email || ''),
+          assignedIsLive: Boolean(d.assigned_is_live),
+          assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
+          assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
+          assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
+          assignedLsd: String(d.assigned_lsd || ''),
+          customerName: String(d.customer_name || ''),
+          customerContact: String(d.customer_contact || ''),
+          pickupAddress: String(d.pickup_address || ''),
+          pickupLsd: String(d.pickup_lsd || ''),
+          pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+          pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+          dropoffAddress: String(d.dropoff_address || ''),
+          dropoffLsd: String(d.dropoff_lsd || ''),
+          dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+          dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+          itemDescription: String(d.item_description || ''),
+          notes: String(d.notes || ''),
+          poNumber: String(d.po_number || ''),
+          priority: String(d.priority || 'standard'),
+          requestedByCompany: String(d.requested_by_company || ''),
+          requestedByEmail: isDispatcher ? String(d.requested_by_email || '') : '',
+          placardsRequired: Boolean(d.placards_required),
+          placardClasses: String(d.placard_classes || ''),
+          sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
+          driverAckAt: d.driver_ack_at || null,
+          paymentStatus: isDispatcher && ['paid', 'unpaid', 'delinquent'].includes(String(d.payment_status))
+            ? String(d.payment_status)
+            : 'unpaid',
+          invoiceSentAt: isDispatcher ? (d.invoice_sent_at || null) : null,
+          invoiceSentTo: isDispatcher ? String(d.invoice_sent_to || '') : '',
+          invoiceDueDate: isDispatcher ? (d.invoice_due_date || null) : null,
+          archived: Boolean(d.archived),
+          deliveryPhotos: Array.isArray(d.delivery_photos) ? d.delivery_photos : [],
+          status: String(d.status || 'dispatched'),
+          // Only dispatchers see client pricing & invoice totals; drivers see their commission only!
+          ratePerKm: isDispatcher ? ratePerKm : 0,
+          ratePerHour: isDispatcher ? ratePerHour : 0,
+          flatFee: isDispatcher ? flatFee : 0,
+          taxRate: isDispatcher ? Number(d.tax_rate || 0) : 0,
+          trackedKm,
+          trackedHours,
+          invoiceTotal: isDispatcher ? Number(d.invoice_total || 0) : 0,
+          driverCommission,
+          startedAt: d.started_at,
+          completedAt: d.completed_at,
+          createdAt: d.created_at,
+          updatedAt: d.updated_at,
         };
       });
 
-      // Fetch deliveries belonging to this subscription, created by user, or assigned to user
-      const jobsRes = await pool.query(
-        `SELECT d.*,
-                cu.display_name AS created_by_name,
-                au.display_name AS assigned_name,
-                au.email AS assigned_email,
-                lt.is_live AS assigned_is_live,
-                lt.lat AS assigned_lat,
-                lt.lng AS assigned_lng,
-                COALESCE(lt.speed_kmh, 0) AS assigned_speed_kmh,
-                COALESCE(lt.lsd, '') AS assigned_lsd
-         FROM deliveries d
-         LEFT JOIN users cu ON cu.id = d.created_by_user_id
-         LEFT JOIN users au ON au.id = d.assigned_user_id
-         LEFT JOIN live_field_tracks lt ON lt.user_id = d.assigned_user_id
-         WHERE ($2::bigint IS NOT NULL AND d.subscription_id = $2::bigint)
-            OR d.created_by_user_id = $1
-            OR d.assigned_user_id = $1
-         ORDER BY d.created_at DESC
-         LIMIT 200`,
-        [user.id, sub ? Number(sub.id) : null]
-      );
-
-      const deliveries = jobsRes.rows.map((d) => ({
-        id: Number(d.id),
-        subscriptionId: d.subscription_id ? Number(d.subscription_id) : null,
-        companyName: String(d.company_name || ''),
-        invoiceNumber: String(d.invoice_number || ''),
-        createdByUserId: Number(d.created_by_user_id),
-        createdByName: String(d.created_by_name || ''),
-        assignedUserId: d.assigned_user_id ? Number(d.assigned_user_id) : null,
-        assignedName: String(d.assigned_name || ''),
-        assignedEmail: String(d.assigned_email || ''),
-        assignedIsLive: Boolean(d.assigned_is_live),
-        assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
-        assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
-        assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
-        assignedLsd: String(d.assigned_lsd || ''),
-        customerName: String(d.customer_name || ''),
-        customerContact: String(d.customer_contact || ''),
-        pickupAddress: String(d.pickup_address || ''),
-        pickupLsd: String(d.pickup_lsd || ''),
-        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
-        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
-        dropoffAddress: String(d.dropoff_address || ''),
-        dropoffLsd: String(d.dropoff_lsd || ''),
-        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
-        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
-        itemDescription: String(d.item_description || ''),
-        notes: String(d.notes || ''),
-        poNumber: String(d.po_number || ''),
-        priority: String(d.priority || 'standard'),
-        requestedByCompany: String(d.requested_by_company || ''),
-        requestedByEmail: String(d.requested_by_email || ''),
-        placardsRequired: Boolean(d.placards_required),
-        placardClasses: String(d.placard_classes || ''),
-        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
-        driverAckAt: d.driver_ack_at || null,
-        paymentStatus: ['paid', 'unpaid', 'delinquent'].includes(String(d.payment_status)) ? String(d.payment_status) : 'unpaid',
-        invoiceSentAt: d.invoice_sent_at || null,
-        invoiceSentTo: String(d.invoice_sent_to || ''),
-        invoiceDueDate: d.invoice_due_date || null,
-        archived: Boolean(d.archived),
-        deliveryPhotos: Array.isArray(d.delivery_photos) ? d.delivery_photos : [],
-        status: String(d.status || 'dispatched'),
-        ratePerKm: Number(d.rate_per_km || 0),
-        ratePerHour: Number(d.rate_per_hour || 0),
-        flatFee: Number(d.flat_fee || 0),
-        taxRate: Number(d.tax_rate || 0),
-        trackedKm: Number(d.tracked_km || 0),
-        trackedHours: Number(d.tracked_hours || 0),
-        invoiceTotal: Number(d.invoice_total || 0),
-        startedAt: d.started_at,
-        completedAt: d.completed_at,
-        createdAt: d.created_at,
-        updatedAt: d.updated_at,
-      }));
-
       res.json({
         hasAccess: Boolean(sub || user.isAdmin),
+        myRole,
+        isDispatcher,
         subscription: sub
           ? {
               id: Number(sub.id),
               ownerUserId: Number(sub.owner_user_id),
               companyName: String(sub.company_name || myOrg || user.displayName),
               planTier: String(sub.plan_tier || 'starter'),
-              basePriceMonthly: Number(sub.base_price_monthly || 49),
-              perUserPrice: Number(sub.per_user_price || 25),
+              basePriceMonthly: isDispatcher ? Number(sub.base_price_monthly || 49) : 0,
+              perUserPrice: isDispatcher ? Number(sub.per_user_price || 25) : 0,
               seatLimit: Number(sub.seat_limit || 2),
               status: String(sub.status || 'active'),
-              pricingConfig: normalizePricingConfig(sub.pricing_config),
+              ...(isDispatcher ? { pricingConfig: subPricing } : {}),
             }
           : null,
         teamMembers,
@@ -5460,9 +5628,55 @@ export function createApiApp() {
         ]
       );
 
+      // Optional per-delivery commission override (e.g. this job pays the driver differently)
+      if (b.commissionValue !== undefined && b.commissionValue !== null && b.commissionValue !== '') {
+        const cv = Number(b.commissionValue);
+        if (Number.isFinite(cv)) {
+          await pool.query(
+            `UPDATE deliveries SET commission_type = $2, commission_value = $3 WHERE id = $1`,
+            [Number(ins.rows[0].id), b.commissionType === 'flat' ? 'flat' : 'percent', Math.max(0, cv)]
+          );
+        }
+      }
+
       res.json({ ok: true, id: Number(ins.rows[0].id), invoiceNumber: ins.rows[0].invoice_number });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create delivery.' });
+    }
+  });
+
+  // Dispatcher sets a team member's default commission (percent of subtotal or flat $ per delivery)
+  app.put('/api/v1/modules/delivery/members/:userId/commission', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      const meRow = await pool.query(`SELECT organization FROM users WHERE id = $1`, [user.id]);
+      const sub = await findUserDeliverySubscription(pool, user.id, String(meRow.rows[0]?.organization || ''));
+      const role = await getDeliveryRole(pool, user, sub);
+      if (!sub || (role !== 'owner' && role !== 'dispatcher')) {
+        res.status(403).json({ error: 'Only dispatchers can set team commissions.' });
+        return;
+      }
+      const targetId = Number(req.params.userId);
+      const b = req.body || {};
+      const clear = b.value === null || b.value === undefined || b.value === '';
+      const type = b.type === 'flat' ? 'flat' : 'percent';
+      const value = clear ? null : Math.max(0, Number(b.value) || 0);
+      await pool.query(
+        `INSERT INTO company_module_members (subscription_id, user_id, role, commission_type, commission_value)
+         VALUES ($1, $2, 'driver', $3, $4)
+         ON CONFLICT (subscription_id, user_id)
+         DO UPDATE SET commission_type = EXCLUDED.commission_type, commission_value = EXCLUDED.commission_value`,
+        [sub.id, targetId, clear ? null : type, value]
+      );
+      res.json({ ok: true, userId: targetId, commissionType: clear ? null : type, commissionValue: value });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save commission.' });
     }
   });
 
@@ -5482,7 +5696,26 @@ export function createApiApp() {
         return;
       }
       const cur = existingRes.rows[0];
-      const b = req.body || {};
+      const b = { ...(req.body || {}) };
+
+      // Only owners/dispatchers may change pricing, payment status, invoices or commissions
+      const subForRole = cur.subscription_id
+        ? (await pool.query(`SELECT id, owner_user_id FROM company_module_subscriptions WHERE id = $1`, [cur.subscription_id])).rows[0] || null
+        : null;
+      const patchRole = await getDeliveryRole(pool, user, subForRole);
+      const canManagePricing =
+        patchRole === 'owner' || patchRole === 'dispatcher' || Number(cur.created_by_user_id) === user.id;
+      if (!canManagePricing) {
+        for (const k of ['ratePerKm', 'ratePerHour', 'flatFee', 'taxRate', 'paymentStatus', 'invoiceSentAt', 'invoiceSentTo', 'invoiceDueDate', 'commissionType', 'commissionValue', 'assignedUserId', 'archived']) {
+          delete (b as Record<string, unknown>)[k];
+        }
+      } else if (b.commissionValue !== undefined) {
+        const clear = b.commissionValue === null || b.commissionValue === '';
+        await pool.query(
+          `UPDATE deliveries SET commission_type = $2, commission_value = $3 WHERE id = $1`,
+          [jobId, clear ? null : b.commissionType === 'flat' ? 'flat' : 'percent', clear ? null : Math.max(0, Number(b.commissionValue) || 0)]
+        );
+      }
 
       const status = String(b.status || cur.status);
       const assignedUserId = b.assignedUserId !== undefined ? (b.assignedUserId ? Number(b.assignedUserId) : null) : cur.assigned_user_id;
@@ -5708,9 +5941,14 @@ export function createApiApp() {
       await ensureDeliveryModuleTables();
       const rows = await pool.query(
         `SELECT d.*,
-                cu.display_name AS created_by_name
+                cu.display_name AS created_by_name,
+                s.pricing_config AS sub_pricing_config,
+                m.commission_type AS member_commission_type,
+                m.commission_value AS member_commission_value
          FROM deliveries d
          LEFT JOIN users cu ON cu.id = d.created_by_user_id
+         LEFT JOIN company_module_subscriptions s ON s.id = d.subscription_id
+         LEFT JOIN company_module_members m ON m.subscription_id = d.subscription_id AND m.user_id = d.assigned_user_id
          WHERE d.assigned_user_id = $1
            AND d.status IN ('dispatched', 'pending', 'en_route')
            AND d.driver_ack_at IS NULL
@@ -5718,33 +5956,50 @@ export function createApiApp() {
          LIMIT 10`,
         [user.id]
       );
-      const assignments = rows.rows.map((d) => ({
-        id: Number(d.id),
-        companyName: String(d.company_name || ''),
-        invoiceNumber: String(d.invoice_number || ''),
-        createdByName: String(d.created_by_name || 'Dispatch'),
-        customerName: String(d.customer_name || ''),
-        customerContact: String(d.customer_contact || ''),
-        pickupAddress: String(d.pickup_address || ''),
-        pickupLsd: String(d.pickup_lsd || ''),
-        pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
-        pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
-        dropoffAddress: String(d.dropoff_address || ''),
-        dropoffLsd: String(d.dropoff_lsd || ''),
-        dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
-        dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
-        itemDescription: String(d.item_description || ''),
-        notes: String(d.notes || ''),
-        poNumber: String(d.po_number || ''),
-        priority: String(d.priority || 'standard'),
-        placardsRequired: Boolean(d.placards_required),
-        placardClasses: String(d.placard_classes || ''),
-        sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
-        status: String(d.status || 'dispatched'),
-        trackedKm: Number(d.tracked_km || 0),
-        trackedHours: Number(d.tracked_hours || 0),
-        createdAt: d.created_at,
-      }));
+      const assignments = rows.rows.map((d) => {
+        const subPricing = normalizePricingConfig(d.sub_pricing_config);
+        const rule = resolveCommissionRule(
+          d,
+          { commission_type: d.member_commission_type, commission_value: d.member_commission_value },
+          subPricing
+        );
+        const driverCommission = computeDriverCommission(
+          Number(d.flat_fee || 0),
+          Number(d.tracked_km || 0),
+          Number(d.rate_per_km || 0),
+          Number(d.tracked_hours || 0),
+          Number(d.rate_per_hour || 0),
+          rule
+        );
+        return {
+          id: Number(d.id),
+          companyName: String(d.company_name || ''),
+          invoiceNumber: String(d.invoice_number || ''),
+          createdByName: String(d.created_by_name || 'Dispatch'),
+          customerName: String(d.customer_name || ''),
+          customerContact: String(d.customer_contact || ''),
+          pickupAddress: String(d.pickup_address || ''),
+          pickupLsd: String(d.pickup_lsd || ''),
+          pickupLat: d.pickup_lat !== null ? Number(d.pickup_lat) : null,
+          pickupLng: d.pickup_lng !== null ? Number(d.pickup_lng) : null,
+          dropoffAddress: String(d.dropoff_address || ''),
+          dropoffLsd: String(d.dropoff_lsd || ''),
+          dropoffLat: d.dropoff_lat !== null ? Number(d.dropoff_lat) : null,
+          dropoffLng: d.dropoff_lng !== null ? Number(d.dropoff_lng) : null,
+          itemDescription: String(d.item_description || ''),
+          notes: String(d.notes || ''),
+          poNumber: String(d.po_number || ''),
+          priority: String(d.priority || 'standard'),
+          placardsRequired: Boolean(d.placards_required),
+          placardClasses: String(d.placard_classes || ''),
+          sdsSheets: Array.isArray(d.sds_sheets) ? d.sds_sheets : [],
+          status: String(d.status || 'dispatched'),
+          trackedKm: Number(d.tracked_km || 0),
+          trackedHours: Number(d.tracked_hours || 0),
+          driverCommission,
+          createdAt: d.created_at,
+        };
+      });
       res.json({ assignments });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check assignments.' });

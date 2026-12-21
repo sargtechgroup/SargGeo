@@ -17,6 +17,14 @@ export interface CompanyCustomPricingItem {
   active: boolean;
 }
 
+export interface CustomerCommissionRule {
+  id: string;
+  customerName: string;
+  type: 'percent' | 'flat';
+  value: number;
+  active: boolean;
+}
+
 export interface CompanyPricingConfig {
   distanceUnit: 'km' | 'mile';
   distanceRateActive: boolean;
@@ -27,8 +35,11 @@ export interface CompanyPricingConfig {
   flatFee: number;
   taxRateActive: boolean;
   taxRate: number;
+  driverCommissionType?: 'percent' | 'flat';
+  driverCommissionValue?: number;
   surcharges: CompanySurcharge[];
   customItems: CompanyCustomPricingItem[];
+  customerCommissions?: CustomerCommissionRule[];
 }
 
 export const DEFAULT_COMPANY_PRICING_CONFIG: CompanyPricingConfig = {
@@ -41,6 +52,8 @@ export const DEFAULT_COMPANY_PRICING_CONFIG: CompanyPricingConfig = {
   flatFee: 50,
   taxRateActive: true,
   taxRate: 5,
+  driverCommissionType: 'percent',
+  driverCommissionValue: 30,
   surcharges: [
     { id: 'fuel', name: 'Fuel Surcharge', type: 'percent', amount: 12, active: false },
     { id: 'hotshot', name: 'Rush / Hotshot Surcharge', type: 'flat', amount: 50, active: false },
@@ -49,6 +62,7 @@ export const DEFAULT_COMPANY_PRICING_CONFIG: CompanyPricingConfig = {
   customItems: [
     { id: 'wait', name: 'Standby / Wait Time', unit: 'per_hour', amount: 85, active: false },
   ],
+  customerCommissions: [],
 };
 
 /**
@@ -143,6 +157,30 @@ export function CompanyPricingPanel({
   const [newCustName, setNewCustName] = useState('');
   const [newCustUnit, setNewCustUnit] = useState<'flat' | 'per_km' | 'per_mile' | 'per_hour'>('flat');
   const [newCustAmt, setNewCustAmt] = useState('50');
+
+  // Add new customer-specific driver commission rule
+  const [newCommCustomer, setNewCommCustomer] = useState('');
+  const [newCommType, setNewCommType] = useState<'percent' | 'flat'>('percent');
+  const [newCommVal, setNewCommVal] = useState('35');
+
+  const addCustomerCommission = () => {
+    const name = newCommCustomer.trim();
+    if (!name) return;
+    setCfg((p) => ({
+      ...p,
+      customerCommissions: [
+        ...(p.customerCommissions || []),
+        {
+          id: `cc-${Date.now()}`,
+          customerName: name,
+          type: newCommType,
+          value: Math.max(0, parseFloat(newCommVal) || 0),
+          active: true,
+        },
+      ],
+    }));
+    setNewCommCustomer('');
+  };
 
   const sampleQuote = calculateCompanyDeliveryQuote(cfg, 100, 1.5);
 
@@ -555,6 +593,154 @@ export function CompanyPricingPanel({
               <Plus className="w-3.5 h-3.5" /> Add
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Driver Commission Default & Customer-Specific Commission Rules */}
+      <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-extrabold text-emerald-950 uppercase tracking-wider">
+              Driver Commission Rules (Company Default + Per-Customer Overrides)
+            </div>
+            <p className="text-[11px] text-slate-600 mt-0.5">
+              Priority: <strong>Per-Delivery Override</strong> → <strong>Customer Rule</strong> → <strong>Team Member Rate</strong> → <strong>Company Default</strong>. Drivers only see their earned commission, never client invoice totals.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 bg-white border border-emerald-200 rounded-xl px-2.5 py-1.5">
+            <span className="text-[11px] font-bold text-slate-600">Company Default:</span>
+            <select
+              value={cfg.driverCommissionType || 'percent'}
+              onChange={(e) =>
+                setCfg((p) => ({ ...p, driverCommissionType: e.target.value === 'flat' ? 'flat' : 'percent' }))
+              }
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-bold"
+            >
+              <option value="percent">% of Job</option>
+              <option value="flat">Flat $ / Delivery</option>
+            </select>
+            <input
+              type="number"
+              step="1"
+              min="0"
+              value={cfg.driverCommissionValue ?? 30}
+              onChange={(e) =>
+                setCfg((p) => ({ ...p, driverCommissionValue: Math.max(0, parseFloat(e.target.value) || 0) }))
+              }
+              className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-xs font-mono font-bold text-right"
+            />
+            <span className="text-xs font-mono font-bold text-emerald-700">
+              {(cfg.driverCommissionType || 'percent') === 'flat' ? '$' : '%'}
+            </span>
+          </div>
+        </div>
+
+        {/* Customer-Specific Commission Rules List */}
+        {(cfg.customerCommissions || []).length > 0 && (
+          <div className="space-y-1.5">
+            {(cfg.customerCommissions || []).map((rule) => (
+              <div
+                key={rule.id}
+                className="flex flex-wrap items-center gap-2 bg-white border border-emerald-200/80 rounded-xl px-3 py-2 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCfg((p) => ({
+                      ...p,
+                      customerCommissions: (p.customerCommissions || []).map((x) =>
+                        x.id === rule.id ? { ...x, active: !x.active } : x
+                      ),
+                    }))
+                  }
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase shrink-0 ${
+                    rule.active ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {rule.active ? 'On' : 'Off'}
+                </button>
+                <span className="font-bold text-slate-900 flex-1 truncate">{rule.customerName}</span>
+                <select
+                  value={rule.type}
+                  onChange={(e) =>
+                    setCfg((p) => ({
+                      ...p,
+                      customerCommissions: (p.customerCommissions || []).map((x) =>
+                        x.id === rule.id ? { ...x, type: e.target.value === 'flat' ? 'flat' : 'percent' } : x
+                      ),
+                    }))
+                  }
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold"
+                >
+                  <option value="percent">% of Job</option>
+                  <option value="flat">Flat $</option>
+                </select>
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={rule.value}
+                  onChange={(e) =>
+                    setCfg((p) => ({
+                      ...p,
+                      customerCommissions: (p.customerCommissions || []).map((x) =>
+                        x.id === rule.id ? { ...x, value: Math.max(0, parseFloat(e.target.value) || 0) } : x
+                      ),
+                    }))
+                  }
+                  className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-xs font-mono font-bold text-right"
+                />
+                <span className="text-[11px] font-mono font-bold text-emerald-700 w-4">
+                  {rule.type === 'flat' ? '$' : '%'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCfg((p) => ({
+                      ...p,
+                      customerCommissions: (p.customerCommissions || []).filter((x) => x.id !== rule.id),
+                    }))
+                  }
+                  className="p-1 rounded text-slate-400 hover:text-rose-600"
+                  title="Remove customer commission rule"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Add Customer Commission Rule Row */}
+        <div className="flex flex-wrap sm:flex-nowrap gap-1.5 pt-1">
+          <input
+            type="text"
+            value={newCommCustomer}
+            onChange={(e) => setNewCommCustomer(e.target.value)}
+            placeholder="Customer name (e.g. Keyera Energy)..."
+            className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+          />
+          <select
+            value={newCommType}
+            onChange={(e) => setNewCommType(e.target.value === 'flat' ? 'flat' : 'percent')}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold"
+          >
+            <option value="percent">% of Job</option>
+            <option value="flat">Flat $</option>
+          </select>
+          <input
+            type="number"
+            value={newCommVal}
+            onChange={(e) => setNewCommVal(e.target.value)}
+            className="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-mono"
+          />
+          <button
+            type="button"
+            onClick={addCustomerCommission}
+            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1 shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" /> Add Customer Rule
+          </button>
         </div>
       </div>
 
