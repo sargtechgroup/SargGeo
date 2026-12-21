@@ -1422,12 +1422,13 @@ export default function App() {
                         <span className="text-sky-300">Built Right Into Your Map</span>
                       </h2>
                       <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                        Switch your entire workspace into <strong>Delivery Mode</strong>. Dispatch street addresses, GPS coordinates, or Canadian LSDs with real highway routing, alert drivers on their phones with <strong>TDG Placards &amp; SDS Sheets</strong>, receive live <strong>Proof-of-Delivery photos</strong> at Main Office, bill with custom <strong>Per KM / Per Mile</strong> rate cards, and track <strong>Paid / Not Paid / Delinquent</strong> invoices.
+                        Switch your entire workspace into <strong>Delivery Mode</strong>. Dispatch street addresses, GPS coordinates, or Canadian LSDs with real highway routing &amp; <strong>Required-By deadlines</strong>, give drivers a clean <strong>Uber/Instacart-style Phone App</strong> (daily commission totals, Accept → Picked Up → Delivered, zero client pricing), attach <strong>TDG Placards &amp; SDS Sheets</strong>, receive live <strong>POD photos</strong> at Main Office, and bill with custom <strong>Per KM / Per Mile</strong> rate cards &amp; <strong>Paid / Not Paid / Delinquent</strong> invoicing.
                       </p>
                       <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold text-sky-200">
                         <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Real Road KM &amp; Hours (OSRM)</span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Dispatch-Only Pricing &amp; Driver Commissions</span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Strict Off-Duty GPS Privacy</span>
                         <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Free Access for Linked Team Members</span>
-                        <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">✓ Full-Screen Mobile PWA App</span>
                       </div>
                     </div>
 
@@ -1463,7 +1464,7 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 8-Card Delivery Feature Showcase Grid */}
+                {/* 12-Card Delivery Feature Showcase Grid */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                   {[
                     {
@@ -1477,9 +1478,9 @@ export default function App() {
                       tab: 'delivery_map' as TabId,
                     },
                     {
-                      badge: 'Live Phone Popup',
-                      title: 'Instant Driver Alerts & Accept',
-                      desc: 'Assigned drivers get a chime, vibration & pickup popup on their phone — dispatchers see "Driver Accepted" with timestamp live.',
+                      badge: 'Uber / Instacart Style',
+                      title: 'Clean Driver App & Daily Earnings',
+                      desc: 'Drivers see ONLY their assigned jobs, daily commission totals, Accept → Mark Picked Up → Mark Delivered — zero client pricing or dispatch clutter.',
                       icon: Smartphone,
                       accent: 'border-emerald-200 bg-gradient-to-br from-emerald-50/90 to-white',
                       iconBg: 'bg-emerald-600',
@@ -1487,9 +1488,39 @@ export default function App() {
                       tab: 'delivery' as TabId,
                     },
                     {
+                      badge: '4-Level Rules',
+                      title: 'Custom Driver Commissions',
+                      desc: 'Dispatch sets commissions by Company Default, per Team Member, per Customer, or per Delivery (% or Flat $) — auto-totaled daily for drivers.',
+                      icon: Calculator,
+                      accent: 'border-lime-200 bg-gradient-to-br from-lime-50/90 to-white',
+                      iconBg: 'bg-lime-600',
+                      badgeCls: 'bg-lime-100 text-lime-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
+                      badge: 'Off-Duty Privacy',
+                      title: 'Zero Off-Duty GPS Tracking',
+                      desc: 'When a driver goes Offline, all GPS pings stop immediately, live coordinates are wiped, and status strictly shows Offline until they go back on duty.',
+                      icon: Shield,
+                      accent: 'border-slate-300 bg-gradient-to-br from-slate-100/90 to-white',
+                      iconBg: 'bg-slate-800',
+                      badgeCls: 'bg-slate-200 text-slate-800',
+                      tab: 'delivery_map' as TabId,
+                    },
+                    {
+                      badge: 'Required By & Overdue',
+                      title: 'Delivery Deadlines & Phone Alerts',
+                      desc: 'Set Delivery Required By date & time — drivers get vibrating phone pickup alerts with deadlines, and late jobs flag OVERDUE automatically.',
+                      icon: CheckCircle2,
+                      accent: 'border-blue-200 bg-gradient-to-br from-blue-50/90 to-white',
+                      iconBg: 'bg-blue-600',
+                      badgeCls: 'bg-blue-100 text-blue-800',
+                      tab: 'delivery' as TabId,
+                    },
+                    {
                       badge: 'TDG / Hazmat Ready',
                       title: 'Placards Required & SDS Sheets',
-                      desc: 'Flag required TDG placard classes/UN# and attach PDF or link SDS sheets that open in 1 tap on the driver’s phone & invoice.',
+                      desc: 'Flag required TDG placard classes/UN# and attach PDF or link SDS sheets that open in 1 tap on the driver’s phone & detailed invoice.',
                       icon: Flame,
                       accent: 'border-amber-200 bg-gradient-to-br from-amber-50/90 to-white',
                       iconBg: 'bg-amber-600',
@@ -1499,7 +1530,7 @@ export default function App() {
                     {
                       badge: 'Proof of Delivery',
                       title: 'Driver Photos → Main Office',
-                      desc: 'Drivers snap delivery photos from their phone camera straight to Main Office Dispatch and choose which photos appear on the PDF invoice.',
+                      desc: 'Drivers snap delivery photos from their phone camera straight to Main Office Dispatch; toggle exactly which photos appear on the client PDF invoice.',
                       icon: Camera,
                       accent: 'border-indigo-200 bg-gradient-to-br from-indigo-50/90 to-white',
                       iconBg: 'bg-indigo-600',
@@ -1518,8 +1549,8 @@ export default function App() {
                     },
                     {
                       badge: 'Paid · Unpaid · Delinquent',
-                      title: 'Daily Slideouts & Invoicing',
-                      desc: 'Organize Active & Archived deliveries in daily slideouts, send detailed PDF invoices with POD photos, and track Paid / Delinquent balances.',
+                      title: 'Daily Slideouts & Detailed Invoices',
+                      desc: 'Organize Active & Archived deliveries in daily slideouts, email/print detailed PDF invoices with POD photos, and track Paid / Delinquent balances.',
                       icon: FileSpreadsheet,
                       accent: 'border-rose-200 bg-gradient-to-br from-rose-50/90 to-white',
                       iconBg: 'bg-rose-600',
@@ -1529,7 +1560,7 @@ export default function App() {
                     {
                       badge: '4-Step Team Wizard',
                       title: 'Delivery & Hotshot Crew',
-                      desc: 'Onboard Drivers, Hotshot Personnel & Dispatchers in seconds — team members access the Delivery Dashboard automatically without activating.',
+                      desc: 'Onboard Drivers, Hotshot Personnel & Dispatchers in seconds — team members access the Delivery App automatically without personal activation.',
                       icon: Users,
                       accent: 'border-cyan-200 bg-gradient-to-br from-cyan-50/90 to-white',
                       iconBg: 'bg-cyan-600',
@@ -1539,12 +1570,22 @@ export default function App() {
                     {
                       badge: 'Client Self-Serve',
                       title: 'Company Client Portal',
-                      desc: 'Let requesting companies submit delivery orders with live company-rate quotes, view past cost history, print statements & 1-click re-order.',
+                      desc: 'Let requesting companies submit delivery orders with live company-rate quotes, Required-By times, saved cost history & 1-click re-order.',
                       icon: Building2,
                       accent: 'border-violet-200 bg-gradient-to-br from-violet-50/90 to-white',
                       iconBg: 'bg-violet-600',
                       badgeCls: 'bg-violet-100 text-violet-800',
                       tab: 'company_portal' as TabId,
+                    },
+                    {
+                      badge: 'Full-Screen PWA',
+                      title: 'Mobile Map & Active Popover',
+                      desc: '100% full-screen Delivery Map on phones with floating Information drawer, clickable Active Deliveries list & 1-tap turn-by-turn navigation.',
+                      icon: Compass,
+                      accent: 'border-fuchsia-200 bg-gradient-to-br from-fuchsia-50/90 to-white',
+                      iconBg: 'bg-fuchsia-600',
+                      badgeCls: 'bg-fuchsia-100 text-fuchsia-800',
+                      tab: 'delivery_map' as TabId,
                     },
                   ].map((card) => {
                     const Icon = card.icon;
