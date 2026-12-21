@@ -70,6 +70,18 @@ export const SEO_PAGES: Record<string, PageSeoMeta> = {
     priority: '0.85',
     changefreq: 'weekly',
   },
+  delivery_schedule: {
+    tab: 'delivery_schedule',
+    path: '/delivery-schedule',
+    title: 'Drag & Drop Delivery Schedule Board — Estimated Pickup & Delivery Times | My GeoCenter',
+    description:
+      'Visual drag-and-drop delivery scheduler for hotshot and field dispatch teams. Assign deliveries to drivers, schedule estimated pickup and delivery times, and catch overdue deadlines live.',
+    keywords:
+      'drag and drop delivery schedule software, hotshot dispatch scheduler, pickup delivery ETA board, driver shift scheduling app',
+    ogImage: '/tracking-preview-track.jpg',
+    priority: '0.85',
+    changefreq: 'weekly',
+  },
   company_portal: {
     tab: 'company_portal',
     path: '/company-portal',

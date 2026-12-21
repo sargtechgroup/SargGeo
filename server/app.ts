@@ -4776,6 +4776,8 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_photos JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS required_by TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS scheduled_pickup_at TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS scheduled_dropoff_at TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_type TEXT;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_type TEXT;
@@ -5343,6 +5345,8 @@ export function createApiApp() {
           invoiceTotal: isDispatcher ? Number(d.invoice_total || 0) : 0,
           driverCommission,
           requiredBy: d.required_by || null,
+          scheduledPickupAt: d.scheduled_pickup_at || null,
+          scheduledDropoffAt: d.scheduled_dropoff_at || null,
           startedAt: d.started_at,
           pickedUpAt: d.picked_up_at || null,
           completedAt: d.completed_at,
@@ -5785,6 +5789,36 @@ export function createApiApp() {
           jobId,
           parsedReq && !Number.isNaN(parsedReq.getTime()) ? parsedReq.toISOString() : null,
         ]);
+      }
+      if (b.scheduledPickupAt !== undefined || b.scheduledDropoffAt !== undefined) {
+        const parsedPick =
+          b.scheduledPickupAt !== undefined
+            ? b.scheduledPickupAt
+              ? new Date(String(b.scheduledPickupAt))
+              : null
+            : cur.scheduled_pickup_at
+              ? new Date(cur.scheduled_pickup_at)
+              : null;
+        let parsedDrop =
+          b.scheduledDropoffAt !== undefined
+            ? b.scheduledDropoffAt
+              ? new Date(String(b.scheduledDropoffAt))
+              : null
+            : cur.scheduled_dropoff_at
+              ? new Date(cur.scheduled_dropoff_at)
+              : null;
+        if (parsedPick && !Number.isNaN(parsedPick.getTime()) && b.scheduledDropoffAt === undefined) {
+          const durHrs = Math.max(0.5, Number(trackedHours) || 1);
+          parsedDrop = new Date(parsedPick.getTime() + durHrs * 3600_000);
+        }
+        await pool.query(
+          `UPDATE deliveries SET scheduled_pickup_at = $2, scheduled_dropoff_at = $3 WHERE id = $1`,
+          [
+            jobId,
+            parsedPick && !Number.isNaN(parsedPick.getTime()) ? parsedPick.toISOString() : null,
+            parsedDrop && !Number.isNaN(parsedDrop.getTime()) ? parsedDrop.toISOString() : null,
+          ]
+        );
       }
 
       let driverAckAt = cur.driver_ack_at || null;

@@ -40,6 +40,7 @@ import {
   Building2,
   ClipboardPlus,
   HelpCircle,
+  Calendar,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
 import { applySeoForTab, getPathForTab, getTabFromPath } from './engine/seoManager.ts';
@@ -60,6 +61,7 @@ import { ConnectHub } from './components/ConnectHub.tsx';
 import { DeliveryModule, type DeliveryModuleExternalAction } from './components/DeliveryModule.tsx';
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
 import { DeliveryMap, type DeliveryMapFocusPoint } from './components/DeliveryMap.tsx';
+import { DeliverySchedulePage } from './components/DeliverySchedulePage.tsx';
 import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
 import { HelpFaqPage } from './components/HelpFaqPage.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
@@ -70,9 +72,9 @@ import { GeoDudeChat } from './components/GeoDudeChat.tsx';
 import type { SavedMapProject } from './components/SaveProjectModal.tsx';
 import { useCredits } from './context/CreditsContext.tsx';
 
-type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery_map' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'faq' | 'admin';
+type TabId = 'converter' | 'map' | 'lsd' | 'survey' | 'connect' | 'delivery_map' | 'delivery_schedule' | 'delivery' | 'delivery_form' | 'company_portal' | 'workbench' | 'photos' | 'formats' | 'crs' | 'api' | 'faq' | 'admin';
 
-const DELIVERY_TABS: TabId[] = ['delivery_map', 'delivery', 'delivery_form', 'company_portal'];
+const DELIVERY_TABS: TabId[] = ['delivery_map', 'delivery_schedule', 'delivery', 'delivery_form', 'company_portal'];
 
 const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeftRight }[] = [
   { id: 'converter', label: 'Converter', desc: '126 GIS, CAD & Raster formats', icon: ArrowLeftRight },
@@ -81,6 +83,7 @@ const NAV_TABS: { id: TabId; label: string; desc: string; icon: typeof ArrowLeft
   { id: 'survey', label: 'Survey', desc: 'WGS-84 Geodesy & UTM tools', icon: Calculator },
   { id: 'connect', label: 'Connect', desc: 'Sync & share across devices', icon: Users },
   { id: 'delivery_map', label: 'Delivery Map', desc: 'Assign address/GPS/LSD to drivers', icon: MapIcon },
+  { id: 'delivery_schedule', label: 'Delivery Schedule', desc: 'Drag & drop schedule & ETAs', icon: Calendar },
   { id: 'delivery', label: 'Dispatch Board', desc: 'Live jobs, km/hrs & invoicing', icon: Truck },
   { id: 'delivery_form', label: 'Create Delivery', desc: 'New delivery request form + quote', icon: ClipboardPlus },
   { id: 'company_portal', label: 'Company Portal', desc: 'Client requests, history & costs', icon: Building2 },
@@ -629,6 +632,14 @@ export default function App() {
                           onClick: () => selectTab('delivery_map'),
                         },
                         {
+                          id: 'delivery_schedule',
+                          label: 'Delivery Schedule',
+                          desc: 'Drag & drop times & drivers',
+                          icon: Calendar,
+                          active: activeTab === 'delivery_schedule',
+                          onClick: () => selectTab('delivery_schedule'),
+                        },
+                        {
                           id: 'delivery',
                           label: 'Active Deliveries',
                           desc: 'Daily slideouts & live jobs',
@@ -804,6 +815,14 @@ export default function App() {
                           icon: MapIcon,
                           active: activeTab === 'delivery_map',
                           onClick: () => selectTab('delivery_map'),
+                        },
+                        {
+                          id: 'delivery_schedule',
+                          label: 'My Schedule',
+                          desc: 'Est. pickup & delivery times',
+                          icon: Calendar,
+                          active: activeTab === 'delivery_schedule',
+                          onClick: () => selectTab('delivery_schedule'),
                         },
                         {
                           id: 'del-archive',
@@ -2232,6 +2251,16 @@ export default function App() {
             user={authUser}
             onOpenAuth={() => setAuthModalOpen(true)}
             focusPoint={deliveryMapFocus}
+          />
+        )}
+        {activeTab === 'delivery_schedule' && (
+          <DeliverySchedulePage
+            user={authUser}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onLocatePointOnMap={(lat, lng, label, lsd) => {
+              setDeliveryMapFocus({ lat, lng, label, lsd, ts: Date.now() });
+              setActiveTab('delivery_map');
+            }}
           />
         )}
         {activeTab === 'delivery' && (
