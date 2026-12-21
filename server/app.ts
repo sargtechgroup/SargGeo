@@ -6008,6 +6008,12 @@ export function createApiApp() {
       } else if (assignedChanged && assignedUserId === null) {
         driverAckAt = null;
       }
+      if (canManagePricing && b.resendForApproval === true && assignedUserId !== null) {
+        driverAckAt = null;
+        if (!['delivered', 'invoiced', 'canceled'].includes(status)) {
+          status = 'dispatched';
+        }
+      }
       if (b.acknowledge === true || ((status === 'en_route' || status === 'picked_up') && Number(assignedUserId) === user.id)) {
         driverAckAt = new Date().toISOString();
       }

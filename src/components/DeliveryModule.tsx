@@ -2350,6 +2350,23 @@ export function DeliveryModule({
 
                           {isDispatcher && (
                             <>
+                              {job.assignedUserId && !['delivered', 'invoiced', 'canceled'].includes(job.status) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateJob(
+                                      job.id,
+                                      { resendForApproval: true },
+                                      `Resent ${job.invoiceNumber} to ${job.assignedName || 'driver'} for approval!`
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold flex items-center gap-1"
+                                  title="Re-prompt the assigned driver on their phone/app to approve & accept this delivery"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  Resend for Approval
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setSendInvoiceJob(job)}

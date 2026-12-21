@@ -1814,22 +1814,55 @@ export function DeliverySchedulePage({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditingJob(null)}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={savingEdit}
-                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                {savingEdit ? 'Saving...' : 'Save Schedule'}
-              </button>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              {editDriverId && !['delivered', 'invoiced', 'canceled'].includes(editingJob.status) ? (
+                <button
+                  type="button"
+                  disabled={savingEdit}
+                  onClick={async () => {
+                    setSavingEdit(true);
+                    try {
+                      const resp = await fetch(`/api/v1/modules/delivery/jobs/${editingJob.id}`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          assignedUserId: Number(editDriverId),
+                          resendForApproval: true,
+                        }),
+                      });
+                      if (resp.ok) {
+                        flash(`Resent ${editingJob.invoiceNumber} to driver for approval!`);
+                        setEditingJob(null);
+                        fetchSchedule(true);
+                      }
+                    } finally {
+                      setSavingEdit(false);
+                    }
+                  }}
+                  className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold"
+                >
+                  Resend for Approval
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingJob(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {savingEdit ? 'Saving...' : 'Save Schedule'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
