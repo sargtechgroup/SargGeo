@@ -331,9 +331,9 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
     if (!g) return;
     g.clearLayers();
 
-    // 1. Render Online & Tracked Drivers
+    // 1. Render Online Drivers ONLY (strict off-duty privacy: offline users are never plotted on the map)
     for (const m of teamMembers) {
-      if (m.lat === null || m.lng === null) continue;
+      if (!m.isOnline || m.lat === null || m.lng === null) continue;
       const color = m.isOnline ? '#10b981' : '#64748b';
       if (m.isOnline) {
         L.circleMarker([m.lat, m.lng], {

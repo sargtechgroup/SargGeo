@@ -3688,6 +3688,7 @@ export function createApiApp() {
     const pins = Array.isArray(b.pins) ? b.pins.slice(-50) : [];
 
     try {
+      // Strict off-duty privacy: when a user goes Offline (isLive = false), wipe live coordinates & trail immediately
       await pool.query(
         `INSERT INTO live_field_tracks
            (user_id, is_live, share_with_approved, lat, lng, speed_kmh, speed_limit_kmh, heading_deg, compass, lsd, road_name, trail_points, pins, updated_at)
@@ -3695,34 +3696,34 @@ export function createApiApp() {
          ON CONFLICT (user_id) DO UPDATE SET
            is_live = EXCLUDED.is_live,
            share_with_approved = EXCLUDED.share_with_approved,
-           lat = COALESCE(EXCLUDED.lat, live_field_tracks.lat),
-           lng = COALESCE(EXCLUDED.lng, live_field_tracks.lng),
-           speed_kmh = EXCLUDED.speed_kmh,
-           speed_limit_kmh = EXCLUDED.speed_limit_kmh,
-           heading_deg = EXCLUDED.heading_deg,
-           compass = EXCLUDED.compass,
-           lsd = EXCLUDED.lsd,
-           road_name = EXCLUDED.road_name,
-           trail_points = EXCLUDED.trail_points,
-           pins = EXCLUDED.pins,
+           lat = CASE WHEN EXCLUDED.is_live THEN COALESCE(EXCLUDED.lat, live_field_tracks.lat) ELSE NULL END,
+           lng = CASE WHEN EXCLUDED.is_live THEN COALESCE(EXCLUDED.lng, live_field_tracks.lng) ELSE NULL END,
+           speed_kmh = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.speed_kmh ELSE 0 END,
+           speed_limit_kmh = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.speed_limit_kmh ELSE NULL END,
+           heading_deg = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.heading_deg ELSE NULL END,
+           compass = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.compass ELSE '' END,
+           lsd = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.lsd ELSE '' END,
+           road_name = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.road_name ELSE '' END,
+           trail_points = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.trail_points ELSE '[]'::jsonb END,
+           pins = CASE WHEN EXCLUDED.is_live THEN EXCLUDED.pins ELSE '[]'::jsonb END,
            updated_at = NOW()`,
         [
           user.id,
           isLive,
           shareWithApproved,
-          lat,
-          lng,
-          speedKmh,
-          speedLimitKmh,
-          headingDeg,
-          compass,
-          lsd,
-          roadName,
-          JSON.stringify(trailPoints),
-          JSON.stringify(pins),
+          isLive ? lat : null,
+          isLive ? lng : null,
+          isLive ? speedKmh : 0,
+          isLive ? speedLimitKmh : null,
+          isLive ? headingDeg : null,
+          isLive ? compass : '',
+          isLive ? lsd : '',
+          isLive ? roadName : '',
+          JSON.stringify(isLive ? trailPoints : []),
+          JSON.stringify(isLive ? pins : []),
         ]
       );
-      res.json({ ok: true, updatedAt: new Date().toISOString() });
+      res.json({ ok: true, isLive, updatedAt: new Date().toISOString() });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync live trail.' });
     }
@@ -3839,12 +3840,7 @@ export function createApiApp() {
         }));
       }
 
-      const nowMs = Date.now();
       const trackers = r.rows.map((row) => {
-        const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-        const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
-        const recentMs = Math.max(updatedMs, lastSeenMs);
-        const recentlyActive = recentMs > 0 && nowMs - recentMs < 10 * 60 * 1000;
         const isSelf = Number(row.user_id) === user.id;
         const org = String(row.organization || '').trim();
         const sameOrg = Boolean(myOrg && org && org.toLowerCase() === myOrg.toLowerCase());
@@ -3855,7 +3851,9 @@ export function createApiApp() {
             : sameOrg
               ? 'company'
               : 'team';
-        const allowLocation = isSelf || Boolean(row.share_with_approved);
+        // Strict off-duty privacy: a user is ONLY online & visible on the map when is_live = TRUE!
+        const isOnlineNow = Boolean(row.is_live);
+        const allowLocation = isOnlineNow && (isSelf || Boolean(row.share_with_approved));
 
         return {
           userId: Number(row.user_id),
@@ -3866,8 +3864,8 @@ export function createApiApp() {
           roleTitle: String(row.role_title || ''),
           relation,
           isSelf,
-          isLive: Boolean(row.is_live),
-          isOnline: Boolean(row.is_live) || recentlyActive,
+          isLive: isOnlineNow,
+          isOnline: isOnlineNow,
           shareWithApproved: Boolean(row.share_with_approved),
           lat: allowLocation && row.lat !== null ? Number(row.lat) : null,
           lng: allowLocation && row.lng !== null ? Number(row.lng) : null,
@@ -5180,13 +5178,9 @@ export function createApiApp() {
         [user.id, sub ? Number(sub.id) : null, myOrg]
       );
 
-      const nowMs = Date.now();
       const teamMembers = teamRes.rows.map((r) => {
-        const recentMs = Math.max(
-          r.updated_at ? new Date(r.updated_at).getTime() : 0,
-          r.last_seen_at ? new Date(r.last_seen_at).getTime() : 0
-        );
-        const isOnline = Boolean(r.is_live) || (recentMs > 0 && nowMs - recentMs < 10 * 60 * 1000);
+        // Strict off-duty privacy: drivers are ONLY Online & visible on the map when is_live = TRUE
+        const isOnline = Boolean(r.is_live);
         return {
           userId: Number(r.user_id),
           uuid: String(r.uuid || ''),
@@ -5195,13 +5189,13 @@ export function createApiApp() {
           organization: String(r.organization || ''),
           role: String(r.module_role || 'driver'),
           isSelf: Number(r.user_id) === user.id,
-          isLive: Boolean(r.is_live),
+          isLive: isOnline,
           isOnline,
-          lat: r.lat !== null ? Number(r.lat) : null,
-          lng: r.lng !== null ? Number(r.lng) : null,
-          speedKmh: Number(r.speed_kmh || 0),
-          lsd: String(r.lsd || ''),
-          compass: String(r.compass || ''),
+          lat: isOnline && r.lat !== null ? Number(r.lat) : null,
+          lng: isOnline && r.lng !== null ? Number(r.lng) : null,
+          speedKmh: isOnline ? Number(r.speed_kmh || 0) : 0,
+          lsd: isOnline ? String(r.lsd || '') : '',
+          compass: isOnline ? String(r.compass || '') : '',
           commissionType: r.member_commission_type ? String(r.member_commission_type) : null,
           commissionValue: r.member_commission_value !== null && r.member_commission_value !== undefined ? Number(r.member_commission_value) : null,
         };
@@ -5305,10 +5299,10 @@ export function createApiApp() {
           assignedName: String(d.assigned_name || ''),
           assignedEmail: String(d.assigned_email || ''),
           assignedIsLive: Boolean(d.assigned_is_live),
-          assignedLat: d.assigned_lat !== null ? Number(d.assigned_lat) : null,
-          assignedLng: d.assigned_lng !== null ? Number(d.assigned_lng) : null,
-          assignedSpeedKmh: Number(d.assigned_speed_kmh || 0),
-          assignedLsd: String(d.assigned_lsd || ''),
+          assignedLat: d.assigned_is_live && d.assigned_lat !== null ? Number(d.assigned_lat) : null,
+          assignedLng: d.assigned_is_live && d.assigned_lng !== null ? Number(d.assigned_lng) : null,
+          assignedSpeedKmh: d.assigned_is_live ? Number(d.assigned_speed_kmh || 0) : 0,
+          assignedLsd: d.assigned_is_live ? String(d.assigned_lsd || '') : '',
           customerName: String(d.customer_name || ''),
           customerContact: String(d.customer_contact || ''),
           pickupAddress: String(d.pickup_address || ''),

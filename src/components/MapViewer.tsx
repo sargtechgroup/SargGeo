@@ -2738,7 +2738,8 @@ export function MapViewer({
     // If user is signed in & sharing live location, quietly share current GPS fix even before hitting REC
     // (only when geolocation permission is already granted so we never annoy with unexpected prompts)
     const sharePassiveLocation = () => {
-      if (!navigator.onLine || !shareLiveWithApproved || gpsRecording || !('geolocation' in navigator)) return;
+      // Strict off-duty privacy: NEVER ping GPS to the server unless the user explicitly toggled Go Online!
+      if (!goOnline || !navigator.onLine || !shareLiveWithApproved || gpsRecording || !('geolocation' in navigator)) return;
       const sendFix = () => {
         navigator.geolocation.getCurrentPosition(
           (pos) => {
@@ -2863,19 +2864,22 @@ export function MapViewer({
       }
       notify('You are now ONLINE — live GPS is broadcasting & stays active while minimized!');
     } else {
-      // Go offline: tell server isLive = false & clear notification
+      // Go offline: immediately clear stored coordinates on server (isLive = false) & stop all tracking
+      lastGoOnlinePosRef.current = null;
       fetch('/api/v1/live/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           isLive: false,
           shareWithApproved: shareLiveWithApproved,
-          lat: lastGoOnlinePosRef.current?.lat ?? null,
-          lng: lastGoOnlinePosRef.current?.lng ?? null,
+          lat: null,
+          lng: null,
           speedKmh: 0,
-          headingDeg: lastGoOnlinePosRef.current?.headingDeg ?? null,
-          compass: lastGoOnlinePosRef.current?.compass ?? '',
-          lsd: lastGoOnlinePosRef.current?.lsd ?? '',
+          headingDeg: null,
+          compass: '',
+          lsd: '',
+          trailPoints: [],
+          pins: [],
         }),
       }).catch(() => { });
       try {
@@ -3057,6 +3061,8 @@ export function MapViewer({
     lg.clearLayers();
 
     for (const tr of liveTrackers) {
+      // Strict off-duty privacy: never plot offline users on the map!
+      if (!tr.isLive) continue;
       // Skip own remote echo if this exact device is actively drawing its own local gpsPoints
       if (tr.isSelf && gpsRecording) continue;
       if (tr.lat === null || tr.lng === null) continue;
