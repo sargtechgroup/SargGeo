@@ -1,7 +1,7 @@
 {
   "name": "my-geocenter",
-  "version": "1.0.0",
-  "description": "My GeoCenter Desktop — GIS/CAD/GPS Converter, Canadian ATS LSD Map & Delivery Dispatch Console by SargTechGroup",
+  "version": "1.0.1",
+  "description": "My GeoCenter Delivery Desktop — Live Delivery Map, Dispatch Board & Gantt Schedule by SargTechGroup",
   "author": "SargTechGroup",
   "private": true,
   "type": "module",
@@ -22,8 +22,8 @@
     "desktop:portable": "npm run build && electron-builder --win portable"
   },
   "build": {
-    "appId": "com.sargtechgroup.mygeocenter",
-    "productName": "My GeoCenter",
+    "appId": "com.sargtechgroup.mygeocenter.delivery",
+    "productName": "My GeoCenter Delivery",
     "copyright": "Copyright © 2026 SargTechGroup",
     "directories": {
       "output": "release"
@@ -49,15 +49,15 @@
       ]
     },
     "portable": {
-      "artifactName": "MyGeoCenter-Portable-${version}.${ext}"
+      "artifactName": "MyGeoCenter-Delivery-Portable-${version}.${ext}"
     },
     "nsis": {
-      "artifactName": "MyGeoCenter-Setup-${version}.${ext}",
+      "artifactName": "MyGeoCenter-Delivery-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "My GeoCenter"
+      "shortcutName": "My GeoCenter Delivery"
     }
   },
   "dependencies": {
