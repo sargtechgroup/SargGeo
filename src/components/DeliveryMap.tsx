@@ -122,6 +122,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   const [customerName, setCustomerName] = useState('');
   const [itemDescription, setItemDescription] = useState('');
   const [requiredBy, setRequiredBy] = useState('');
+  const [showMoreMapOptions, setShowMoreMapOptions] = useState(false);
   const [placardsRequired, setPlacardsRequired] = useState(false);
   const [placardClasses, setPlacardClasses] = useState('');
   const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
@@ -922,45 +923,63 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-600 block mb-1">
+              3. Customer / Site Name
+            </label>
             <input
               type="text"
               value={customerName}
               onChange={(e) => setCustomerName(e.target.value)}
-              placeholder="Customer / Site Name"
-              className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
-            />
-            <input
-              type="text"
-              value={itemDescription}
-              onChange={(e) => setItemDescription(e.target.value)}
-              placeholder="Load / Job Note"
-              className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
+              placeholder="e.g. Keyera Energy / Lease Site"
+              className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
             />
           </div>
 
-          <div className="space-y-1">
-            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              Delivery Required By (Optional)
-            </label>
-            <input
-              type="datetime-local"
-              value={requiredBy}
-              onChange={(e) => setRequiredBy(e.target.value)}
-              className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-1.5 text-xs font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500"
-            />
-          </div>
+          <button
+            type="button"
+            onClick={() => setShowMoreMapOptions((v) => !v)}
+            className="w-full py-1.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-[11px] font-extrabold flex items-center justify-between transition"
+          >
+            <span>{showMoreMapOptions ? 'Hide More Options' : '+ More Options (Load, Required By, TDG/SDS)'}</span>
+            {(placardsRequired || requiredBy || itemDescription) && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white text-[9px] font-black">Set</span>
+            )}
+          </button>
 
-          {/* TDG Placards Required & SDS Sheets (Compact) */}
-          <HazmatSdsSection
-            placardsRequired={placardsRequired}
-            onPlacardsRequiredChange={setPlacardsRequired}
-            placardClasses={placardClasses}
-            onPlacardClassesChange={setPlacardClasses}
-            sdsSheets={sdsSheets}
-            onSdsSheetsChange={setSdsSheets}
-            compact
-          />
+          {showMoreMapOptions && (
+            <div className="space-y-2.5 pt-1 border-t border-slate-100">
+              <input
+                type="text"
+                value={itemDescription}
+                onChange={(e) => setItemDescription(e.target.value)}
+                placeholder="Load / Job Note (optional)"
+                className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
+              />
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  Delivery Required By (Optional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={requiredBy}
+                  onChange={(e) => setRequiredBy(e.target.value)}
+                  className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-1.5 text-xs font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500"
+                />
+              </div>
+
+              {/* TDG Placards Required & SDS Sheets (Compact) */}
+              <HazmatSdsSection
+                placardsRequired={placardsRequired}
+                onPlacardsRequiredChange={setPlacardsRequired}
+                placardClasses={placardClasses}
+                onPlacardClassesChange={setPlacardClasses}
+                sdsSheets={sdsSheets}
+                onSdsSheetsChange={setSdsSheets}
+                compact
+              />
+            </div>
+          )}
 
           {/* Assign Driver / Team Member */}
           <div className="space-y-1">
