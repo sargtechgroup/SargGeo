@@ -42,6 +42,7 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import { parseUploadedFiles, type ParsedDataset } from './engine/geoConverter.ts';
+import { applySeoForTab, getPathForTab, getTabFromPath } from './engine/seoManager.ts';
 import { SAMPLE_DATASETS } from './data/sampleDatasets.ts';
 import { ConverterWorkspace } from './components/ConverterWorkspace.tsx';
 import { MapViewer, type ElevationFocusPoint } from './components/MapViewer.tsx';
@@ -124,7 +125,13 @@ const TRANSIENT_LIVE_LAYER_IDS = new Set([
 
 export default function App() {
   const { account, openPricing, refreshCredits } = useCredits();
-  const [activeTab, setActiveTab] = useState<TabId>('converter');
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    if (typeof window !== 'undefined') {
+      const fromPath = getTabFromPath(window.location.pathname);
+      if (fromPath) return fromPath as TabId;
+    }
+    return 'converter';
+  });
   const [datasets, setDatasets] = useState<ParsedDataset[]>(() => {
     try {
       const raw = localStorage.getItem(ACTIVE_DATASETS_KEY);
@@ -279,6 +286,28 @@ export default function App() {
     }
   }, [datasets]);
 
+  // Dynamic per-page SEO meta tags + clean indexable URL sync (when browsing public pages)
+  useEffect(() => {
+    applySeoForTab(activeTab);
+    if (!authUser?.uuid && typeof window !== 'undefined') {
+      const targetPath = getPathForTab(activeTab);
+      if (window.location.pathname !== targetPath) {
+        const query = window.location.search || '';
+        window.history.pushState(null, '', `${targetPath}${query}`);
+      }
+    }
+  }, [activeTab, authUser?.uuid]);
+
+  // Support browser Back/Forward across clean SEO routes
+  useEffect(() => {
+    const onPop = () => {
+      const matched = getTabFromPath(window.location.pathname);
+      if (matched) setActiveTab(matched as TabId);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
   // Sync user's UUID into the browser URL (/u/<uuid>) whenever signed in
   useEffect(() => {
     const query = window.location.search || '';
@@ -288,8 +317,9 @@ export default function App() {
         window.history.replaceState(null, '', `${targetPath}${query}`);
       }
     } else if (window.location.pathname.startsWith('/u/')) {
-      window.history.replaceState(null, '', `/${query}`);
+      window.history.replaceState(null, '', `${getPathForTab(activeTab)}${query}`);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authUser?.uuid]);
 
   useEffect(() => {
@@ -2263,6 +2293,43 @@ export default function App() {
       {/* Footer (hidden on full-page Map Viewer) */}
       {activeTab !== 'map' && activeTab !== 'delivery_map' && (
         <footer className="border-t border-slate-200 bg-white mt-12 pb-20 md:pb-0">
+          {/* High-Intent Internal Linking SEO Directory Strip */}
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-4 border-b border-slate-100">
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-2.5">
+              Popular GIS Conversions, Canadian LSD Tools &amp; Oilfield Hotshot Dispatch Solutions
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11px] text-slate-600">
+              {(
+                [
+                  { href: '/', label: 'ESRI Shapefile to KMZ Converter', tab: 'converter' },
+                  { href: '/formats', label: 'KML / GPX / DXF / GeoTIFF Formats', tab: 'formats' },
+                  { href: '/lsd-converter', label: 'Alberta ATS v4.1 LSD to GPS Converter', tab: 'lsd' },
+                  { href: '/map', label: 'Live Snow Depth, Wind & Alberta 511 Cams Map', tab: 'map' },
+                  { href: '/delivery-dispatch', label: 'Oilfield & Hotshot Delivery Dispatch ($49/mo)', tab: 'delivery' },
+                  { href: '/delivery-map', label: 'Live GPS Road-Routed Dispatch Map', tab: 'delivery_map' },
+                  { href: '/company-portal', label: 'Company Delivery Client Portal & Quotes', tab: 'company_portal' },
+                  { href: '/survey-tools', label: 'WGS-84 UTM & Pipeline Chainage Calculators', tab: 'survey' },
+                  { href: '/photos-to-map', label: 'EXIF GPS Field Photos to Map', tab: 'photos' },
+                  { href: '/crs', label: '7,000+ EPSG Coordinate Systems', tab: 'crs' },
+                  { href: '/help-faq', label: 'Instructions & FAQ', tab: 'faq' },
+                ] as const
+              ).map((item) => (
+                <a
+                  key={item.href + item.label}
+                  href={item.href}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    selectTab(item.tab);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="hover:text-sky-600 hover:underline transition"
+                >
+                  {item.label}
+                </a>
+              ))}
+            </div>
+          </div>
+
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
             <div className="flex items-center gap-2">
               <img src="/logo.jpg" alt="My GeoCenter" className="w-5 h-5 rounded-md object-cover" />
