@@ -64,6 +64,8 @@ interface DeliveryJob {
   placardClasses?: string;
   sdsSheets?: SdsSheetItem[];
   driverAckAt?: string | null;
+  pickedUpAt?: string | null;
+  driverCommission?: number;
   status: string;
   trackedKm: number;
   invoiceTotal: number;
@@ -99,6 +101,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
 
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryJob[]>([]);
+  const [isDispatcher, setIsDispatcher] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [clickMode, setClickMode] = useState<'none' | 'pickup' | 'dropoff'>('none');
   const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
@@ -137,6 +140,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
       const r = await fetch('/api/v1/modules/delivery/overview');
       if (r.ok) {
         const data = await r.json();
+        setIsDispatcher(Boolean(data.isDispatcher));
         setTeamMembers(Array.isArray(data.teamMembers) ? data.teamMembers : []);
         const nextDeliveries: DeliveryJob[] = Array.isArray(data.deliveries) ? data.deliveries : [];
         // Notify dispatcher live if a driver just approved/accepted a pickup
@@ -574,19 +578,23 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   };
 
   const pendingJobs = deliveries.filter((d) => d.status === 'pending' || !d.assignedUserId);
-  const activeAssignedJobs = deliveries.filter((d) => ['dispatched', 'en_route'].includes(d.status) && d.assignedUserId);
-  const allActiveJobs = deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status));
+  const activeAssignedJobs = deliveries.filter((d) => ['dispatched', 'en_route', 'picked_up'].includes(d.status) && d.assignedUserId);
+  const allActiveJobs = deliveries.filter((d) => ['pending', 'dispatched', 'en_route', 'picked_up'].includes(d.status));
 
-  const handleMarkDeliveredFromMap = async (job: DeliveryJob) => {
+  const handleUpdateStatusFromMap = async (job: DeliveryJob, status: string, msg: string, acknowledge = false) => {
     const resp = await fetch(`/api/v1/modules/delivery/jobs/${job.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: 'delivered' }),
+      body: JSON.stringify({ status, ...(acknowledge ? { acknowledge: true } : {}) }),
     });
     if (resp.ok) {
-      flash(`✓ Marked ${job.invoiceNumber} Delivered!`);
+      flash(msg);
       fetchDispatchData();
     }
+  };
+
+  const handleMarkDeliveredFromMap = async (job: DeliveryJob) => {
+    await handleUpdateStatusFromMap(job, 'delivered', `✓ Marked ${job.invoiceNumber} Delivered!`);
   };
 
   const handleDriverAddPhotoFromMap = async (job: DeliveryJob, files: FileList | null) => {
@@ -643,9 +651,11 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
           <div>
             <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-600 flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" />
-              Delivery Dispatch &amp; Info
+              {isDispatcher ? 'Delivery Dispatch & Info' : 'My Assigned Deliveries'}
             </div>
-            <h2 className="text-sm font-extrabold text-slate-900">Assign Address, GPS or LSD to Drivers</h2>
+            <h2 className="text-sm font-extrabold text-slate-900">
+              {isDispatcher ? 'Assign Address, GPS or LSD to Drivers' : 'Commission, Picked Up & Delivered'}
+            </h2>
           </div>
           <div className="flex items-center gap-1.5">
             <button
@@ -678,7 +688,13 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
               <div key={job.id} className="p-2.5 rounded-xl bg-white border border-slate-200 shadow-2xs space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-extrabold text-slate-900 truncate">{job.customerName}</span>
-                  <span className="font-mono text-[10px] font-bold text-sky-700 shrink-0">{job.invoiceNumber}</span>
+                  {!isDispatcher && typeof job.driverCommission === 'number' ? (
+                    <span className="font-mono text-xs font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full shrink-0">
+                      +${job.driverCommission.toFixed(2)}
+                    </span>
+                  ) : (
+                    <span className="font-mono text-[10px] font-bold text-sky-700 shrink-0">{job.invoiceNumber}</span>
+                  )}
                 </div>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-[11px] text-slate-600">
@@ -704,7 +720,36 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                   placardClasses={job.placardClasses}
                   sdsSheets={job.sdsSheets}
                 />
-                <div className="flex items-center gap-1.5 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {!isDispatcher && !job.driverAckAt && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateStatusFromMap(job, 'en_route', `Accepted ${job.invoiceNumber}!`, true)
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                    >
+                      Accept
+                    </button>
+                  )}
+                  {job.status !== 'picked_up' && job.driverAckAt && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateStatusFromMap(job, 'picked_up', `Marked ${job.invoiceNumber} Picked Up!`, true)
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-extrabold"
+                    >
+                      Mark Picked Up
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleMarkDeliveredFromMap(job)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-extrabold"
+                  >
+                    Delivered
+                  </button>
                   {job.pickupLat !== null && job.pickupLng !== null && (
                     <button
                       type="button"
@@ -735,6 +780,9 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
           </div>
         )}
 
+        {/* Dispatch-Only Controls: Assign New Location, Incoming Company Requests & Fleet Roster (Hidden for Drivers/Team Members!) */}
+        {isDispatcher && (
+        <>
         {/* Assign New Location to Driver Form */}
         <form onSubmit={handleAssignNewLocation} className="p-4 space-y-3 border-b border-slate-200">
           {/* Pickup Address / GPS / LSD */}
@@ -1033,6 +1081,8 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
             </div>
           ))}
         </div>
+        </>
+        )}
       </div>
 
       {/* Right Full-Screen Live Delivery Map (100% full screen on mobile/PWA!) */}
@@ -1267,6 +1317,28 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                               className="hidden"
                             />
                           </label>
+                          {!isDispatcher && !job.driverAckAt && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateStatusFromMap(job, 'en_route', `Accepted ${job.invoiceNumber}!`, true)
+                              }
+                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                            >
+                              Accept
+                            </button>
+                          )}
+                          {job.status !== 'picked_up' && job.status !== 'delivered' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateStatusFromMap(job, 'picked_up', `Marked ${job.invoiceNumber} Picked Up!`, true)
+                              }
+                              className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-extrabold"
+                            >
+                              Picked Up
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleMarkDeliveredFromMap(job)}

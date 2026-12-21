@@ -106,7 +106,7 @@ interface DeliveryJob {
   invoiceDueDate?: string | null;
   archived?: boolean;
   deliveryPhotos?: DeliveryPhotoItem[];
-  status: 'pending' | 'dispatched' | 'en_route' | 'delivered' | 'invoiced' | 'canceled';
+  status: 'pending' | 'dispatched' | 'en_route' | 'picked_up' | 'delivered' | 'invoiced' | 'canceled';
   ratePerKm: number;
   ratePerHour: number;
   flatFee: number;
@@ -121,6 +121,7 @@ interface DeliveryJob {
   commissionOverrideType?: 'percent' | 'flat' | null;
   commissionOverrideValue?: number | null;
   startedAt: string | null;
+  pickedUpAt?: string | null;
   completedAt: string | null;
   createdAt: string;
 }
@@ -659,7 +660,7 @@ export function DeliveryModule({
   const estimatedMonthlyTotal = baseMonthly + extraSeats * extraPerUser;
 
   const onlineCount = teamMembers.filter((m) => m.isOnline).length;
-  const activeJobsCount = deliveries.filter((d) => ['pending', 'dispatched', 'en_route'].includes(d.status)).length;
+  const activeJobsCount = deliveries.filter((d) => ['pending', 'dispatched', 'en_route', 'picked_up'].includes(d.status)).length;
   const totalKm = deliveries.reduce((s, d) => s + d.trackedKm, 0);
   const totalHours = deliveries.reduce((s, d) => s + d.trackedHours, 0);
   const totalRevenue = deliveries.reduce((s, d) => s + d.invoiceTotal, 0);
@@ -672,7 +673,7 @@ export function DeliveryModule({
   const archivedDeliveries = deliveries.filter((d) => Boolean(d.archived) || d.status === 'canceled');
 
   const filteredDeliveries = activeBoardDeliveries.filter((d) => {
-    if (statusFilter === 'active') return ['pending', 'dispatched', 'en_route'].includes(d.status);
+    if (statusFilter === 'active') return ['pending', 'dispatched', 'en_route', 'picked_up'].includes(d.status);
     if (statusFilter === 'delivered') return d.status === 'delivered';
     if (statusFilter === 'invoiced') return d.status === 'invoiced';
     return true;
@@ -709,7 +710,8 @@ export function DeliveryModule({
         </div>
       )}
 
-      {/* Module Header Banner */}
+      {/* Module Header Banner — Dispatch sees Full Module Header; Drivers see Clean Driver App Header */}
+      {isDispatcher ? (
       <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-[#07334d] to-emerald-950 text-white p-6 shadow-md border border-white/10">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
@@ -781,9 +783,30 @@ export function DeliveryModule({
           </div>
         </div>
       </div>
+      ) : (
+      <div className="rounded-2xl bg-gradient-to-r from-slate-900 to-sky-900 text-white px-5 py-4 shadow-sm flex items-center justify-between gap-3">
+        <div>
+          <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+            <Truck className="w-3.5 h-3.5" />
+            {subscription?.companyName || 'Driver App'} • My Deliveries
+          </div>
+          <h1 className="text-lg sm:text-xl font-black tracking-tight mt-0.5">
+            Daily Commission &amp; Assigned Deliveries
+          </h1>
+        </div>
+        <button
+          type="button"
+          onClick={() => fetchOverview(false)}
+          className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white shrink-0"
+          title="Refresh my deliveries"
+        >
+          <RefreshCw className="w-4 h-4" />
+        </button>
+      </div>
+      )}
 
-      {/* Active Plan Status Strip — always clearly shows what plan is currently active */}
-      {user && !loading && (
+      {/* Active Plan Status Strip — shown for Dispatchers/Owners only (hidden for Driver team members!) */}
+      {user && !loading && isDispatcher && (
         <div
           className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs ${
             subscription
@@ -1720,6 +1743,12 @@ export function DeliveryModule({
                                   Driver Accepted · {new Date(job.driverAckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                 </span>
                               )}
+                              {job.pickedUpAt && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Picked Up · {new Date(job.pickedUpAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                              )}
                               {!job.driverAckAt && job.assignedUserId && job.status === 'dispatched' && (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
                                   <Clock className="w-3 h-3" />
@@ -1996,25 +2025,44 @@ export function DeliveryModule({
 
                           {job.status !== 'delivered' && job.status !== 'invoiced' && (
                             <>
-                              {!isTrackingThis ? (
+                              {isDispatcher && (
+                                !isTrackingThis ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setTrackingJobId(job.id);
+                                      handleUpdateJob(job.id, { status: 'en_route' }, `Started live GPS KM & hours tracking for ${job.invoiceNumber}!`);
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1"
+                                  >
+                                    <Play className="w-3.5 h-3.5" />
+                                    Start Live Tracking
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setTrackingJobId(null)}
+                                    className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold"
+                                  >
+                                    Pause GPS
+                                  </button>
+                                )
+                              )}
+
+                              {job.status !== 'picked_up' && (isDispatcher || job.driverAckAt) && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setTrackingJobId(job.id);
-                                    handleUpdateJob(job.id, { status: 'en_route' }, `Started live GPS KM & hours tracking for ${job.invoiceNumber}!`);
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1"
+                                  onClick={() =>
+                                    handleUpdateJob(
+                                      job.id,
+                                      { status: 'picked_up', acknowledge: true },
+                                      `Marked ${job.invoiceNumber} Picked Up!`
+                                    )
+                                  }
+                                  className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-2xs"
                                 >
-                                  <Play className="w-3.5 h-3.5" />
-                                  Start Live Tracking
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setTrackingJobId(null)}
-                                  className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold"
-                                >
-                                  Pause GPS
+                                  <Truck className="w-3.5 h-3.5" />
+                                  Mark Picked Up
                                 </button>
                               )}
 
@@ -2028,10 +2076,10 @@ export function DeliveryModule({
                                       status: 'delivered',
                                       ...(isTrackingThis ? { trackedKm: accumKmRef.current } : {}),
                                     },
-                                    `Marked ${job.invoiceNumber} Delivered & locked invoice total!`
+                                    `Marked ${job.invoiceNumber} Delivered!`
                                   );
                                 }}
-                                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1"
+                                className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold flex items-center gap-1"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                                 Mark Delivered

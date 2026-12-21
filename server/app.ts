@@ -4776,6 +4776,7 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS invoice_due_date TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_photos JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_type TEXT;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_type TEXT;
@@ -5333,6 +5334,7 @@ export function createApiApp() {
           invoiceTotal: isDispatcher ? Number(d.invoice_total || 0) : 0,
           driverCommission,
           startedAt: d.started_at,
+          pickedUpAt: d.picked_up_at || null,
           completedAt: d.completed_at,
           createdAt: d.created_at,
           updatedAt: d.updated_at,
@@ -5726,11 +5728,15 @@ export function createApiApp() {
       const trackedKm = b.trackedKm !== undefined ? Math.max(0, Number(b.trackedKm)) : Number(cur.tracked_km);
 
       let startedAt = cur.started_at;
+      let pickedUpAt = cur.picked_up_at || null;
       let completedAt = cur.completed_at;
       let trackedHours = b.trackedHours !== undefined ? Math.max(0, Number(b.trackedHours)) : Number(cur.tracked_hours);
 
-      if (status === 'en_route' && !startedAt) {
+      if ((status === 'en_route' || status === 'picked_up') && !startedAt) {
         startedAt = new Date().toISOString();
+      }
+      if (status === 'picked_up' && !pickedUpAt) {
+        pickedUpAt = new Date().toISOString();
       }
       if ((status === 'delivered' || status === 'invoiced') && !completedAt) {
         completedAt = new Date().toISOString();
@@ -5763,7 +5769,7 @@ export function createApiApp() {
       if (reassignedToDifferentUser) {
         driverAckAt = Number(assignedUserId) === user.id ? new Date().toISOString() : null;
       }
-      if (b.acknowledge === true || (status === 'en_route' && Number(assignedUserId) === user.id)) {
+      if (b.acknowledge === true || ((status === 'en_route' || status === 'picked_up') && Number(assignedUserId) === user.id)) {
         driverAckAt = new Date().toISOString();
       }
 
@@ -5790,6 +5796,7 @@ export function createApiApp() {
              invoice_sent_at = $20,
              invoice_sent_to = $21,
              invoice_due_date = $22,
+             picked_up_at = $23,
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -5815,10 +5822,11 @@ export function createApiApp() {
           invoiceSentAt,
           invoiceSentTo,
           invoiceDueDate,
+          pickedUpAt,
         ]
       );
 
-      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt, paymentStatus, archived });
+      res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt, pickedUpAt, paymentStatus, archived });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update delivery.' });
     }

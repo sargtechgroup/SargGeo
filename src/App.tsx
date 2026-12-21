@@ -2428,8 +2428,9 @@ export default function App() {
               fetch('/api/v1/modules/delivery/overview')
                 .then((r) => (r.ok ? r.json() : null))
                 .then((data) => {
-                  const hasDelivery = Boolean(data?.subscription);
+                  const hasDelivery = Boolean(data?.subscription || data?.hasAccess);
                   setDeliveryActive(hasDelivery);
+                  setIsDeliveryDispatcher(Boolean(data?.isDispatcher));
                   if (hasDelivery) setConsoleChooserOpen(true);
                 })
                 .catch(() => {});
@@ -2496,7 +2497,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setConsoleChooserOpen(false);
-                  selectTab('delivery_map');
+                  selectTab(isDeliveryDispatcher ? 'delivery_map' : 'delivery');
                 }}
                 className="group text-left rounded-2xl border-2 border-sky-200 hover:border-sky-600 bg-sky-50/60 hover:bg-white p-4 transition space-y-2.5"
               >
@@ -2505,11 +2506,13 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-sm font-extrabold text-slate-900 flex items-center justify-between">
-                    Delivery Console
+                    {isDeliveryDispatcher ? 'Delivery Console' : 'Driver Delivery App'}
                     <ArrowRight className="w-4 h-4 text-sky-600 group-hover:translate-x-0.5 transition" />
                   </div>
                   <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Live Dispatch Map, Hotshot &amp; Driver Crew, KM/Hours Tracking, Company Portal &amp; Invoicing.
+                    {isDeliveryDispatcher
+                      ? 'Live Dispatch Map, Hotshot & Driver Crew, KM/Hours Tracking, Company Portal & Invoicing.'
+                      : 'View Assigned Deliveries, Daily Commission Earnings, Mark Picked Up & Delivered.'}
                   </p>
                 </div>
               </button>
@@ -2528,7 +2531,10 @@ export default function App() {
             setAuthUser(updated);
             fetch('/api/v1/modules/delivery/overview')
               .then((r) => (r.ok ? r.json() : null))
-              .then((data) => setDeliveryActive(Boolean(data?.subscription)))
+              .then((data) => {
+                setDeliveryActive(Boolean(data?.subscription || data?.hasAccess));
+                setIsDeliveryDispatcher(Boolean(data?.isDispatcher));
+              })
               .catch(() => {});
           }}
           onOpenDelivery={() => selectTab(deliveryActive ? 'delivery_map' : 'delivery')}
@@ -2775,6 +2781,7 @@ export default function App() {
         className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.10)] pb-[env(safe-area-inset-bottom)]"
       >
         {isDeliveryMode ? (
+          isDeliveryDispatcher ? (
           <div className="grid grid-cols-5 h-16 items-center">
             <button
               type="button"
@@ -2832,6 +2839,62 @@ export default function App() {
               <span className="text-[11px] font-semibold leading-none">GIS</span>
             </button>
           </div>
+          ) : (
+          /* Clean Driver / Team Member PWA Bottom Dock — NO Add Delivery, NO Dispatch extras! */
+          <div className="grid grid-cols-4 h-16 items-center">
+            <button
+              type="button"
+              onClick={() => {
+                selectTab('delivery');
+                setDeliveryAction({ kind: 'board', ts: Date.now() });
+              }}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'delivery' && (!deliveryAction || deliveryAction.kind === 'board')
+                  ? 'text-emerald-600'
+                  : 'text-slate-500'
+              }`}
+            >
+              <Truck className="w-5 h-5" />
+              <span className="text-[11px] font-bold leading-none">My Jobs</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectTab('delivery_map')}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'delivery_map' ? 'text-sky-600' : 'text-slate-500'
+              }`}
+            >
+              <MapIcon className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Map</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                selectTab('delivery');
+                setDeliveryAction({ kind: 'archive', ts: Date.now() });
+              }}
+              className={`relative h-full flex flex-col items-center justify-center gap-1 transition ${
+                activeTab === 'delivery' && deliveryAction?.kind === 'archive'
+                  ? 'text-slate-900'
+                  : 'text-slate-500'
+              }`}
+            >
+              <FolderKanban className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">Archive</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectTab('map')}
+              className="relative h-full flex flex-col items-center justify-center gap-1 text-slate-600 active:text-slate-900 transition"
+            >
+              <Globe2 className="w-5 h-5" />
+              <span className="text-[11px] font-semibold leading-none">GIS</span>
+            </button>
+          </div>
+          )
         ) : (
         <div className="grid grid-cols-5 h-16 items-center">
           {/* Slot 1: Convert */}
