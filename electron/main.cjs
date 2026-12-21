@@ -6,7 +6,8 @@ const LIVE_URL =
   process.env.GEOCENTER_DESKTOP_URL ||
   'https://my-webapp-c8fd0bc3-dyaeabahh9a4hzcq.westus3-01.azurewebsites.net';
 
-const APP_TITLE = 'My GeoCenter — SargTechGroup';
+const DEFAULT_DELIVERY_PATH = '/delivery-map?desktopDelivery=1';
+const APP_TITLE = 'My GeoCenter Delivery — SargTechGroup';
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'desktop-settings.json');
 
 let mainWindow = null;
@@ -71,7 +72,9 @@ function navigateToPath(routePath) {
     createMainWindow(routePath);
     return;
   }
-  const target = `${LIVE_URL.replace(/\/$/, '')}${routePath.startsWith('/') ? routePath : `/${routePath}`}`;
+  const clean = routePath.startsWith('/') ? routePath : `/${routePath}`;
+  const sep = clean.includes('?') ? '&' : '?';
+  const target = `${LIVE_URL.replace(/\/$/, '')}${clean}${clean.includes('desktopDelivery=1') ? '' : `${sep}desktopDelivery=1`}`;
   mainWindow.show();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.focus();
@@ -80,7 +83,7 @@ function navigateToPath(routePath) {
 
 function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    createMainWindow('/');
+    createMainWindow(DEFAULT_DELIVERY_PATH);
     return;
   }
   if (!mainWindow.isVisible()) mainWindow.show();
@@ -136,17 +139,12 @@ function buildAppMenu() {
       ],
     },
     {
-      label: 'Navigate',
+      label: 'Delivery',
       submenu: [
+        { label: 'Delivery Live Map', click: () => navigateToPath('/delivery-map') },
         { label: 'Delivery Dispatch Board', click: () => navigateToPath('/delivery') },
         { label: 'Delivery Gantt Schedule', click: () => navigateToPath('/delivery-schedule') },
-        { label: 'Delivery Live Map', click: () => navigateToPath('/delivery-map') },
         { label: 'Company Client Portal', click: () => navigateToPath('/company-portal') },
-        { type: 'separator' },
-        { label: 'GIS Interactive Map', click: () => navigateToPath('/map') },
-        { label: 'GIS / CAD / GPS Converter', click: () => navigateToPath('/') },
-        { label: 'Survey & Geodesy Suite', click: () => navigateToPath('/survey-tools') },
-        { label: 'Account Connect & Team', click: () => navigateToPath('/connect') },
         { type: 'separator' },
         { label: 'Instructions & FAQ', click: () => navigateToPath('/help') },
       ],
@@ -205,13 +203,12 @@ function buildAppMenu() {
 function refreshTrayMenu() {
   if (!tray) return;
   const menu = Menu.buildFromTemplate([
-    { label: 'Show My GeoCenter', click: () => showMainWindow() },
+    { label: 'Show My GeoCenter Delivery', click: () => showMainWindow() },
     { type: 'separator' },
+    { label: 'Delivery Live Map', click: () => navigateToPath('/delivery-map') },
     { label: 'Delivery Dispatch Board', click: () => navigateToPath('/delivery') },
     { label: 'Delivery Gantt Schedule', click: () => navigateToPath('/delivery-schedule') },
-    { label: 'Delivery Live Map', click: () => navigateToPath('/delivery-map') },
-    { label: 'GIS Interactive Map', click: () => navigateToPath('/map') },
-    { label: 'GIS / CAD File Converter', click: () => navigateToPath('/') },
+    { label: 'Company Client Portal', click: () => navigateToPath('/company-portal') },
     { type: 'separator' },
     {
       label: 'Minimize to Tray on Close',
@@ -259,7 +256,7 @@ function createTray() {
   refreshTrayMenu();
 }
 
-function createMainWindow(initialPath = '/') {
+function createMainWindow(initialPath = DEFAULT_DELIVERY_PATH) {
   const b = settings.bounds || { width: 1400, height: 900 };
   mainWindow = new BrowserWindow({
     width: Math.max(960, Number(b.width) || 1400),
@@ -384,19 +381,13 @@ if (!gotLock) {
 
     ipcMain.handle('desktop:retry-live', () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.loadURL(LIVE_URL).catch(() => {});
-      }
-    });
-
-    ipcMain.handle('desktop:open-offline-gis', () => {
-      const localDist = path.join(__dirname, '..', 'dist', 'index.html');
-      if (mainWindow && !mainWindow.isDestroyed() && fs.existsSync(localDist)) {
-        mainWindow.loadFile(localDist).catch(() => {});
+        mainWindow.loadURL(`${LIVE_URL.replace(/\/$/, '')}${DEFAULT_DELIVERY_PATH}`).catch(() => {});
       }
     });
 
     ipcMain.handle('desktop:get-info', () => ({
       isDesktop: true,
+      isDeliveryDesktop: true,
       platform: process.platform,
       version: app.getVersion(),
       minimizeToTray: settings.minimizeToTray,
@@ -404,7 +395,7 @@ if (!gotLock) {
 
     buildAppMenu();
     createTray();
-    createMainWindow('/');
+    createMainWindow(DEFAULT_DELIVERY_PATH);
   });
 
   app.on('before-quit', () => {

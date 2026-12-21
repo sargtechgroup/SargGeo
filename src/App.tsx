@@ -62,6 +62,7 @@ import { DeliveryModule, type DeliveryModuleExternalAction } from './components/
 import { CompanyDeliveryPortal } from './components/CompanyDeliveryPortal.tsx';
 import { DeliveryMap, type DeliveryMapFocusPoint } from './components/DeliveryMap.tsx';
 import { DeliverySchedulePage } from './components/DeliverySchedulePage.tsx';
+import { DesktopDeliveryLogin } from './components/DesktopDeliveryLogin.tsx';
 import { PickupAssignmentPopup } from './components/PickupAssignmentPopup.tsx';
 import { HelpFaqPage } from './components/HelpFaqPage.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
@@ -128,8 +129,40 @@ const TRANSIENT_LIVE_LAYER_IDS = new Set([
 
 export default function App() {
   const { account, openPricing, refreshCredits } = useCredits();
+  const [isDesktopDeliveryApp] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const w = window as unknown as { geoCenterDesktop?: { isDeliveryDesktop?: boolean; isDesktop?: boolean } };
+    if (w.geoCenterDesktop?.isDeliveryDesktop || w.geoCenterDesktop?.isDesktop) {
+      try {
+        sessionStorage.setItem('geocenter_desktop_delivery', '1');
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get('desktopDelivery') === '1') {
+      try {
+        sessionStorage.setItem('geocenter_desktop_delivery', '1');
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+    try {
+      return sessionStorage.getItem('geocenter_desktop_delivery') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [authChecked, setAuthChecked] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>(() => {
     if (typeof window !== 'undefined') {
+      const w = window as unknown as { geoCenterDesktop?: { isDeliveryDesktop?: boolean; isDesktop?: boolean } };
+      const sp = new URLSearchParams(window.location.search);
+      if (w.geoCenterDesktop?.isDeliveryDesktop || w.geoCenterDesktop?.isDesktop || sp.get('desktopDelivery') === '1') {
+        return 'delivery_map';
+      }
       const fromPath = getTabFromPath(window.location.pathname);
       if (fromPath) return fromPath as TabId;
     }
@@ -272,9 +305,13 @@ export default function App() {
       : []),
   ];
   const currentTabMeta = allNavTabs.find((t) => t.id === activeTab) || NAV_TABS[0];
-  const isDeliveryMode = DELIVERY_TABS.includes(activeTab);
+  const isDeliveryMode = isDesktopDeliveryApp || DELIVERY_TABS.includes(activeTab);
   const selectTab = (id: TabId) => {
-    setActiveTab(id);
+    if (isDesktopDeliveryApp && !DELIVERY_TABS.includes(id) && id !== 'faq') {
+      setActiveTab('delivery_map');
+    } else {
+      setActiveTab(id);
+    }
     setMobileMenuOpen(false);
     setMapMenuOpen(false);
   };
@@ -338,7 +375,8 @@ export default function App() {
       .then((data) => {
         if (data?.authenticated && data.user) setAuthUser(data.user);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setAuthChecked(true));
   }, []);
 
   // Check whether this account has an active Delivery & Hotshot Module subscription
@@ -350,11 +388,14 @@ export default function App() {
     fetch('/api/v1/modules/delivery/overview')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        setDeliveryActive(Boolean(data?.subscription || data?.hasAccess));
+        setDeliveryActive(Boolean(data?.subscription || data?.hasAccess || isDesktopDeliveryApp));
         setIsDeliveryDispatcher(Boolean(data?.isDispatcher));
+        if (isDesktopDeliveryApp && !DELIVERY_TABS.includes(activeTab) && activeTab !== 'faq') {
+          setActiveTab('delivery_map');
+        }
       })
       .catch(() => {
-        setDeliveryActive(false);
+        setDeliveryActive(isDesktopDeliveryApp);
         setIsDeliveryDispatcher(false);
       });
   }, [authUser?.id]);
@@ -431,6 +472,29 @@ export default function App() {
     if (parsed[0]) setMapFocusId(parsed[0].id);
   };
 
+  // Delivery-Only Windows Desktop App: First page is Login, then straight to Delivery Map!
+  if (isDesktopDeliveryApp && !authChecked) {
+    return (
+      <div className="min-h-screen w-full bg-slate-950 text-white flex flex-col items-center justify-center gap-3">
+        <Truck className="w-9 h-9 text-sky-400 animate-pulse" />
+        <div className="text-sm font-extrabold tracking-tight">Loading My GeoCenter Delivery…</div>
+      </div>
+    );
+  }
+
+  if (isDesktopDeliveryApp && !authUser) {
+    return (
+      <DesktopDeliveryLogin
+        onSuccess={(loggedInUser) => {
+          setAuthUser(loggedInUser);
+          setDeliveryActive(true);
+          setActiveTab('delivery_map');
+          refreshCredits();
+        }}
+      />
+    );
+  }
+
   return (
     <div className={`min-h-screen flex flex-col md:flex-row ${isDeliveryMode ? 'bg-slate-50 text-slate-900' : 'topo-bg'}`}>
       {/* Desktop / Tablet Left Sidebar (Switches cleanly into Delivery Dispatch Suite in Delivery Mode) */}
@@ -493,8 +557,8 @@ export default function App() {
           </button>
         </div>
 
-        {/* Mode Switcher: GIS Mode <-> Delivery Mode (ONLY shown when account has Delivery active!) */}
-        {!sidebarCollapsed && deliveryActive && (
+        {/* Mode Switcher: GIS Mode <-> Delivery Mode (ONLY shown when account has Delivery active and NOT in Delivery-Only Desktop App) */}
+        {!sidebarCollapsed && deliveryActive && !isDesktopDeliveryApp && (
           <div className="px-3 pt-2.5 pb-1.5 shrink-0">
             <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 border border-slate-200/90 text-[11px] font-bold">
               <button
@@ -947,15 +1011,17 @@ export default function App() {
                   );
                 })}
 
-                <div className="pt-2 mt-2 border-t border-slate-200 px-1">
-                  <button
-                    type="button"
-                    onClick={() => selectTab('map')}
-                    className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 text-xs font-bold flex items-center justify-center gap-1.5 transition"
-                  >
-                    ← Back to GIS Mode
-                  </button>
-                </div>
+                {!isDesktopDeliveryApp && (
+                  <div className="pt-2 mt-2 border-t border-slate-200 px-1">
+                    <button
+                      type="button"
+                      onClick={() => selectTab('map')}
+                      className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                    >
+                      ← Back to GIS Mode
+                    </button>
+                  </div>
+                )}
               </div>
             )
           ) : sidebarCollapsed ? (
@@ -2504,10 +2570,14 @@ export default function App() {
               fetch('/api/v1/modules/delivery/overview')
                 .then((r) => (r.ok ? r.json() : null))
                 .then((data) => {
-                  const hasDelivery = Boolean(data?.subscription || data?.hasAccess);
+                  const hasDelivery = Boolean(data?.subscription || data?.hasAccess || isDesktopDeliveryApp);
                   setDeliveryActive(hasDelivery);
                   setIsDeliveryDispatcher(Boolean(data?.isDispatcher));
-                  if (hasDelivery) setConsoleChooserOpen(true);
+                  if (isDesktopDeliveryApp) {
+                    selectTab('delivery_map');
+                  } else if (hasDelivery) {
+                    setConsoleChooserOpen(true);
+                  }
                 })
                 .catch(() => {});
             }
