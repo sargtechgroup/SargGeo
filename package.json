@@ -1,8 +1,11 @@
 {
   "name": "my-geocenter",
   "version": "1.0.0",
+  "description": "My GeoCenter Desktop — GIS/CAD/GPS Converter, Canadian ATS LSD Map & Delivery Dispatch Console by SargTechGroup",
+  "author": "SargTechGroup",
   "private": true,
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "dev:api": "tsx server/index.ts",
@@ -12,7 +15,50 @@
     "start": "node ./node_modules/tsx/dist/cli.mjs server/index.ts",
     "android:sync": "npm run build && npx cap sync android",
     "android:open": "npx cap open android",
-    "android:apk": "powershell -ExecutionPolicy Bypass -File scripts/build-apk.ps1"
+    "android:apk": "powershell -ExecutionPolicy Bypass -File scripts/build-apk.ps1",
+    "desktop:dev": "electron .",
+    "desktop:build": "npm run build && electron-builder --win nsis portable",
+    "desktop:installer": "npm run build && electron-builder --win nsis",
+    "desktop:portable": "npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.sargtechgroup.mygeocenter",
+    "productName": "My GeoCenter",
+    "copyright": "Copyright © 2026 SargTechGroup",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "dist/**/*",
+      "public/icon-512.png",
+      "public/icon-192.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "public/icon-512.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "MyGeoCenter-Portable-${version}.${ext}"
+    },
+    "nsis": {
+      "artifactName": "MyGeoCenter-Setup-${version}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "My GeoCenter"
+    }
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",
@@ -44,6 +90,8 @@
     "@types/react": "^19.1.4",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.1.7",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",

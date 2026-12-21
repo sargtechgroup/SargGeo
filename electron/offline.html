@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My GeoCenter — Connection Interrupted</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: linear-gradient(135deg, #0f172a 0%, #0a2f4d 60%, #0369a1 100%);
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: rgba(255, 255, 255, 0.96);
+      color: #0f172a;
+      border-radius: 24px;
+      padding: 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: #e0f2fe;
+      color: #0369a1;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 12px;
+    }
+    h1 { font-size: 22px; font-weight: 900; margin-bottom: 8px; }
+    p { font-size: 13px; color: #475569; line-height: 1.55; margin-bottom: 24px; }
+    .actions { display: flex; flex-direction: column; gap: 10px; }
+    button {
+      border: 0;
+      border-radius: 14px;
+      padding: 12px 18px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: transform 0.1s ease, background 0.15s ease;
+    }
+    button:active { transform: scale(0.98); }
+    .primary { background: #0284c7; color: #fff; }
+    .primary:hover { background: #0369a1; }
+    .secondary { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
+    .secondary:hover { background: #e2e8f0; }
+    .footer { margin-top: 20px; font-size: 11px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">My GeoCenter Desktop</div>
+    <h1>Unable to Reach Live Server</h1>
+    <p>
+      Check your internet connection to sync live delivery dispatches, driver GPS telemetry, and cloud projects.
+      You can retry now or launch local offline GIS tools.
+    </p>
+    <div class="actions">
+      <button class="primary" onclick="window.geoCenterDesktop && window.geoCenterDesktop.retryLive()">
+        Retry Live Connection
+      </button>
+      <button class="secondary" onclick="window.geoCenterDesktop && window.geoCenterDesktop.openOfflineGis()">
+        Open Local Offline GIS Mode
+      </button>
+    </div>
+    <div class="footer">© 2026 SargTechGroup. All rights reserved.</div>
+  </div>
+</body>
+</html>
