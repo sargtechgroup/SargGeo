@@ -466,6 +466,17 @@ export function DeliveryModule({
           pickupLat = res.center.lat;
           pickupLng = res.center.lng;
         }
+      } else if (pickupAddress.trim()) {
+        try {
+          const gr = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(pickupAddress.trim())}`);
+          if (gr.ok) {
+            const arr = (await gr.json()) as { lat: string; lon: string }[];
+            if (arr[0]) {
+              pickupLat = parseFloat(arr[0].lat);
+              pickupLng = parseFloat(arr[0].lon);
+            }
+          }
+        } catch { /* ignore */ }
       }
       if (dropoffLsd.trim()) {
         const parsed = parseLsdString(dropoffLsd.trim());
@@ -474,6 +485,17 @@ export function DeliveryModule({
           dropoffLat = res.center.lat;
           dropoffLng = res.center.lng;
         }
+      } else if (dropoffAddress.trim()) {
+        try {
+          const gr = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(dropoffAddress.trim())}`);
+          if (gr.ok) {
+            const arr = (await gr.json()) as { lat: string; lon: string }[];
+            if (arr[0]) {
+              dropoffLat = parseFloat(arr[0].lat);
+              dropoffLng = parseFloat(arr[0].lon);
+            }
+          }
+        } catch { /* ignore */ }
       }
 
       let estKm = 0;
@@ -630,13 +652,22 @@ export function DeliveryModule({
     }
   };
 
+  const toLocalDateKey = (input: Date | string) => {
+    const d = typeof input === 'string' ? new Date(input) : input;
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
   const groupDeliveriesByDay = (list: DeliveryJob[]) => {
-    const todayKey = new Date().toISOString().slice(0, 10);
-    const yesterdayKey = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const todayKey = toLocalDateKey(new Date());
+    const yesterdayKey = toLocalDateKey(new Date(Date.now() - 86400_000));
     const map = new Map<string, { dayKey: string; label: string; jobs: DeliveryJob[]; total: number; commissionTotal: number }>();
     for (const j of list) {
       const d = new Date(j.createdAt);
-      const dayKey = Number.isNaN(d.getTime()) ? todayKey : d.toISOString().slice(0, 10);
+      const dayKey = toLocalDateKey(d) || todayKey;
       const comm = Number(j.driverCommission || 0);
       const existing = map.get(dayKey);
       if (existing) {
@@ -664,8 +695,8 @@ export function DeliveryModule({
   const totalKm = deliveries.reduce((s, d) => s + d.trackedKm, 0);
   const totalHours = deliveries.reduce((s, d) => s + d.trackedHours, 0);
   const totalRevenue = deliveries.reduce((s, d) => s + d.invoiceTotal, 0);
-  const todayIsoDate = new Date().toISOString().slice(0, 10);
-  const todayDeliveries = deliveries.filter((d) => String(d.createdAt || '').slice(0, 10) === todayIsoDate);
+  const todayLocalKey = toLocalDateKey(new Date());
+  const todayDeliveries = deliveries.filter((d) => toLocalDateKey(d.createdAt) === todayLocalKey);
   const todayCommissionTotal = todayDeliveries.reduce((s, d) => s + Number(d.driverCommission || 0), 0);
   const allCommissionTotal = deliveries.reduce((s, d) => s + Number(d.driverCommission || 0), 0);
 

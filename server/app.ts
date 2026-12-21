@@ -4889,9 +4889,13 @@ export function createApiApp() {
       taxRateActive: b.taxRateActive !== false,
       taxRate: Number.isFinite(Number(b.taxRate)) ? Math.max(0, Number(b.taxRate)) : 5,
       driverCommissionType: b.driverCommissionType === 'flat' ? 'flat' : 'percent',
-      driverCommissionValue: Number.isFinite(Number(b.driverCommissionValue))
-        ? Math.max(0, Number(b.driverCommissionValue))
-        : 30,
+      driverCommissionValue:
+        b.driverCommissionValue !== undefined &&
+        b.driverCommissionValue !== null &&
+        b.driverCommissionValue !== '' &&
+        Number.isFinite(Number(b.driverCommissionValue))
+          ? Math.max(0, Number(b.driverCommissionValue))
+          : 30,
       surcharges: Array.isArray(b.surcharges)
         ? b.surcharges.slice(0, 20).map((s: Record<string, unknown>, i: number) => ({
             id: String(s.id || `sur-${i}`),
@@ -4996,18 +5000,26 @@ export function createApiApp() {
     ratePerKm: number,
     trackedHours: number,
     ratePerHour: number,
-    pricingCfg: { driverCommissionType?: string; driverCommissionValue?: number } | CommissionRule
+    pricingCfg: { driverCommissionType?: string; driverCommissionValue?: number } | CommissionRule,
+    fallbackInvoiceTotal = 0,
+    fallbackTaxRate = 0
   ): number {
     if (pricingCfg && 'source' in pricingCfg) {
       pricingCfg = { driverCommissionType: pricingCfg.type, driverCommissionValue: pricingCfg.value };
     }
-    const subtotal =
+    let subtotal =
       (Number.isFinite(flatFee) ? flatFee : 0) +
       (Number.isFinite(trackedKm) ? trackedKm : 0) * (Number.isFinite(ratePerKm) ? ratePerKm : 0) +
       (Number.isFinite(trackedHours) ? trackedHours : 0) * (Number.isFinite(ratePerHour) ? ratePerHour : 0);
-    const val = Number.isFinite(Number(pricingCfg?.driverCommissionValue))
-      ? Math.max(0, Number(pricingCfg.driverCommissionValue))
-      : 30;
+    if (subtotal <= 0 && Number.isFinite(fallbackInvoiceTotal) && fallbackInvoiceTotal > 0) {
+      const taxFactor = 1 + (Number.isFinite(fallbackTaxRate) ? Math.max(0, fallbackTaxRate) : 0) / 100;
+      subtotal = fallbackInvoiceTotal / taxFactor;
+    }
+    const rawVal = pricingCfg?.driverCommissionValue;
+    const val =
+      rawVal !== undefined && rawVal !== null && Number.isFinite(Number(rawVal))
+        ? Math.max(0, Number(rawVal))
+        : 30;
     if (pricingCfg?.driverCommissionType === 'flat') {
       return Math.round(val * 100) / 100;
     }
@@ -5272,7 +5284,9 @@ export function createApiApp() {
           ratePerKm,
           trackedHours,
           ratePerHour,
-          rule
+          rule,
+          Number(d.invoice_total || 0),
+          Number(d.tax_rate || 0)
         );
         return {
           commissionType: rule.type,
