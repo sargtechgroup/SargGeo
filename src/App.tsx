@@ -2330,41 +2330,47 @@ export default function App() {
             </div>
           </div>
 
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-            <div className="flex items-center gap-2">
-              <img src="/logo.jpg" alt="My GeoCenter" className="w-5 h-5 rounded-md object-cover" />
-              <span className="font-semibold text-slate-800">My GeoCenter</span>
-              <span>— Geospatial Data Converter, Map Viewer, Photos to Map &amp; REST API</span>
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col gap-3 text-xs text-slate-500">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-2">
+                <img src="/logo.jpg" alt="My GeoCenter" className="w-5 h-5 rounded-md object-cover" />
+                <span className="font-semibold text-slate-800">My GeoCenter</span>
+                <span>— Geospatial Data Converter, Map Viewer, Photos to Map &amp; Delivery Dispatch</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-4">
+                <button type="button" onClick={() => setActiveTab('formats')} className="hover:text-sky-600">
+                  126 Formats
+                </button>
+                <button type="button" onClick={() => setActiveTab('crs')} className="hover:text-sky-600">
+                  7,000+ Coordinate Systems
+                </button>
+                <button type="button" onClick={() => setActiveTab('photos')} className="hover:text-sky-600">
+                  Photos to Map
+                </button>
+                <button type="button" onClick={() => setActiveTab('api')} className="hover:text-sky-600">
+                  API Docs
+                </button>
+                <button type="button" onClick={() => setActiveTab('faq')} className="hover:text-sky-600 font-semibold text-sky-700">
+                  Help &amp; FAQ
+                </button>
+                <span className="text-slate-300">|</span>
+                <button type="button" onClick={() => setLegalTab('privacy')} className="hover:text-sky-600">
+                  Privacy Policy
+                </button>
+                <button type="button" onClick={() => setLegalTab('terms')} className="hover:text-sky-600">
+                  Terms &amp; Conditions
+                </button>
+                <button type="button" onClick={() => setLegalTab('refund')} className="hover:text-sky-600">
+                  Refund Terms
+                </button>
+                <button type="button" onClick={() => setCookieSettingsOpen(true)} className="hover:text-sky-600">
+                  Cookie Settings
+                </button>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-4">
-              <button type="button" onClick={() => setActiveTab('formats')} className="hover:text-sky-600">
-                126 Formats
-              </button>
-              <button type="button" onClick={() => setActiveTab('crs')} className="hover:text-sky-600">
-                7,000+ Coordinate Systems
-              </button>
-              <button type="button" onClick={() => setActiveTab('photos')} className="hover:text-sky-600">
-                Photos to Map
-              </button>
-              <button type="button" onClick={() => setActiveTab('api')} className="hover:text-sky-600">
-                API Docs
-              </button>
-              <button type="button" onClick={() => setActiveTab('faq')} className="hover:text-sky-600 font-semibold text-sky-700">
-                Help &amp; FAQ
-              </button>
-              <span className="text-slate-300">|</span>
-              <button type="button" onClick={() => setLegalTab('privacy')} className="hover:text-sky-600">
-                Privacy Policy
-              </button>
-              <button type="button" onClick={() => setLegalTab('terms')} className="hover:text-sky-600">
-                Terms &amp; Conditions
-              </button>
-              <button type="button" onClick={() => setLegalTab('refund')} className="hover:text-sky-600">
-                Refund Terms
-              </button>
-              <button type="button" onClick={() => setCookieSettingsOpen(true)} className="hover:text-sky-600">
-                Cookie Settings
-              </button>
+            <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>© {new Date().getFullYear()} <strong className="text-slate-600">SargTechGroup</strong>. All rights reserved.</span>
+              <span>My GeoCenter is a product of SargTechGroup.</span>
             </div>
           </div>
         </footer>
