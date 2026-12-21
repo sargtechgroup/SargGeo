@@ -4775,6 +4775,7 @@ export function createApiApp() {
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS delivery_photos JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMPTZ;
+      ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS required_by TIMESTAMPTZ;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_type TEXT;
       ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_type TEXT;
@@ -5341,6 +5342,7 @@ export function createApiApp() {
           trackedHours,
           invoiceTotal: isDispatcher ? Number(d.invoice_total || 0) : 0,
           driverCommission,
+          requiredBy: d.required_by || null,
           startedAt: d.started_at,
           pickedUpAt: d.picked_up_at || null,
           completedAt: d.completed_at,
@@ -5639,6 +5641,15 @@ export function createApiApp() {
       );
 
       // Optional per-delivery commission override (e.g. this job pays the driver differently)
+      if (b.requiredBy) {
+        const parsedReq = new Date(String(b.requiredBy));
+        if (!Number.isNaN(parsedReq.getTime())) {
+          await pool.query(`UPDATE deliveries SET required_by = $2 WHERE id = $1`, [
+            Number(ins.rows[0].id),
+            parsedReq.toISOString(),
+          ]);
+        }
+      }
       if (b.commissionValue !== undefined && b.commissionValue !== null && b.commissionValue !== '') {
         const cv = Number(b.commissionValue);
         if (Number.isFinite(cv)) {
@@ -5768,6 +5779,13 @@ export function createApiApp() {
       const invoiceSentAt = b.invoiceSentAt !== undefined ? b.invoiceSentAt : (cur.invoice_sent_at || null);
       const invoiceSentTo = b.invoiceSentTo !== undefined ? String(b.invoiceSentTo || '').slice(0, 160) : String(cur.invoice_sent_to || '');
       const invoiceDueDate = b.invoiceDueDate !== undefined ? b.invoiceDueDate : (cur.invoice_due_date || null);
+      if (b.requiredBy !== undefined) {
+        const parsedReq = b.requiredBy ? new Date(String(b.requiredBy)) : null;
+        await pool.query(`UPDATE deliveries SET required_by = $2 WHERE id = $1`, [
+          jobId,
+          parsedReq && !Number.isNaN(parsedReq.getTime()) ? parsedReq.toISOString() : null,
+        ]);
+      }
 
       let driverAckAt = cur.driver_ack_at || null;
       const reassignedToDifferentUser =
@@ -6013,6 +6031,7 @@ export function createApiApp() {
           trackedKm: Number(d.tracked_km || 0),
           trackedHours: Number(d.tracked_hours || 0),
           driverCommission,
+          requiredBy: d.required_by || null,
           createdAt: d.created_at,
         };
       });
@@ -6104,6 +6123,7 @@ export function createApiApp() {
         trackedKm: Number(d.tracked_km || 0),
         trackedHours: Number(d.tracked_hours || 0),
         invoiceTotal: Number(d.invoice_total || 0),
+        requiredBy: d.required_by || null,
         startedAt: d.started_at,
         completedAt: d.completed_at,
         createdAt: d.created_at,
@@ -6228,6 +6248,16 @@ export function createApiApp() {
           invoiceTotal,
         ]
       );
+
+      if (b.requiredBy) {
+        const parsedReq = new Date(String(b.requiredBy));
+        if (!Number.isNaN(parsedReq.getTime())) {
+          await pool.query(`UPDATE deliveries SET required_by = $2 WHERE id = $1`, [
+            Number(ins.rows[0].id),
+            parsedReq.toISOString(),
+          ]);
+        }
+      }
 
       res.json({
         ok: true,

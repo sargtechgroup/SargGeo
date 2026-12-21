@@ -68,6 +68,7 @@ interface PortalDelivery {
   trackedKm: number;
   trackedHours: number;
   invoiceTotal: number;
+  requiredBy?: string | null;
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
@@ -123,6 +124,7 @@ export function CompanyDeliveryPortal({
   const [dropoffLsd, setDropoffLsd] = useState('');
   const [itemDescription, setItemDescription] = useState('');
   const [notes, setNotes] = useState('');
+  const [requiredBy, setRequiredBy] = useState('');
   const [placardsRequired, setPlacardsRequired] = useState(false);
   const [placardClasses, setPlacardClasses] = useState('');
   const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
@@ -293,6 +295,7 @@ export function CompanyDeliveryPortal({
           dropoffLng: dropoffCoords?.lng ?? null,
           itemDescription: itemDescription.trim(),
           notes: notes.trim(),
+          requiredBy: requiredBy ? new Date(requiredBy).toISOString() : null,
           placardsRequired,
           placardClasses: placardClasses.trim(),
           sdsSheets,
@@ -316,6 +319,7 @@ export function CompanyDeliveryPortal({
       setDropoffLsd('');
       setItemDescription('');
       setNotes('');
+      setRequiredBy('');
       setPlacardsRequired(false);
       setPlacardClasses('');
       setSdsSheets([]);
@@ -680,6 +684,28 @@ export function CompanyDeliveryPortal({
                 />
               </div>
               <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Delivery Required By (Date &amp; Time)</label>
+                <input
+                  type="datetime-local"
+                  value={requiredBy}
+                  onChange={(e) => setRequiredBy(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-bold text-slate-700 mb-1">Special Instructions / Gate Codes / Safety Notes</label>
+                <textarea
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Gate code #4412, H2S Alive required, call site supervisor 15 min prior..."
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs"
+                />
+              </div>
+              <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Est. Hours</label>
                 <input
                   type="number"
@@ -690,17 +716,6 @@ export function CompanyDeliveryPortal({
                   className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono"
                 />
               </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Special Instructions / Gate Codes / Safety Notes</label>
-              <textarea
-                rows={2}
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Gate code #4412, H2S Alive required, call site supervisor 15 min prior..."
-                className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs"
-              />
             </div>
 
             {/* Section 5: TDG Placards Required & SDS Sheets */}
@@ -916,6 +931,11 @@ export function CompanyDeliveryPortal({
                         <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
                           {job.status.replace('_', ' ')}
                         </span>
+                        {job.requiredBy && (
+                          <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200">
+                            Required By: {new Date(job.requiredBy).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        )}
                         <span className="text-[10px] text-slate-400">
                           {new Date(job.createdAt).toLocaleString()}
                         </span>

@@ -42,6 +42,7 @@ export interface AssignedPickupAlert {
   trackedKm: number;
   trackedHours: number;
   driverCommission?: number;
+  requiredBy?: string | null;
   createdAt: string;
 }
 
@@ -322,16 +323,26 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
               </div>
             </div>
 
-            {(activeJob.trackedKm > 0 || activeJob.trackedHours > 0) && (
-              <div className="border-t border-slate-200 pt-2 flex items-center gap-4 text-xs font-mono text-slate-600">
-                <span className="inline-flex items-center gap-1 font-bold">
-                  <Route className="w-3.5 h-3.5 text-sky-600" />
-                  {activeJob.trackedKm.toFixed(1)} km
-                </span>
-                <span className="inline-flex items-center gap-1 font-bold">
-                  <Clock className="w-3.5 h-3.5 text-sky-600" />
-                  ~{activeJob.trackedHours.toFixed(2)} hrs
-                </span>
+            {(activeJob.trackedKm > 0 || activeJob.trackedHours > 0 || activeJob.requiredBy) && (
+              <div className="border-t border-slate-200 pt-2 flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600">
+                {activeJob.requiredBy && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-extrabold">
+                    <Clock className="w-3.5 h-3.5" />
+                    Required By: {new Date(activeJob.requiredBy).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+                {activeJob.trackedKm > 0 && (
+                  <span className="inline-flex items-center gap-1 font-bold">
+                    <Route className="w-3.5 h-3.5 text-sky-600" />
+                    {activeJob.trackedKm.toFixed(1)} km
+                  </span>
+                )}
+                {activeJob.trackedHours > 0 && (
+                  <span className="inline-flex items-center gap-1 font-bold">
+                    <Clock className="w-3.5 h-3.5 text-sky-600" />
+                    ~{activeJob.trackedHours.toFixed(2)} hrs
+                  </span>
+                )}
               </div>
             )}
           </div>

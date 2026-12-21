@@ -64,6 +64,7 @@ export interface InvoiceableDeliveryJob {
   trackedKm: number;
   trackedHours: number;
   invoiceTotal: number;
+  requiredBy?: string | null;
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
@@ -186,6 +187,7 @@ export function printDetailedDeliveryInvoice(job: InvoiceableDeliveryJob) {
       <div class="card-title">Dispatch &amp; Driver Log</div>
       <div><strong>Assigned Driver:</strong> ${escapeHtml(job.assignedName || 'Unassigned')}</div>
       <div><strong>Job Status:</strong> ${escapeHtml(job.status.replace('_', ' ').toUpperCase())}</div>
+      ${job.requiredBy ? `<div><strong>Delivery Required By:</strong> ${new Date(job.requiredBy).toLocaleString()}</div>` : ''}
       ${job.driverAckAt ? `<div><strong>Driver Accepted:</strong> ${new Date(job.driverAckAt).toLocaleString()}</div>` : ''}
       ${job.startedAt ? `<div><strong>Started En Route:</strong> ${new Date(job.startedAt).toLocaleString()}</div>` : ''}
       ${job.completedAt ? `<div><strong>Delivered At:</strong> ${new Date(job.completedAt).toLocaleString()}</div>` : ''}

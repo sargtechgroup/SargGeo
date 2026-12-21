@@ -65,6 +65,7 @@ interface DeliveryJob {
   sdsSheets?: SdsSheetItem[];
   driverAckAt?: string | null;
   pickedUpAt?: string | null;
+  requiredBy?: string | null;
   driverCommission?: number;
   status: string;
   trackedKm: number;
@@ -120,6 +121,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
   // Quick dispatch assignment fields
   const [customerName, setCustomerName] = useState('');
   const [itemDescription, setItemDescription] = useState('');
+  const [requiredBy, setRequiredBy] = useState('');
   const [placardsRequired, setPlacardsRequired] = useState(false);
   const [placardClasses, setPlacardClasses] = useState('');
   const [sdsSheets, setSdsSheets] = useState<SdsSheetItem[]>([]);
@@ -537,6 +539,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
           dropoffLsd: dropoffLoc?.lsd || pickupLoc?.lsd || '',
           dropoffLat: dropoffLoc?.lat ?? pickupLoc?.lat ?? null,
           dropoffLng: dropoffLoc?.lng ?? pickupLoc?.lng ?? null,
+          requiredBy: requiredBy ? new Date(requiredBy).toISOString() : null,
           placardsRequired,
           placardClasses: placardClasses.trim(),
           sdsSheets,
@@ -551,6 +554,7 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
       }
       setCustomerName('');
       setItemDescription('');
+      setRequiredBy('');
       setPlacardsRequired(false);
       setPlacardClasses('');
       setSdsSheets([]);
@@ -715,6 +719,12 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
                 <div className="text-[10px] text-slate-500 truncate">
                   P: {job.pickupAddress || job.pickupLsd || '—'} → D: {job.dropoffAddress || job.dropoffLsd || '—'}
                 </div>
+                {job.requiredBy && (
+                  <div className="text-[10px] font-extrabold text-indigo-700 flex items-center gap-1">
+                    <Clock className="w-3 h-3" />
+                    Required By: {new Date(job.requiredBy).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                  </div>
+                )}
                 <HazmatSdsBadges
                   placardsRequired={job.placardsRequired}
                   placardClasses={job.placardClasses}
@@ -901,6 +911,18 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
               onChange={(e) => setItemDescription(e.target.value)}
               placeholder="Load / Job Note"
               className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-sky-500"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              Delivery Required By (Optional)
+            </label>
+            <input
+              type="datetime-local"
+              value={requiredBy}
+              onChange={(e) => setRequiredBy(e.target.value)}
+              className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-1.5 text-xs font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500"
             />
           </div>
 
