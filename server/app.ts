@@ -4784,6 +4784,23 @@ export function createApiApp() {
       ALTER TABLE company_module_members ADD COLUMN IF NOT EXISTS commission_value NUMERIC(10, 2);
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS portal_code TEXT;
       ALTER TABLE company_module_subscriptions ADD COLUMN IF NOT EXISTS pricing_config JSONB;
+      CREATE TABLE IF NOT EXISTS delivery_driver_alerts (
+        id               BIGSERIAL PRIMARY KEY,
+        user_id          BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        delivery_id      BIGINT,
+        alert_type       TEXT NOT NULL DEFAULT 'removed',
+        invoice_number   TEXT NOT NULL DEFAULT '',
+        customer_name    TEXT NOT NULL DEFAULT '',
+        pickup_address   TEXT NOT NULL DEFAULT '',
+        pickup_lsd       TEXT NOT NULL DEFAULT '',
+        dropoff_address  TEXT NOT NULL DEFAULT '',
+        dropoff_lsd      TEXT NOT NULL DEFAULT '',
+        reason           TEXT NOT NULL DEFAULT '',
+        removed_by_name  TEXT NOT NULL DEFAULT 'Dispatch',
+        acknowledged_at  TIMESTAMPTZ,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_driver_alerts_user ON delivery_driver_alerts(user_id, acknowledged_at);
     `);
     deliveryTablesReady = true;
   }
@@ -5742,8 +5759,18 @@ export function createApiApp() {
         );
       }
 
-      const status = String(b.status || cur.status);
-      const assignedUserId = b.assignedUserId !== undefined ? (b.assignedUserId ? Number(b.assignedUserId) : null) : cur.assigned_user_id;
+      let status = String(b.status || cur.status);
+      const prevAssignedUserId = cur.assigned_user_id ? Number(cur.assigned_user_id) : null;
+      const assignedUserId = b.assignedUserId !== undefined ? (b.assignedUserId ? Number(b.assignedUserId) : null) : prevAssignedUserId;
+      const assignedChanged =
+        b.assignedUserId !== undefined && Number(assignedUserId || 0) !== Number(prevAssignedUserId || 0);
+      const reassignedToDifferentUser = assignedChanged && assignedUserId !== null;
+      if (
+        reassignedToDifferentUser &&
+        !['delivered', 'invoiced', 'canceled'].includes(status)
+      ) {
+        status = 'dispatched';
+      }
       const ratePerKm = b.ratePerKm !== undefined ? Number(b.ratePerKm) : Number(cur.rate_per_km);
       const ratePerHour = b.ratePerHour !== undefined ? Number(b.ratePerHour) : Number(cur.rate_per_hour);
       const flatFee = b.flatFee !== undefined ? Number(b.flatFee) : Number(cur.flat_fee);
@@ -5822,12 +5849,10 @@ export function createApiApp() {
       }
 
       let driverAckAt = cur.driver_ack_at || null;
-      const reassignedToDifferentUser =
-        b.assignedUserId !== undefined &&
-        assignedUserId !== null &&
-        Number(assignedUserId) !== Number(cur.assigned_user_id || 0);
       if (reassignedToDifferentUser) {
         driverAckAt = Number(assignedUserId) === user.id ? new Date().toISOString() : null;
+      } else if (assignedChanged && assignedUserId === null) {
+        driverAckAt = null;
       }
       if (b.acknowledge === true || ((status === 'en_route' || status === 'picked_up') && Number(assignedUserId) === user.id)) {
         driverAckAt = new Date().toISOString();
@@ -5885,6 +5910,48 @@ export function createApiApp() {
           pickedUpAt,
         ]
       );
+
+      // Notify the previously assigned driver if this delivery was moved away, unassigned, or canceled
+      const removedFromPrevDriver =
+        prevAssignedUserId !== null &&
+        prevAssignedUserId !== user.id &&
+        (assignedChanged || (status === 'canceled' && cur.status !== 'canceled'));
+      if (removedFromPrevDriver) {
+        const removalReason =
+          status === 'canceled'
+            ? 'Delivery was canceled by dispatch'
+            : assignedUserId
+              ? 'Reassigned to another driver'
+              : 'Moved back to Unassigned queue';
+        await pool.query(
+          `INSERT INTO delivery_driver_alerts (
+            user_id, delivery_id, alert_type, invoice_number, customer_name,
+            pickup_address, pickup_lsd, dropoff_address, dropoff_lsd, reason, removed_by_name
+          ) VALUES ($1, $2, 'removed', $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            prevAssignedUserId,
+            jobId,
+            String(cur.invoice_number || ''),
+            String(cur.customer_name || ''),
+            String(cur.pickup_address || ''),
+            String(cur.pickup_lsd || ''),
+            String(cur.dropoff_address || ''),
+            String(cur.dropoff_lsd || ''),
+            removalReason,
+            String(user.displayName || user.email || 'Dispatch'),
+          ]
+        );
+      }
+
+      // If reassigned back to a driver who previously had a removal alert for this job, clear stale removal alert
+      if (reassignedToDifferentUser && assignedUserId !== null) {
+        await pool.query(
+          `UPDATE delivery_driver_alerts
+           SET acknowledged_at = NOW()
+           WHERE user_id = $1 AND delivery_id = $2 AND acknowledged_at IS NULL`,
+          [assignedUserId, jobId]
+        );
+      }
 
       res.json({ ok: true, status, trackedKm, trackedHours, invoiceTotal, driverAckAt, pickedUpAt, paymentStatus, archived });
     } catch (err) {
@@ -5990,7 +6057,38 @@ export function createApiApp() {
     }
     try {
       await ensureDeliveryModuleTables();
-      await pool.query(`DELETE FROM deliveries WHERE id = $1`, [Number(req.params.id)]);
+      const jobId = Number(req.params.id);
+      const existing = await pool.query(`SELECT * FROM deliveries WHERE id = $1`, [jobId]);
+      if (existing.rows.length > 0) {
+        const cur = existing.rows[0];
+        const prevAssigned = cur.assigned_user_id ? Number(cur.assigned_user_id) : null;
+        if (
+          prevAssigned &&
+          prevAssigned !== user.id &&
+          !cur.archived &&
+          !['delivered', 'invoiced'].includes(String(cur.status || ''))
+        ) {
+          await pool.query(
+            `INSERT INTO delivery_driver_alerts (
+              user_id, delivery_id, alert_type, invoice_number, customer_name,
+              pickup_address, pickup_lsd, dropoff_address, dropoff_lsd, reason, removed_by_name
+            ) VALUES ($1, $2, 'removed', $3, $4, $5, $6, $7, $8, $9, $10)`,
+            [
+              prevAssigned,
+              jobId,
+              String(cur.invoice_number || ''),
+              String(cur.customer_name || ''),
+              String(cur.pickup_address || ''),
+              String(cur.pickup_lsd || ''),
+              String(cur.dropoff_address || ''),
+              String(cur.dropoff_lsd || ''),
+              'Delivery was removed by dispatch',
+              String(user.displayName || user.email || 'Dispatch'),
+            ]
+          );
+        }
+      }
+      await pool.query(`DELETE FROM deliveries WHERE id = $1`, [jobId]);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete delivery.' });
@@ -6066,12 +6164,59 @@ export function createApiApp() {
           trackedHours: Number(d.tracked_hours || 0),
           driverCommission,
           requiredBy: d.required_by || null,
+          scheduledPickupAt: d.scheduled_pickup_at || null,
+          scheduledDropoffAt: d.scheduled_dropoff_at || null,
+          updatedAt: d.updated_at || d.created_at,
           createdAt: d.created_at,
         };
       });
-      res.json({ assignments });
+      const remRows = await pool.query(
+        `SELECT *
+         FROM delivery_driver_alerts
+         WHERE user_id = $1
+           AND acknowledged_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        [user.id]
+      );
+      const removals = remRows.rows.map((r) => ({
+        id: Number(r.id),
+        deliveryId: r.delivery_id ? Number(r.delivery_id) : null,
+        invoiceNumber: String(r.invoice_number || ''),
+        customerName: String(r.customer_name || ''),
+        pickupAddress: String(r.pickup_address || ''),
+        pickupLsd: String(r.pickup_lsd || ''),
+        dropoffAddress: String(r.dropoff_address || ''),
+        dropoffLsd: String(r.dropoff_lsd || ''),
+        reason: String(r.reason || 'Delivery reassigned or removed by dispatch'),
+        removedByName: String(r.removed_by_name || 'Dispatch'),
+        createdAt: r.created_at,
+      }));
+      res.json({ assignments, removals });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check assignments.' });
+    }
+  });
+
+  // Acknowledge a driver removal / reassignment alert
+  app.post('/api/v1/modules/delivery/my-alerts/:id/ack', async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    const pool = getPool();
+    if (!user || !pool) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    try {
+      await ensureDeliveryModuleTables();
+      await pool.query(
+        `UPDATE delivery_driver_alerts
+         SET acknowledged_at = NOW()
+         WHERE id = $1 AND user_id = $2`,
+        [Number(req.params.id), user.id]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to acknowledge alert.' });
     }
   });
 

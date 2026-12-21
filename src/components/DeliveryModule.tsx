@@ -335,10 +335,12 @@ export function DeliveryModule({
     fetchOverview(false);
     if (!user) return;
     const id = setInterval(() => fetchOverview(true), 6000);
-    const isSubscriptionOwner = Boolean(subscription && user && (subscription.ownerUserId === user.id || user.isAdmin));
-  const isTeamMemberAccess = Boolean(subscription && user && subscription.ownerUserId !== user.id && !user.isAdmin);
-
-  return () => clearInterval(id);
+    const onRefresh = () => fetchOverview(true);
+    window.addEventListener('geocenter-delivery-refresh', onRefresh);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('geocenter-delivery-refresh', onRefresh);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 

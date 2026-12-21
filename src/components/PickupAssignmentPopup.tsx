@@ -43,6 +43,23 @@ export interface AssignedPickupAlert {
   trackedHours: number;
   driverCommission?: number;
   requiredBy?: string | null;
+  scheduledPickupAt?: string | null;
+  scheduledDropoffAt?: string | null;
+  updatedAt?: string;
+  createdAt: string;
+}
+
+export interface RemovedDeliveryAlert {
+  id: number;
+  deliveryId: number | null;
+  invoiceNumber: string;
+  customerName: string;
+  pickupAddress: string;
+  pickupLsd: string;
+  dropoffAddress: string;
+  dropoffLsd: string;
+  reason: string;
+  removedByName: string;
   createdAt: string;
 }
 
@@ -111,10 +128,68 @@ function triggerDeviceAlert(job: AssignedPickupAlert) {
   }
 }
 
+function playRemovalChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [659.25, 440]; // E5 -> A4 descending notice
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.16);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + idx * 0.16 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.25);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.16);
+      osc.stop(now + idx * 0.16 + 0.26);
+    });
+  } catch {
+    // ignore autoplay restriction
+  }
+}
+
+function triggerRemovalAlert(rem: RemovedDeliveryAlert) {
+  if ('vibrate' in navigator) {
+    try {
+      navigator.vibrate([180, 90, 180]);
+    } catch {
+      // ignore
+    }
+  }
+  playRemovalChime();
+
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const title = `Delivery Removed (${rem.invoiceNumber})`;
+    const body = `${rem.customerName} — ${rem.reason} (by ${rem.removedByName})`;
+    try {
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.ready.then((reg) => {
+          reg.showNotification(title, {
+            body,
+            icon: '/icon-192.png',
+            tag: `removed-${rem.id}`,
+          });
+        }).catch(() => {});
+      } else {
+        new Notification(title, { body, tag: `removed-${rem.id}` });
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignmentPopupProps) {
   const [queue, setQueue] = useState<AssignedPickupAlert[]>([]);
+  const [removals, setRemovals] = useState<RemovedDeliveryAlert[]>([]);
   const [busyId, setBusyId] = useState<number | null>(null);
-  const alertedIdsRef = useRef<Set<number>>(new Set());
+  const [busyRemovalId, setBusyRemovalId] = useState<number | null>(null);
+  const alertedKeysRef = useRef<Set<string>>(new Set());
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied'
   );
@@ -122,7 +197,8 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
   useEffect(() => {
     if (!user) {
       setQueue([]);
-      alertedIdsRef.current.clear();
+      setRemovals([]);
+      alertedKeysRef.current.clear();
       return;
     }
 
@@ -134,15 +210,32 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
         if (!r.ok || cancelled) return;
         const data = await r.json();
         const list: AssignedPickupAlert[] = Array.isArray(data.assignments) ? data.assignments : [];
+        const remList: RemovedDeliveryAlert[] = Array.isArray(data.removals) ? data.removals : [];
         if (cancelled) return;
         setQueue(list);
+        setRemovals(remList);
 
-        // Alert once per newly assigned job ID
+        let triggeredNew = false;
+        // Alert once per newly assigned / reassigned delivery version
         for (const item of list) {
-          if (!alertedIdsRef.current.has(item.id)) {
-            alertedIdsRef.current.add(item.id);
+          const key = `assign:${item.id}:${item.updatedAt || item.createdAt}`;
+          if (!alertedKeysRef.current.has(key)) {
+            alertedKeysRef.current.add(key);
             triggerDeviceAlert(item);
+            triggeredNew = true;
           }
+        }
+        // Alert once per removed / reassigned-away delivery
+        for (const rem of remList) {
+          const key = `remove:${rem.id}`;
+          if (!alertedKeysRef.current.has(key)) {
+            alertedKeysRef.current.add(key);
+            triggerRemovalAlert(rem);
+            triggeredNew = true;
+          }
+        }
+        if (triggeredNew) {
+          window.dispatchEvent(new CustomEvent('geocenter-delivery-refresh'));
         }
       } catch {
         // ignore transient network errors
@@ -165,7 +258,97 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
     };
   }, [user?.id]);
 
+  const activeRemoval = removals[0] || null;
   const activeJob = queue[0] || null;
+  if (!activeRemoval && !activeJob) return null;
+
+  const handleAckRemoval = async (rem: RemovedDeliveryAlert) => {
+    setBusyRemovalId(rem.id);
+    try {
+      await fetch(`/api/v1/modules/delivery/my-alerts/${rem.id}/ack`, {
+        method: 'POST',
+      });
+      setRemovals((prev) => prev.filter((x) => x.id !== rem.id));
+      window.dispatchEvent(new CustomEvent('geocenter-delivery-refresh'));
+    } finally {
+      setBusyRemovalId(null);
+    }
+  };
+
+  // Show Delivery Removed / Reassigned Alert Modal first so driver immediately knows it was taken off their plate
+  if (activeRemoval) {
+    return (
+      <div className="fixed inset-0 z-[2000] bg-slate-900/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150">
+        <div className="w-full max-w-md rounded-3xl bg-white shadow-2xl border border-rose-200 overflow-hidden flex flex-col">
+          <div className="bg-gradient-to-r from-rose-600 to-amber-600 text-white px-5 py-4 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/20 text-[10px] font-extrabold uppercase tracking-wider">
+                  <ShieldAlert className="w-3 h-3" />
+                  Delivery Removed
+                </span>
+                {removals.length > 1 && (
+                  <span className="px-2 py-0.5 rounded-full bg-slate-900/30 text-[10px] font-bold">
+                    1 of {removals.length}
+                  </span>
+                )}
+              </div>
+              <h2 className="text-lg font-black tracking-tight mt-1 truncate">
+                {activeRemoval.customerName || 'Assigned Delivery'}
+              </h2>
+              <div className="text-xs text-rose-100 font-mono">
+                {activeRemoval.invoiceNumber} • Updated by {activeRemoval.removedByName}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleAckRemoval(activeRemoval)}
+              disabled={busyRemovalId === activeRemoval.id}
+              className="p-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white shrink-0"
+              title="Dismiss"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-4 sm:p-5 space-y-3">
+            <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-3 text-xs font-bold text-rose-800">
+              {activeRemoval.reason} — this delivery has been removed from your active jobs list.
+            </div>
+
+            {(activeRemoval.pickupAddress || activeRemoval.pickupLsd || activeRemoval.dropoffAddress || activeRemoval.dropoffLsd) && (
+              <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3 space-y-2 text-xs">
+                <div>
+                  <span className="text-[10px] font-extrabold uppercase text-slate-400 block">Pickup</span>
+                  <span className="font-bold text-slate-800">
+                    {activeRemoval.pickupAddress || activeRemoval.pickupLsd || '—'}
+                  </span>
+                </div>
+                <div className="border-t border-slate-200 pt-2">
+                  <span className="text-[10px] font-extrabold uppercase text-slate-400 block">Dropoff</span>
+                  <span className="font-bold text-slate-800">
+                    {activeRemoval.dropoffAddress || activeRemoval.dropoffLsd || '—'}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="p-4 bg-slate-50 border-t border-slate-200">
+            <button
+              type="button"
+              disabled={busyRemovalId === activeRemoval.id}
+              onClick={() => handleAckRemoval(activeRemoval)}
+              className="w-full py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-extrabold shadow-sm transition"
+            >
+              {busyRemovalId === activeRemoval.id ? 'Dismissing…' : 'Got It — Remove from My List'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!activeJob) return null;
 
   const handleAck = async (startEnRoute: boolean) => {
@@ -323,8 +506,14 @@ export function PickupAssignmentPopup({ user, onAcceptPickup }: PickupAssignment
               </div>
             </div>
 
-            {(activeJob.trackedKm > 0 || activeJob.trackedHours > 0 || activeJob.requiredBy) && (
+            {(activeJob.trackedKm > 0 || activeJob.trackedHours > 0 || activeJob.requiredBy || activeJob.scheduledPickupAt) && (
               <div className="border-t border-slate-200 pt-2 flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600">
+                {activeJob.scheduledPickupAt && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 font-extrabold">
+                    <Clock className="w-3.5 h-3.5" />
+                    Pickup: {new Date(activeJob.scheduledPickupAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
                 {activeJob.requiredBy && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-extrabold">
                     <Clock className="w-3.5 h-3.5" />

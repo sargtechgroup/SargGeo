@@ -165,7 +165,12 @@ export function DeliveryMap({ user, onOpenAuth, focusPoint }: DeliveryMapProps) 
     fetchDispatchData();
     if (!user) return;
     const id = setInterval(fetchDispatchData, 5000);
-    return () => clearInterval(id);
+    const onRefresh = () => fetchDispatchData();
+    window.addEventListener('geocenter-delivery-refresh', onRefresh);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('geocenter-delivery-refresh', onRefresh);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 
